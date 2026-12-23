@@ -1,0 +1,134 @@
+{
+  "schema_version": 1,
+  "global": {
+    "paused": false,
+    "notify_window": "09:00-23:00",
+    "allow_hard_p0_night": false,
+    "flood_threshold_msgs": 50,
+    "flood_threshold_hours": 6,
+    "max_concurrent_tasks": 2,
+    "redact_outbound": true,
+    "dry_run": true,
+    "workspace_dir": ""
+  },
+  "llm": {
+    "base_url": "https://api.example.com/v1",
+    "default_model": "gpt-4o-mini",
+    "task_models": {
+      "job_digest_and_health": "gpt-4o"
+    },
+    "daily_call_cap": 120,
+    "monthly_call_cap": 2500,
+    "max_response_bytes": 8388608,
+    "max_output_tokens": 65536,
+    "triage_prompt_max_bytes": 400000,
+    "triage_hist_limit_per_chat": 50,
+    "triage_new_events_per_group": 100,
+    "timeout_sec": 180,
+    "allow_insecure_local_test": false
+  },
+  "tasks": {
+    "collect_wechat": { "enabled": true, "interval_sec": 900, "timeout_sec": 120, "dry_run": true },
+    "collect_whatsapp": { "enabled": true, "interval_sec": 900, "timeout_sec": 60, "dry_run": true },
+    "collect_feishu": { "enabled": true, "interval_sec": 900, "timeout_sec": 180, "dry_run": true },
+    "collect_dev": { "enabled": true, "interval_sec": 1800, "timeout_sec": 90, "dry_run": true },
+    "pipeline_invoice": { "enabled": false, "interval_sec": 900, "timeout_sec": 180, "dry_run": true },
+    "pipeline_voice": { "enabled": false, "interval_sec": 900, "timeout_sec": 300, "dry_run": true },
+    "job_digest_and_health": { "enabled": true, "interval_sec": 3600, "timeout_sec": 180, "dry_run": true }
+  },
+  "channels": {
+    "wechat": {
+      "mcp_url": "http://127.0.0.1:21454/mcp",
+      "wave1_chat_ids": ["50000000001@chatroom"],
+      "wave2_chat_ids": ["50000000002@chatroom"],
+      "wave3_chat_ids": [],
+      "excluded_chat_ids": ["50000000099@chatroom"],
+      "excluded_names": ["Family"],
+      "whitelist_dm_ids": ["wxid_demo_partner"],
+      "excluded_tags": ["resigned", "family"],
+      "p0_keywords": ["urgent", "投诉", "故障"],
+      "p1_keywords": ["退费", "开班", "工单"],
+      "attachment_keywords": ["课表", "说明", "合同"]
+    },
+    "whatsapp": {
+      "db_path": "$HOME/Library/Group Containers/group.net.whatsapp.WhatsApp.shared/ChatStorage.sqlite",
+      "whitelist_jids": ["120363000000000001@g.us"],
+      "max_batch_rows": 500
+    },
+    "feishu": {
+      "bot_app_id": "cli_demo_app",
+      "user_open_id": "ou_demo_user",
+      "internal_mail_domains": ["example.com"],
+      "external_chat_ids": ["oc_demo_001"],
+      "monitored_chat_ids": ["oc_demo_001", "oc_demo_002"],
+      "mdm_chat_id": "oc_demo_003",
+      "p0_keywords": ["紧急", "故障"],
+      "p1_keywords": ["确认", "审批"]
+    },
+    "dev": {
+      "github_orgs": ["example-org"],
+      "github_users": ["demo-maintainer"],
+      "github_repos": [],
+      "include_participating": true,
+      "local_git_roots": [],
+      "local_git_max_depth": 4,
+      "local_git_exclude_dirs": [],
+      "projects_doc_path": "",
+      "ignore_ci_activity": true
+    },
+    "invoice": {
+      "chat_id": "50000000003@chatroom",
+      "root_dir": "$ASSISTANT_HOME/invoices",
+      "ledger_filename": "reimbursement_ledger.xlsx",
+      "expected_buyer_name": "Acme Corp",
+      "approval_code": "00000000-0000-0000-0000-000000000000",
+      "widgets": {
+        "expense_type": "widget_expense_type",
+        "expense_content": "widget_expense_content",
+        "summary": "widget_summary",
+        "details": "widget_details",
+        "attachment": "widget_attachment"
+      },
+      "max_archive_depth": 2,
+      "max_extract_bytes": 31457280,
+      "max_archive_entries": 100,
+      "expense_type_options": [],
+      "expense_content_options": [],
+      "payment_method_options": [],
+      "offset_folder_options": [],
+      "allow_wechat_download": false
+    },
+    "voice": {
+      "whisper_model_path": "$ASSISTANT_HOME/models/ggml-base.bin",
+      "hotwords_prompt": "Acme, 课程, 工单, 排期",
+      "segment_threshold_sec": 1800,
+      "short_threshold_sec": 60,
+      "short_threshold_chars": 150,
+      "sensitive_keywords": ["薪资", "股权", "裁员"],
+      "excluded_topics": ["闲聊"]
+    },
+    "integrations": {
+      "swift_helper_bin": "workbench-helper",
+      "python_bin": "python3",
+      "lark_cli_bin": "lark-cli",
+      "gh_bin": "gh",
+      "ffmpeg_bin": "ffmpeg",
+      "whisper_cli_bin": "whisper-cli"
+    }
+  },
+  "groups": {
+    "g1_products": {
+      "CourseA": ["50000000001@chatroom", "oc_demo_001"]
+    },
+    "g2_supply": ["50000000002@chatroom"],
+    "g3_customers": ["oc_demo_001"],
+    "g4_mgmt": ["oc_demo_002"],
+    "g5_invoice": ["50000000003@chatroom"]
+  },
+  "persona": {
+    "enabled": true,
+    "evidence_threshold": 3,
+    "audience_overrides": {},
+    "self_aliases": []
+  }
+}

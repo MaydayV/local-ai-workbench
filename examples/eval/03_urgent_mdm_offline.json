@@ -1,0 +1,8 @@
+{
+  "id": "eval_03_urgent_mdm_offline",
+  "category": "urgent",
+  "channel": "feishu",
+  "sender": "MDM Bot",
+  "text": "MDM Alert: Gateway cluster heartbeat timeout for 15 minutes in region-east.",
+  "expected_priority": "P0"
+}

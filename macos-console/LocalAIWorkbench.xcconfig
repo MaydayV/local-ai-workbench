@@ -1,0 +1,5 @@
+// Neutral default Xcode build settings for LocalAIWorkbench.
+// Create a gitignored `.xcconfig.local` in this directory to override Team ID,
+// bundle identifiers, and release entitlements for Developer ID signing.
+HELPER_BUNDLE_IDENTIFIER = com.local-ai-workbench.helper
+#include? ".xcconfig.local"

@@ -1,0 +1,9 @@
+{
+  "id": "eval_07_non_urgent_sample_tracking",
+  "category": "non_urgent",
+  "channel": "wechat",
+  "sender": "Logistics",
+  "text": "Sample parcel shipped, PO#13800138000, tracking updated for 2026-12-20 delivery.",
+  "expected_priority": "P2",
+  "must_preserve": ["PO#13800138000", "2026-12-20"]
+}
