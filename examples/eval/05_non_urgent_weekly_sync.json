@@ -1,0 +1,8 @@
+{
+  "id": "eval_05_non_urgent_weekly_sync",
+  "category": "non_urgent",
+  "channel": "feishu",
+  "sender": "PM Demo",
+  "text": "Reminder: weekly roadmap sync moved to Thursday 14:00, slides attached in workspace.",
+  "expected_priority": "P2"
+}

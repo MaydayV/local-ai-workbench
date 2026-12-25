@@ -1,0 +1,8 @@
+{
+  "id": "eval_09_resolved_self_closed",
+  "category": "resolved",
+  "channel": "wechat",
+  "sender": "QA Lead",
+  "text": "Update on morning printer jam: paper sensor cleaned, unit passed 200 test prints. Resolved.",
+  "expected_priority": "P3"
+}

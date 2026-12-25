@@ -1,0 +1,8 @@
+{
+  "id": "eval_11_resolved_pr_merged",
+  "category": "resolved",
+  "channel": "github",
+  "sender": "reviewer",
+  "text": "Merged PR #142 fixing memory leak; closing issue.",
+  "expected_priority": "P3"
+}

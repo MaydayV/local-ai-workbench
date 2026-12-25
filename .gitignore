@@ -1,0 +1,37 @@
+# Runtime & private instance data (NEVER commit)
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.xlsx
+*.pdf
+*.zip
+*.eml
+
+# Secrets & local signing overrides
+.env
+.env.*
+*.xcconfig.local
+*.p12
+*.mobileprovision
+*.pem
+*.key
+secrets/
+
+# Local private configs
+monitor_config.json
+entities.json
+*_local.*
+
+# Build artifacts & OS files
+target/
+build/
+DerivedData/
+.build/
+.swiftpm/
+__pycache__/
+*.pyc
+.DS_Store

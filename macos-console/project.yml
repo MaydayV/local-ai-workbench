@@ -1,0 +1,125 @@
+name: LocalAIWorkbench
+options:
+  bundleIdPrefix: com.example
+  deploymentTarget:
+    macOS: "14.0"
+  xcodeVersion: "16.0"
+configFiles:
+  Debug: LocalAIWorkbench.xcconfig
+  Release: LocalAIWorkbench.xcconfig
+settings:
+  base:
+    SWIFT_VERSION: "5.10"
+    ENABLE_HARDENED_RUNTIME: YES
+    MACOSX_DEPLOYMENT_TARGET: "14.0"
+targets:
+  WorkbenchBridge:
+    type: framework
+    platform: macOS
+    sources:
+      - Sources/WorkbenchBridge
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        OTHER_LDFLAGS: "-lsqlite3"
+  workbench-helper:
+    type: tool
+    platform: macOS
+    sources:
+      - Sources/WorkbenchHelper
+    dependencies:
+      - target: WorkbenchBridge
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(HELPER_BUNDLE_IDENTIFIER)
+        CREATE_INFOPLIST_SECTION_IN_BINARY: YES
+        # Default entitlements are safe for "Sign to Run Locally". Override to
+        # Resources/LocalAIWorkbench.release.entitlements in .xcconfig.local for signed releases.
+        CODE_SIGN_ENTITLEMENTS: Resources/LocalAIWorkbench.entitlements
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/../Frameworks"
+        OTHER_LDFLAGS: "-lsqlite3"
+    info:
+      path: workbench-helper-Info.plist
+      properties:
+        CFBundleIdentifier: $(HELPER_BUNDLE_IDENTIFIER)
+        CFBundleName: workbench-helper
+        CFBundleDisplayName: "Local AI Workbench Helper"
+        CFBundleShortVersionString: "0.1.0"
+        CFBundleVersion: "1"
+  LocalAIWorkbenchApp:
+    type: application
+    platform: macOS
+    sources:
+      - Sources/LocalAIWorkbenchApp
+      - path: Resources/Assets.xcassets
+        buildPhase: resources
+      - path: Resources/zh-Hans.lproj
+        type: folder
+        buildPhase: resources
+      - path: Resources/en.lproj
+        type: folder
+        buildPhase: resources
+    dependencies:
+      - target: WorkbenchBridge
+        embed: true
+      - target: workbench-helper
+        link: false
+        embed: false
+      - sdk: ScreenCaptureKit.framework
+      - sdk: AVFoundation.framework
+    postCompileScripts:
+      - name: Embed workbench-helper and assistant-core in Contents/MacOS
+        basedOnDependencyAnalysis: false
+        script: |
+          set -euo pipefail
+          SRC="${BUILT_PRODUCTS_DIR}/workbench-helper"
+          DST="${TARGET_BUILD_DIR}/${EXECUTABLE_FOLDER_PATH}/workbench-helper"
+          mkdir -p "$(dirname "$DST")"
+          cp -f "$SRC" "$DST"
+          chmod 0755 "$DST"
+          CORE_SRC="${PROJECT_DIR}/../target/release/assistant-core"
+          if [ -x "$CORE_SRC" ]; then
+            CORE_DST="${TARGET_BUILD_DIR}/${EXECUTABLE_FOLDER_PATH}/assistant-core"
+            cp -f "$CORE_SRC" "$CORE_DST"
+            chmod 0755 "$CORE_DST"
+          fi
+    settings:
+      base:
+        # Default entitlements are safe for "Sign to Run Locally". Override to
+        # Resources/LocalAIWorkbench.release.entitlements in .xcconfig.local for signed releases.
+        CODE_SIGN_ENTITLEMENTS: Resources/LocalAIWorkbench.entitlements
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        INFOPLIST_KEY_LSUIElement: YES
+        INFOPLIST_KEY_NSUserNotificationAlertStyle: alert
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/../Frameworks"
+        OTHER_LDFLAGS: "-lsqlite3"
+    info:
+      path: LocalAIWorkbenchApp-Info.plist
+      properties:
+        CFBundleDisplayName: "LocalAIWorkbenchApp"
+        CFBundleName: "LocalAIWorkbenchApp"
+        LSHasLocalizedDisplayName: true
+        CFBundleDevelopmentRegion: "zh-Hans"
+        CFBundleLocalizations:
+          - "zh-Hans"
+          - "en"
+        LSUIElement: true
+        CFBundleShortVersionString: "0.1.0"
+        CFBundleVersion: "1"
+        NSUserNotificationAlertStyle: alert
+        NSMicrophoneUsageDescription: "用于本地实时录制会议或口述语音，音频仅保存在本机。"
+        NSScreenCaptureUsageDescription: "用于通过 ScreenCaptureKit 仅采集会议系统音频（不录屏），实现免虚拟声卡的双声道会议录音。"
+  WorkbenchBridgeTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - Tests/WorkbenchBridgeTests
+    dependencies:
+      - target: WorkbenchBridge
+    settings:
+      base:
+        OTHER_LDFLAGS: "-lsqlite3"

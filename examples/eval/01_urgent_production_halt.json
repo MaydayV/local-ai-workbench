@@ -1,0 +1,9 @@
+{
+  "id": "eval_01_urgent_production_halt",
+  "category": "urgent",
+  "channel": "wechat",
+  "sender": "Ops Engineer",
+  "text": "CourseA service outage in checkout flow; urgent rollback pending patch.",
+  "expected_priority": "P0",
+  "must_preserve": ["CourseA"]
+}
