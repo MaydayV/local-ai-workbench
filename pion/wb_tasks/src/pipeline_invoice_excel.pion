@@ -1,0 +1,406 @@
+/// Excel and WPS integration. Only hold excel.lock while inspecting, writing
+/// and verifying the ledger. Notification dispatch happens after releasing it.
+import "wb_core"
+import "json"
+import "fs"
+
+pub struct ExcelSyncResult {
+  pub ok : Bool
+  pub written_rows : Int
+  pub deferred_locked : Bool
+}
+
+fn inv_excel_now(ctx : TaskContext) -> wb_core::NotifyTime {
+  wb_core::notify_time_new(ctx.now_epoch_secs,col_offset(ctx.now_rfc3339))
+}
+
+fn inv_excel_hour(ctx : TaskContext) -> String {
+  wb_core::notify_time_format_file_stamp(inv_excel_now(ctx)).slice(0,13).replace("-","").replace("_","")
+}
+
+fn inv_excel_alert(w : World, ctx : TaskContext, store : wb_core::Store, dedup : String,
+  title : String, body : String) -> Result[wb_core::NotifyOutcome,wb_core::CoreError] {
+  let req = wb_core::NotifyRequest::{dedup_key:dedup,channel:"invoice",priority:"P1",title:title,
+    body_summary:body,is_hard_p0:false,dry_run:false}
+  wb_core::dispatch_at(w,ctx.notifier,store,wb_core::notify_settings_from_config(ctx.config),ctx.assistant_home,req,inv_excel_now(ctx))
+}
+
+fn resolve_excel_append_script(w : World, home : String) -> Result[String,wb_core::CoreError] {
+  let filename = "scripts/excel_append.py"
+  for path in [env_get(w,"WORKBENCH_EXCEL_APPEND_PY").unwrap_or("").trim(),
+      wb_core::path_join(home,filename),filename,"../"+filename,"../../"+filename] {
+    if !path.is_empty() && fs_exists(w,path) { return Ok(path) }
+  }
+  Err(wb_core::NotFound("scripts/excel_append.py not found"))
+}
+
+fn check_xlsx_locked(w : World, path : String) -> Result[Bool,wb_core::CoreError] {
+  let name = wb_core::path_basename(path)
+  for prefix in ["~$",".~"] {
+    if inv_io(fs::try_lstat(w,wb_core::path_join(wb_core::path_parent(path),prefix+name)))? is Some(_) { return Ok(true) }
+  }
+  if inv_io(fs::try_lstat(w,path))? is Some(meta) {
+    if meta.kind != fs::File { return Err(wb_core::InvalidInput("unsafe ledger path")) }
+    let req = wb_core::ProcRequest::{..wb_core::proc_request("/usr/sbin/lsof",[path]),timeout_ms:5000,max_output_bytes:262144}
+    if wb_core::run_command(w,req) is Ok(out) {
+      if out.timed_out || out.output_truncated || (out.exit_code == 0 && out.stdout.length() > 0) { return Ok(true) }
+    }
+  }
+  Ok(false)
+}
+
+fn inv_excel_private_dir(w : World, path : String) -> Result[fs::Dir,wb_core::CoreError] {
+  let d = inv_dir(w,path,true)?
+  if fs::dir_set_permissions(w,d,448L) is Err(e) {
+    let _ = fs::dir_close(w,d)
+    return Err(wb_core::Io(e.message))
+  }
+  Ok(d)
+}
+
+fn inv_excel_backup(w : World, ctx : TaskContext, path : String) -> Result[Unit,wb_core::CoreError] {
+  if !fs_exists(w,path) { return Ok(()) }
+  let dir = wb_core::path_join(ctx.assistant_home,"backups")
+  let date = wb_core::notify_time_format_file_stamp(inv_excel_now(ctx)).slice(0,10)
+  let name = inv_split_name(wb_core::path_basename(path)).0 + "_" + date + ".xlsx"
+  let dest = inv_excel_private_dir(w,dir)?
+  let backup = inv_excel_backup_at(w,path,dest,name)
+  let _ = fs::dir_close(w,dest)
+  backup
+}
+
+fn inv_excel_backup_at(w : World, path : String, dest : fs::Dir, name : String) -> Result[Unit,wb_core::CoreError] {
+  if inv_io(fs::dir_try_symlink_metadata_at(w,dest,name))? is Some(m) {
+    if m.kind != fs::File { return Err(wb_core::InvalidInput("unsafe ledger backup")) }
+    return Ok(())
+  }
+  let file = inv_io(fs::open_read_nofollow(w,path))?
+  let saved = inv_temp_write(w,dest,fn(f : fs::File) -> Result[Unit,wb_core::CoreError] { inv_copy(w,file,f) })
+  let _ = fs::close(w,file)
+  let tmp = saved?
+  if fs::dir_rename_noreplace(w,dest,tmp,dest,name) is Err(e) {
+    let _ = fs::dir_remove_file(w,dest,tmp)
+    return Err(wb_core::Io(e.message))
+  }
+  Ok(())
+}
+
+fn inv_excel_response(out : wb_core::ProcOutput) -> Result[ExcelSyncResult,wb_core::CoreError] {
+  if out.timed_out || out.output_truncated || out.exit_code < 0 {
+    return Err(wb_core::Proc("excel_append.py uncertain outcome (timeout or truncated response)"))
+  }
+  let stdout = wb_core::proc_stdout_str(out)
+  if out.exit_code != 0 {
+    let detail = wb_core::redact(col_first([wb_core::proc_stderr_str(out),stdout])).text
+    return Err(wb_core::Proc("excel_append.py failed exit=" + out.exit_code.to_string() + ": " + detail))
+  }
+  let result = col_json(stdout)
+  if !col_bool(result,"ok") { return Err(wb_core::Proc("excel_append.py invalid response or ok=false")) }
+  let rows = json::as_int(col_get(result,"written_rows")).unwrap_or(-1L)
+  let deferred = json::as_bool(col_get(result,"deferred_locked"))
+  if rows < 0L || rows > 2147483647L || deferred.is_none() || (deferred.unwrap_or(false) && rows != 0L) {
+    return Err(wb_core::Proc("excel_append.py invalid counts (uncertain outcome)"))
+  }
+  Ok(ExcelSyncResult::{ok:true,written_rows:rows.to_int(),deferred_locked:deferred.unwrap_or(false)})
+}
+
+fn inv_excel_run(w : World, ctx : TaskContext, path : String, mode : String,
+  payload : json::JsonValue) -> Result[ExcelSyncResult,wb_core::CoreError] {
+  if check_xlsx_locked(w,path)? { return Ok(ExcelSyncResult::{ok:true,written_rows:0,deferred_locked:true}) }
+  inv_excel_backup(w,ctx,path)?
+  let script = resolve_excel_append_script(w,ctx.assistant_home)?
+  let python = resolve_executable_bin(w,ctx.config.channels.integrations.python_bin,ctx.assistant_home)
+  let run = wb_core::path_join(ctx.assistant_home,"run")
+  let dir = inv_excel_private_dir(w,run)?
+  let result = inv_temp_write(w,dir,fn(f : fs::File) -> Result[Unit,wb_core::CoreError] {
+    inv_io(fs::write_str(w,f,json::stringify(payload)))
+  })
+  let tmp = match result {
+    Ok(t) => t
+    Err(e) => { let _ = fs::dir_close(w,dir); return Err(e) }
+  }
+  let args = [script,"--xlsx",path,"--mode",mode,"--input",wb_core::path_join(run,tmp)]
+  let req = wb_core::ProcRequest::{..wb_core::proc_request(python,args),timeout_ms:45000,max_output_bytes:1048576}
+  let out = wb_core::run_command(w,req)
+  let removed = fs::dir_remove_file(w,dir,tmp)
+  let _ = fs::dir_close(w,dir)
+  inv_io(removed)?
+  inv_excel_response(out?)
+}
+
+fn inv_excel_requests(payload : json::JsonValue, backfill : Bool) -> Array[json::JsonValue] {
+  match payload {
+    json::JArr(rows) => rows
+    _ => col_arr(col_get(payload,if backfill { "updates" } else { "records" }))
+  }
+}
+
+fn inv_excel_store_results(w : World, store : wb_core::Store, ids : Array[Int64], requests : Array[json::JsonValue],
+  matched : Array[Bool], backfill : Bool, locked : Bool) -> Result[Unit,wb_core::CoreError] {
+  let now = wb_core::now_rfc3339_utc(w)
+  inv_tx(store,fn(db : wb_core::SqliteDb) -> Result[Unit,wb_core::CoreError] {
+    for i,id in ids {
+      if locked {
+        let _ = inv_exec(db,"UPDATE invoice_jobs SET excel_writeback_status='deferred_locked',updated_at=? WHERE id=?",
+          [IT(now),INum(id)])?
+        continue
+      }
+      if i >= matched.length() || !matched[i] { continue }
+      if backfill {
+        // A newer approval event must retain its own pending writeback.
+        let _ = inv_exec(db,"UPDATE invoice_jobs SET excel_writeback_status='backfilled',updated_at=?,error_msg='' " +
+          "WHERE id=? AND (status NOT IN ('submitted','approved','rejected') OR (status=? AND approval_instance_code=?))",
+          [IT(now),INum(id),IT(col_str(requests[i],"status")),IT(col_str(requests[i],"approval_instance_code"))])?
+      } else {
+        // Publish status and the successful writeback together to close the post-append crash window.
+        let _ = inv_exec(db,"UPDATE invoice_jobs SET excel_writeback_status='written',updated_at=?,error_msg='',status=CASE " +
+          "WHEN status='classified_pending' AND reimburse_mode IN ('real','offset') THEN 'archived_excel' ELSE status END " +
+          "WHERE id=? AND status NOT IN ('pending_submit','submitted','approved','rejected')",[IT(now),INum(id)])?
+      }
+    }
+    Ok(())
+  })
+}
+
+fn inv_excel_locked(w : World, ctx : TaskContext, store : wb_core::Store, path : String, mode : String,
+  ids : Array[Int64], payload : json::JsonValue) -> Result[ExcelSyncResult,wb_core::CoreError] {
+  let backfill = mode == "backfill"
+  let requests = inv_excel_requests(payload,backfill)
+  let res = inv_excel_run(w,ctx,path,mode,payload)?
+  if res.deferred_locked {
+    inv_excel_store_results(w,store,ids,requests,[],backfill,true)?
+    return Ok(res)
+  }
+  if requests.length() < ids.length() { return Err(wb_core::Proc("excel_append.py missing match keys")) }
+  let mut matched : Array[Bool] = []
+  if res.written_rows != requests.length() || (backfill && requests.length() > 1) {
+    matched = inv_xlsx_verify(w,path,requests,backfill)?
+  } else {
+    for _ in requests { matched.push(true) }
+  }
+  inv_excel_store_results(w,store,ids,requests,matched,backfill,false)?
+  if matched.contains(false) {
+    return Err(wb_core::Proc("excel_append.py " + mode + " matched only a subset of ledger keys (written_rows=" +
+      res.written_rows.to_string() + ")"))
+  }
+  Ok(res)
+}
+
+pub fn sync_excel_with_lock(w : World, ctx : TaskContext, store : wb_core::Store, mode : String,
+  job_ids : Array[Int64], payload_json : json::JsonValue) -> Result[ExcelSyncResult,wb_core::CoreError] {
+  if mode != "append" && mode != "backfill" { return Err(wb_core::InvalidInput("unsupported excel sync mode")) }
+  let cfg = ctx.config.channels.invoice
+  let root = wb_core::validate_invoice_root_dir(w,resolve_path_template(w,cfg.root_dir,ctx.assistant_home))?
+  let name = wb_core::validate_ledger_filename(col_first([cfg.ledger_filename,"reimbursement_ledger.xlsx"]))?
+  if inv_dry(ctx) { return Ok(ExcelSyncResult::{ok:true,written_rows:0,deferred_locked:false}) }
+  let lock = wb_core::flock_acquire(w,wb_core::resolve_lock_path(w,ctx.assistant_home,"excel.lock"),false)?
+  let result = inv_excel_locked(w,ctx,store,wb_core::path_join(root,name),mode,job_ids,payload_json)
+  wb_core::flock_release(lock)
+  let res = result?
+  if res.deferred_locked {
+    let _ = inv_excel_alert(w,ctx,store,"excel-locked-" + inv_excel_hour(ctx),"发票台账被占用，已延迟写回",
+      "检测到 " + name + " 正被 Excel/WPS 占用，" + job_ids.length().to_string() + " 条记录已标记 deferred_locked，请关闭表格后重试。")?
+  }
+  Ok(res)
+}
+
+fn inv_excel_record(j : wb_core::InvoiceJobRow, status : String, code : String, append : Bool) -> json::JsonValue {
+  let fields = [
+    json::field("filename",json::JStr(wb_core::path_basename(j.file_path))),
+    json::field("source_msg_id",json::JStr(j.source_msg_id)),
+    json::field("invoice_code",json::JStr(j.invoice_code)),
+    json::field("invoice_number",json::JStr(j.invoice_number)),
+    json::field("doc_kind",json::JStr(j.doc_kind)),
+    json::field("status",json::JStr(status)),
+    json::field("approval_instance_code",json::JStr(code)),
+  ]
+  if append {
+    for pair in [("folder",j.target_folder),("invoice_date",j.invoice_date),("buyer_name",j.buyer_name),
+      ("buyer_tax_id",j.buyer_tax_id),("seller_name",j.seller_name),("seller_tax_id",j.seller_tax_id),
+      ("item_content",j.item_content),("remarks",j.remarks),("reimburse_mode",j.reimburse_mode.unwrap_or("")),
+      ("expense_type",j.expense_type),("expense_content",j.expense_content),("payment_method",j.payment_method)] {
+      fields.push(json::field(pair.0,json::JStr(pair.1)))
+    }
+    let amount = match j.amount_cents {
+      Some(cents) => col_json(format_cents_amount(cents))
+      None => json::JNull
+    }
+    fields.push(json::field("amount",amount))
+  }
+  json::JObj(fields)
+}
+
+fn build_excel_append_record(j : wb_core::InvoiceJobRow, status : String) -> json::JsonValue {
+  json::JObj([json::field("records",json::JArr([inv_excel_record(j,status,j.approval_instance_code,true)]))])
+}
+
+fn build_excel_backfill_updates(jobs : Array[wb_core::InvoiceJobRow], status : String, code : String) -> json::JsonValue {
+  let rows : Array[json::JsonValue] = []
+  for j in jobs { rows.push(inv_excel_record(j,status,code,false)) }
+  json::JObj([json::field("updates",json::JArr(rows))])
+}
+
+fn inv_append_pending(w : World, ctx : TaskContext, store : wb_core::Store,
+  job : wb_core::InvoiceJobRow) -> Result[Bool,wb_core::CoreError] {
+  let payload = build_excel_append_record(job,"archived_excel")
+  match sync_excel_with_lock(w,ctx,store,"append",[job.id],payload) {
+    Ok(res) => Ok(!res.deferred_locked)
+    Err(e) => {
+      let _ = inv_update(store,"UPDATE invoice_jobs SET excel_writeback_status='deferred_locked',error_msg=?,updated_at=? " +
+        "WHERE id=? AND status='classified_pending'",[IT(col_error(e)),IT(wb_core::now_rfc3339_utc(w)),INum(job.id)])?
+      Err(e)
+    }
+  }
+}
+
+fn inv_backfill_alert_reason(w : World, ctx : TaskContext, store : wb_core::Store, ids : Array[Int64], status : String,
+  code : String, detail : String) -> Result[Option[String],wb_core::CoreError] {
+  let dedup = "inv-excel-backfill-fail-" + code + "-" + status + "-" + inv_excel_hour(ctx)
+  let body = "审批单 " + code + "（状态=" + status + "，" + ids.length().to_string() +
+    " 条记录）已落库，但台账回写失败，已入补偿队列等待自动重试：" + detail
+  let outcome = inv_excel_alert(w,ctx,store,dedup,"审批后 Excel 回写失败，已加入补偿重试队列",body)
+  match outcome {
+    Ok(wb_core::Sent(_)) | Ok(wb_core::DeferredQuietHours) | Ok(wb_core::DryRunPreview) => Ok(None)
+    Ok(wb_core::Deduplicated) => {
+      let rows = inv_select(store,"SELECT status FROM notifications WHERE dedup_key=?",[IT(dedup)],1)?
+      if !rows.is_empty() && ["queued","sent"].contains(rows[0][0]) { return Ok(None) }
+      Ok(Some("p1_alert_failed: unresolved deduplicated notification"))
+    }
+    Err(e) => Ok(Some("p1_alert_failed: " + col_error(e)))
+    _ => Ok(Some("p1_alert_failed: delivery failed or uncertain"))
+  }
+}
+
+fn inv_pending_alert(w : World, ctx : TaskContext, store : wb_core::Store, key : String, ids : Array[Int64],
+  status : String, code : String, detail : String, attempts : Int64) -> Result[Unit,wb_core::CoreError] {
+  let pending : Array[Int64] = []
+  let values : Array[json::JsonValue] = []
+  for id in ids {
+    if get_invoice_job(store,id)? is Some(j) {
+      if j.excel_writeback_status == "deferred_locked" && ["submitted","approved","rejected"].contains(j.status) {
+        pending.push(id)
+        values.push(json::JInt(id))
+      }
+    }
+  }
+  let failure = if pending.is_empty() { None } else { inv_backfill_alert_reason(w,ctx,store,pending,status,code,detail)? }
+  let now = wb_core::now_rfc3339_utc(w)
+  inv_tx(store,fn(db : wb_core::SqliteDb) -> Result[Unit,wb_core::CoreError] {
+    let mut error = detail
+    match failure {
+      None => { let _ = inv_exec(db,"DELETE FROM runtime_kv WHERE k=?",[IT(key)])? }
+      Some(reason) => {
+        error = detail + "; " + reason
+        let saved = json::stringify(json::JObj([json::field("job_ids",json::JArr(values)),
+          json::field("status_str",json::JStr(status)),json::field("instance_code",json::JStr(code)),
+          json::field("backfill_error",json::JStr(detail)),json::field("alert_error",json::JStr(reason)),
+          json::field("attempts",json::JInt(if attempts >= 4294967295L { 4294967295L } else { attempts + 1L }))]))
+        let _ = inv_exec(db,"INSERT INTO runtime_kv(k,v,updated_at) VALUES(?,?,?) ON CONFLICT(k) " +
+          "DO UPDATE SET v=excluded.v,updated_at=excluded.updated_at",[IT(key),IT(saved),IT(now)])?
+      }
+    }
+    for id in pending {
+      let _ = inv_exec(db,"UPDATE invoice_jobs SET error_msg=?,updated_at=? WHERE id=? AND excel_writeback_status='deferred_locked'",
+        [IT(error),IT(now),INum(id)])?
+    }
+    Ok(())
+  })
+}
+
+fn retry_pending_backfill_alerts(w : World, ctx : TaskContext, store : wb_core::Store) -> Result[Unit,wb_core::CoreError] {
+  let rows = inv_select(store,"SELECT k,v FROM runtime_kv WHERE k GLOB 'inv_backfill_alert_pending:*' ORDER BY k",[],2)?
+  for row in rows {
+    let alert = col_json(row[1])
+    let ids : Array[Int64] = []
+    for value in col_arr(col_get(alert,"job_ids")) { if value is json::JInt(id) { ids.push(id) } }
+    let mut detail = col_str(alert,"backfill_error")
+    for id in ids {
+      if get_invoice_job(store,id)? is Some(j) {
+        if j.excel_writeback_status == "deferred_locked" && !j.error_msg.is_empty() {
+          detail = j.error_msg.split("; p1_alert_failed:")[0]
+          break
+        }
+      }
+    }
+    inv_pending_alert(w,ctx,store,row[0],ids,col_str(alert,"status_str"),col_str(alert,"instance_code"),detail,col_num(alert,"attempts"))?
+  }
+  Ok(())
+}
+
+fn inv_backfill_group(w : World, ctx : TaskContext, store : wb_core::Store, jobs : Array[wb_core::InvoiceJobRow],
+  status : String, code : String, alert : Bool) -> Result[(Int,Bool),wb_core::CoreError] {
+  let ids : Array[Int64] = []
+  for j in jobs { ids.push(j.id) }
+  let key = "inv_backfill_alert_pending:" + approval_ids(ids)
+  let payload = build_excel_backfill_updates(jobs,status,code)
+  match sync_excel_with_lock(w,ctx,store,"backfill",ids,payload) {
+    Ok(res) => {
+      if res.deferred_locked { return Ok((0,true)) }
+      let _ = inv_update(store,"DELETE FROM runtime_kv WHERE k=?",[IT(key)])?
+      Ok((ids.length(),false))
+    }
+    Err(e) => {
+      let detail = col_error(e)
+      let now = wb_core::now_rfc3339_utc(w)
+      // Do not undo the subset already verified by inv_excel_store_results.
+      let pending = inv_tx(store,fn(db : wb_core::SqliteDb) -> Result[Int,wb_core::CoreError] {
+        let mut count = 0
+        for id in ids {
+          count += inv_exec(db,"UPDATE invoice_jobs SET excel_writeback_status='deferred_locked',error_msg=?,updated_at=? " +
+            "WHERE id=? AND status=? AND approval_instance_code=? AND excel_writeback_status!='backfilled'",
+            [IT(detail),IT(now),INum(id),IT(status),IT(code)])?
+        }
+        Ok(count)
+      })?
+      if alert { inv_pending_alert(w,ctx,store,key,ids,status,code,detail,0L)? }
+      Ok((ids.length()-pending,false))
+    }
+  }
+}
+
+fn backfill_jobs_excel_or_queue_compensation(w : World, ctx : TaskContext, store : wb_core::Store,
+  job_ids : Array[Int64], status : String, code : String) -> Result[Bool,wb_core::CoreError] {
+  if inv_dry(ctx) || job_ids.is_empty() { return Ok(true) }
+  let jobs : Array[wb_core::InvoiceJobRow] = []
+  for id in job_ids {
+    if get_invoice_job(store,id)? is Some(j) {
+      if j.status == status && j.approval_instance_code == code { jobs.push(j) }
+    }
+  }
+  if jobs.is_empty() { return Ok(true) }
+  let result = inv_backfill_group(w,ctx,store,jobs,status,code,true)?
+  Ok(result.0 == jobs.length())
+}
+
+pub fn retry_pending_excel_writebacks(w : World, ctx : TaskContext, store : wb_core::Store) -> Result[Int,wb_core::CoreError] {
+  if inv_dry(ctx) { return Ok(0) }
+  let mut healed = 0
+  let mut locked = false
+  let appends = inv_jobs(store,"WHERE excel_writeback_status='deferred_locked' AND status='classified_pending' " +
+    "AND reimburse_mode IN ('real','offset') ORDER BY id",[])?
+  for job in appends {
+    match inv_append_pending(w,ctx,store,job) {
+      Ok(true) => healed += 1
+      Ok(false) => { locked = true; break }
+      Err(_) => continue // the job remains deferred and carries the redacted diagnostic
+    }
+  }
+  if !locked {
+    let rows = inv_jobs(store,"WHERE excel_writeback_status='deferred_locked' AND status IN ('submitted','approved','rejected') " +
+      "ORDER BY status,approval_instance_code,id",[])?
+    let mut pos = 0
+    while pos < rows.length() {
+      let first = rows[pos]
+      let group : Array[wb_core::InvoiceJobRow] = []
+      while pos < rows.length() && rows[pos].status == first.status && rows[pos].approval_instance_code == first.approval_instance_code {
+        group.push(rows[pos])
+        pos += 1
+      }
+      let result = inv_backfill_group(w,ctx,store,group,first.status,first.approval_instance_code,false)?
+      healed += result.0
+      if result.1 { break }
+    }
+  }
+  retry_pending_backfill_alerts(w,ctx,store)?
+  Ok(healed)
+}

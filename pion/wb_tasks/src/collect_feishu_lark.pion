@@ -1,0 +1,272 @@
+import "json"
+import "wb_core"
+import "time"
+
+fn col_first(parts : Array[String]) -> String {
+  for s in parts { if !s.trim().is_empty() { return s.trim() } }
+  ""
+}
+
+fn col_alias(obj : json::JsonValue, keys : Array[String]) -> json::JsonValue {
+  for k in keys { if json::obj_get(obj,k) is Some(x) { return x } }
+  json::JNull
+}
+
+fn col_scalar(x : json::JsonValue) -> String {
+  match x {
+    json::JStr(s) => s
+    json::JInt(i) => i.to_string()
+    json::JFloat(d) => d.to_string()
+    _ => ""
+  }
+}
+
+fn col_arr(x : json::JsonValue) -> Array[json::JsonValue] {
+  match x { json::JArr(xs) => xs, _ => [] }
+}
+
+fn col_any(s : String, terms : Array[String]) -> Bool {
+  for word in terms { if s.contains(word) { return true } }
+  false
+}
+
+fn col_alnum(c : Int) -> Bool {
+  (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+fn col_kv(store : wb_core::Store, k : String) -> String {
+  match wb_core::get_kv(store,k) { Ok(Some(v)) => v, _ => "" }
+}
+
+fn col_map(x : json::JsonValue) -> Map[String,String] {
+  let out : Map[String,String] = Map::new()
+  if x is json::JObj(fs) {
+    for f in fs { if f.value is json::JStr(s) { out.set(f.key,s) } }
+  }
+  out
+}
+
+fn col_offset(s : String) -> Int {
+  if s.length() >= 6 {
+    let i = s.length()-6
+    if (s[i] == 43 || s[i] == 45) && s[i+3] == 58 {
+      let sign = if s[i] == 45 { -1 } else { 1 }
+      return sign*(s.slice(i+1,i+3).to_int().unwrap_or(0)*3600+s.slice(i+4,i+6).to_int().unwrap_or(0)*60)
+    }
+  }
+  0
+}
+
+fn col_at(sec : Int64, off : Int) -> String {
+  wb_core::notify_time_to_rfc3339(wb_core::notify_time_new(sec,off)).replace("Z","+00:00")
+}
+
+fn fs_normal(raw : String, fallback : String, off : Int) -> String {
+  let s = raw.trim()
+  if s.is_empty() { return fallback }
+  if time::Timestamp::parse_rfc3339(s) is Ok(t) {
+    if time::Offset::from_seconds(col_offset(s)) is Ok(z) {
+      return t.to_rfc3339_with_offset(z).replace("Z","+00:00")
+    }
+  }
+  if s.length() == 10 || s.length() == 13 {
+    if s.to_int64() is Some(n) {
+      if n > 0L && s[0] != 43 {
+        if s.length() == 10 { return col_at(n,off) }
+        let text = col_at(n/1000L,off)
+        if n%1000L == 0L { return text }
+        return text.slice(0,19)+"."+s.slice(10,13)+text.slice(19,text.length())
+      }
+    }
+  }
+  if s.length() == 10 || s.length() == 16 || s.length() == 19 {
+    let suffix = if s.length() == 10 { "T00:00:00" } else if s.length() == 16 { ":00" } else { "" }
+    if wb_core::parse_rfc3339_epoch_secs(s.replace(" ","T")+suffix+"Z") is Some(sec) {
+      return col_at(sec-off.to_int64(),off)
+    }
+  }
+  if wb_core::parse_http_date_epoch(s) is Some(sec) {
+    let parts = s.split(" ")
+    let z = parts[parts.length()-1]
+    let offset = if z.length() == 5 { col_offset(z.slice(0,3)+":"+z.slice(3,5)) } else { 0 }
+    return col_at(sec,offset)
+  }
+  fallback
+}
+
+pub fn normalize_feishu_timestamp(raw : String, fallback_rfc3339 : String) -> String {
+  fs_normal(raw,fallback_rfc3339,col_offset(fallback_rfc3339))
+}
+
+fn fs_raw_time(x : json::JsonValue) -> String {
+  if x is json::JObj(_) {
+    for k in ["datetime","timestamp","date_time","dateTime","rfc3339","date"] {
+      let s = col_scalar(col_get(x,k)).trim()
+      if !s.is_empty() && s != "0" { return s }
+    }
+    return ""
+  }
+  let s = col_scalar(x).trim()
+  if s == "0" { "" } else { s }
+}
+
+fn fs_time_ok(x : json::JsonValue, due : Bool) -> Bool {
+  match x {
+    json::JNull => true
+    json::JStr(_) => true
+    json::JInt(_) => true
+    json::JFloat(_) => true
+    json::JObj(fields) => {
+      let mut seen = false
+      let mut optional = due
+      for f in fields {
+        if f.key != "is_all_day" && f.key != "timezone" { optional = false }
+        if ["datetime","timestamp","date_time","dateTime","rfc3339","date"].contains(f.key) {
+          seen = true
+          if (f.value is json::JObj(_)) || !fs_time_ok(f.value,false) { return false }
+        }
+      }
+      seen || optional
+    }
+    _ => false
+  }
+}
+
+fn col_bounded(s : String, phrases : Array[String]) -> Bool {
+  for term in phrases {
+    let mut i = 0
+    while i < s.length() {
+      let offset = s.slice(i,s.length()).index_of(term)
+      if offset < 0 { break }
+      let start = i+offset
+      i = start+term.length()
+      if (start == 0 || !col_alnum(s[start-1])) && (i == s.length() || !col_alnum(s[i])) { return true }
+    }
+  }
+  false
+}
+
+fn fs_transient(err : String) -> Bool {
+  let s = wb_core::ascii_lower(err)
+  if col_any(s,["timed_out=true","permission denied","no permission","forbidden","not found","dissolved",
+    "invalid","unauthorized","bad request","not in chat","kicked","missing scope","expired"]) ||
+  col_bounded(s,["exit=2","http 400","http 401","http 403","http 404"]) { return false }
+  col_any(s,["something went wrong","internal error","server error","temporarily unavailable","rate limit",
+    "too many requests","bad gateway","service unavailable","gateway timeout","connection reset","connection refused","broken pipe"]) ||
+  col_bounded(s,["http 429","http 500","http 502","http 503","http 504","status=502","status=503","status=504","status=429","code: 503","code: 502","code: 429","eof"])
+}
+
+fn fs_rate(err : String) -> Bool {
+  let s = wb_core::ascii_lower(err)
+  col_any(s,["too many requests","rate limit","frequency limit"]) || col_bounded(s,["http 429","status=429","code: 429"])
+}
+
+fn fs_diagnostic(raw : String) -> String {
+  let obj = col_json(raw)
+  let e = col_get(obj,"error")
+  let d = col_first([col_str(e,"message"),col_str(e,"msg"),col_str(obj,"error"),col_str(obj,"message"),
+    col_str(obj,"msg"),col_str(obj,"detail"),raw.trim().split("\n")[0]])
+  wb_core::entities_sanitize_chat_name(wb_core::redact(d).text,160)
+}
+
+fn fs_lark(w : World, bin : String, args : Array[String]) -> Result[json::JsonValue,String] {
+  let out = match wb_core::run_command(w,wb_core::ProcRequest::{..wb_core::proc_request(bin,args),timeout_ms:45000}) {
+    Ok(o) => o
+    Err(e) => return Err(col_error(e))
+  }
+  let stdout = wb_core::proc_stdout_str(out)
+  if out.output_truncated { return Err("lark-cli output truncated") }
+  if out.timed_out || out.exit_code != 0 {
+    let detail = fs_diagnostic(col_first([wb_core::proc_stderr_str(out),stdout]))
+    let suffix = if detail.is_empty() { "" } else { ": "+detail }
+    return Err("subprocess error: lark-cli failed (exit="+out.exit_code.to_string()+", timed_out="+out.timed_out.to_string()+")"+suffix)
+  }
+  let p = match json::parse(stdout) { Ok(x) => x, Err(_) => return Err("subprocess error: invalid lark-cli JSON") }
+  if !(col_get(p,"error") is json::JNull) {
+    return Err("subprocess error: lark-cli error: "+fs_diagnostic(stdout))
+  }
+  // Exit 0 and ok:true can still accompany a failed nested Lark operation.
+  if wb_core::check_lark_json_status(p) is wb_core::LarkStatusExplicitError(reason) {
+    if col_get(p,"ok") is json::JBool(false) { return Err("subprocess error: lark-cli JSON ok == false") }
+    return Err("subprocess error: "+wb_core::notify_take_chars(wb_core::redact(reason).text,160))
+  }
+  if col_bool(p,"ok") { return Ok(p) }
+  for k in ["messages","data","items","events","tasks","chats"] {
+    if json::obj_get(p,k).is_some() { return Ok(p) }
+  }
+  Err("subprocess error: lark-cli JSON missing ok:true and data/messages")
+}
+
+fn fs_array(p : json::JsonValue) -> Option[Array[json::JsonValue]] {
+  let data = col_get(p,"data")
+  for obj in [data,p] {
+    for k in ["items","messages","events","tasks"] {
+      if col_get(obj,k) is json::JArr(xs) { return Some(xs) }
+    }
+  }
+  if data is json::JArr(xs) { Some(xs) } else { None }
+}
+
+fn fs_row_ok(row : json::JsonValue, kind : String) -> Bool {
+  let keys = match kind {
+    "calendar" => ["event_id","id"]
+    "task" => ["guid","id","task_id"]
+    "chat messages" => ["message_id","id"]
+    _ => ["id","message_id"]
+  }
+  if !(col_alias(row,keys) is json::JStr(_)) { return false }
+  let strings = match kind {
+    "calendar" => ["summary","title"]
+    "task" => ["summary","title"]
+    "chat messages" => ["chat_id","chat_name","open_id","sender_open_id"]
+    _ => ["from","subject","body","snippet","text","direction","draft_id","thread_id"]
+  }
+  for k in strings {
+    match col_get(row,k) { json::JStr(_) => (), json::JNull => (), _ => return false }
+  }
+  if kind == "task" {
+    match col_alias(row,["completed","is_completed"]) { json::JBool(_) => (), json::JNull => (), _ => return false }
+    let done = col_get(row,"completed_at")
+    return !(done is json::JObj(_)) && fs_time_ok(done,false) && fs_time_ok(col_get(row,"due"),true)
+  }
+  if kind == "calendar" {
+    return fs_time_ok(col_alias(row,["start_time","start"]),false) && fs_time_ok(col_alias(row,["end_time","end"]),false)
+  }
+  if kind == "chat messages" {
+    match col_alias(row,["body","content","text","card"]) {
+      json::JBool(_) => return false
+      json::JFloat(_) => return false
+      json::JInt(_) => return false
+      _ => ()
+    }
+    for k in ["sender","sender_name","sender_id"] {
+      match col_get(row,k) { json::JObj(_) => (),json::JStr(_) => (),json::JNull => (), _ => return false }
+    }
+    return fs_time_ok(col_alias(row,["occurred_at","create_time"]),false)
+  }
+  match col_alias(row,["labels","label_ids"]) {
+    json::JArr(xs) => { for x in xs { if !(x is json::JStr(_)) { return false } } }
+    json::JStr(_) => ()
+    json::JNull => ()
+    _ => return false
+  }
+  fs_time_ok(col_alias(row,["occurred_at","internal_date","date"]),false)
+}
+
+fn fs_rows(p : json::JsonValue, kind : String) -> Result[Array[json::JsonValue],String] {
+  let xs = match fs_array(p) {
+    Some(rows) => rows
+    None => return Err("subprocess error: lark-cli "+kind+" JSON missing expected array field")
+  }
+  for row in xs {
+    if !fs_row_ok(row,kind) { return Err("subprocess error: invalid lark-cli "+kind+" JSON") }
+  }
+  Ok(xs)
+}
+
+fn col_event(channel : String, cid : String, id : String, sender : String, occurred : String, fetched : String,
+  body : String, source : String, mine : Bool) -> wb_core::NewEvent {
+  wb_core::NewEvent::{channel,chat_id:cid,msg_id:id,sender,occurred_at:occurred,source_updated_at:fetched,
+    fetched_at:fetched,body:wb_core::sanitize_untrusted_tags(body),source_ref:source,is_self:mine,group_id:"",
+    provenance:if mine || channel == "feishu_calendar" { "user_direct" } else { "external_untrusted" }}
+}

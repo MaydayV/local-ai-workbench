@@ -1,0 +1,23 @@
+[package]
+name = "wb_cli"
+version = "0.1.0"
+
+[dependencies]
+wb_core = { path = "../wb_core" }
+wb_tasks = { path = "../wb_tasks" }
+os = { std = true }
+fs = { std = true }
+ioerr = { std = true }
+json = { std = true }
+dial = { std = true }
+proc = { std = true }
+thread = { std = true }
+fmt = { std = true }
+time = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "time-v0.2.1", subdir = "packages/time", version = "0.2.1", registry = "https://github.com/AFK-surf/pion-packages.git" }
+crypto = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "crypto-v0.8.9", subdir = "packages/crypto", version = "0.8.9", registry = "https://github.com/AFK-surf/pion-packages.git" }
+
+[dev-dependencies]
+cmdtest = { std = true }
+
+[test]
+build_bin = true

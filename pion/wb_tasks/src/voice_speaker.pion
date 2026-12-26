@@ -1,0 +1,513 @@
+///| Hardened WAV reader, L2-normalized speaker embedding extraction (Sherpa-ONNX C API),
+///| cosine similarity, and voiceprint matching mirroring tasks/src/voice_speaker.rs (R24).
+
+import "fs"
+import "json"
+import "os"
+import "wb_core"
+
+let MAX_WAV_BYTES : Int64 = 67108864L // 64 MiB
+
+fn read_u16_le(b : Bytes, off : Int) -> Int {
+  b[off].to_int() | (b[off + 1].to_int() << 8)
+}
+
+fn read_i16_le(b : Bytes, off : Int) -> Int {
+  let u = read_u16_le(b, off)
+  if u >= 32768 { u - 65536 } else { u }
+}
+
+fn read_u32_le(b : Bytes, off : Int) -> Int64 {
+  let b0 = b[off].to_int().to_int64()
+  let b1 = b[off + 1].to_int().to_int64()
+  let b2 = b[off + 2].to_int().to_int64()
+  let b3 = b[off + 3].to_int().to_int64()
+  b0 | (b1 << 8L) | (b2 << 16L) | (b3 << 24L)
+}
+
+fn eq_tag4(b : Bytes, off : Int, c0 : Int, c1 : Int, c2 : Int, c3 : Int) -> Bool {
+  b[off].to_int() == c0 && b[off + 1].to_int() == c1 &&
+    b[off + 2].to_int() == c2 && b[off + 3].to_int() == c3
+}
+
+/// Safe bounds-checked reader for 16-bit PCM mono 16kHz WAV files.
+/// Handles extra RIFF chunks (LIST, JUNK, INFO, etc.) before `data`.
+/// Uses O_NOFOLLOW | O_NONBLOCK regular-file read to reject symlinks/FIFOs.
+pub fn read_wav_mono_16k_f64(path : String) -> Result[Array[Double], wb_core::CoreError] {
+  let bytes = wb_core::read_regular_file_nofollow(path, MAX_WAV_BYTES)?
+  let blen = bytes.length()
+  if blen < 12 || !eq_tag4(bytes, 0, 82, 73, 70, 70) || !eq_tag4(bytes, 8, 87, 65, 86, 69) {
+    return Err(wb_core::InvalidInput("not a RIFF/WAVE file"))
+  }
+
+  let mut pos = 12
+  let mut fmt_ok = false
+  let mut data_start = -1
+  let mut data_end = -1
+
+  while pos + 8 <= blen {
+    let chunk_size = read_u32_le(bytes, pos + 4)
+    let payload_start = pos + 8
+    let payload_end_64 = payload_start.to_int64() + chunk_size
+    if chunk_size < 0L || payload_end_64 > blen.to_int64() {
+      return Err(wb_core::InvalidInput("truncated WAV chunk"))
+    }
+    let payload_end = payload_end_64.to_int()
+
+    if eq_tag4(bytes, pos, 102, 109, 116, 32) { // "fmt "
+      if payload_end - payload_start < 16 {
+        return Err(wb_core::InvalidInput("truncated WAV fmt chunk"))
+      }
+      let audio_format = read_u16_le(bytes, payload_start)
+      let channels = read_u16_le(bytes, payload_start + 2)
+      let sample_rate = read_u32_le(bytes, payload_start + 4)
+      let bits_per_sample = read_u16_le(bytes, payload_start + 14)
+      if audio_format != 1 || channels != 1 || sample_rate != 16000L || bits_per_sample != 16 {
+        return Err(wb_core::InvalidInput(
+          "expected 16-bit PCM mono 16kHz WAV, got format=" + audio_format.to_string() +
+          " ch=" + channels.to_string() + " sr=" + sample_rate.to_string() +
+          " bps=" + bits_per_sample.to_string(),
+        ))
+      }
+      fmt_ok = true
+    } else if eq_tag4(bytes, pos, 100, 97, 116, 97) { // "data"
+      data_start = payload_start
+      data_end = payload_end
+      if fmt_ok {
+        break
+      }
+    }
+    let pad = if (chunk_size & 1L) != 0L { 1 } else { 0 }
+    pos = payload_end + pad
+  }
+
+  if !fmt_ok {
+    return Err(wb_core::InvalidInput("WAV missing fmt chunk"))
+  }
+  if data_start < 0 {
+    return Err(wb_core::InvalidInput("WAV missing data chunk"))
+  }
+  let data_len = data_end - data_start
+  if (data_len % 2) != 0 {
+    return Err(wb_core::InvalidInput("odd trailing byte in 16-bit PCM WAV data chunk"))
+  }
+  let samples : Array[Double] = []
+  let mut i = data_start
+  while i < data_end {
+    let s = read_i16_le(bytes, i)
+    samples.push(s.to_double() / 32768.0)
+    i += 2
+  }
+  Ok(samples)
+}
+
+fn is_finite_f64(x : Double) -> Bool {
+  x == x && x < 1.0e308 && x > -1.0e308
+}
+
+pub fn l2_normalize(v : Array[Double]) -> Unit {
+  let mut norm_sq = 0.0
+  for x in v {
+    norm_sq += x * x
+  }
+  let norm = norm_sq.sqrt()
+  if norm > 1.0e-7 && is_finite_f64(norm) {
+    let n = v.length()
+    for i in 0..n {
+      v[i] = v[i] / norm
+    }
+  }
+}
+
+pub fn cosine_similarity(a : Array[Double], b : Array[Double]) -> Double {
+  let n = a.length()
+  if n == 0 || n != b.length() {
+    return 0.0
+  }
+  let mut dot = 0.0
+  let mut na = 0.0
+  let mut nb = 0.0
+  for i in 0..n {
+    let x = a[i]
+    let y = b[i]
+    if !is_finite_f64(x) || !is_finite_f64(y) {
+      return 0.0
+    }
+    dot += x * y
+    na += x * x
+    nb += y * y
+  }
+  let denom = na.sqrt() * nb.sqrt()
+  if denom <= 1.0e-7 || !is_finite_f64(denom) {
+    return 0.0
+  }
+  let raw = dot / denom
+  if raw < -1.0 { -1.0 } else if raw > 1.0 { 1.0 } else { raw }
+}
+
+pub struct ParsedVoiceprint {
+  pub id : Int64
+  pub display_name : String
+  pub embedding : Array[Double]
+}
+
+pub fn parse_known_voiceprints(known : Array[wb_core::VoiceprintRow]) -> Array[ParsedVoiceprint] {
+  let out : Array[ParsedVoiceprint] = []
+  for vp in known {
+    match json::parse(vp.embedding_json) {
+      Ok(json::JArr(items)) => {
+        let vec : Array[Double] = []
+        let mut ok = true
+        for it in items {
+          match it {
+            json::JFloat(f) => vec.push(f)
+            json::JInt(i) => vec.push(i.to_double())
+            _ => {
+              ok = false
+              break
+            }
+          }
+        }
+        if ok && vec.length() > 0 {
+          out.push(ParsedVoiceprint::{
+            id: vp.id,
+            display_name: vp.display_name,
+            embedding: vec,
+          })
+        }
+      }
+      _ => ()
+    }
+  }
+  out
+}
+
+pub fn match_voiceprint_parsed(
+  embedding : Array[Double],
+  known : Array[ParsedVoiceprint],
+  threshold : Double,
+) -> Option[(Int64, String, Double)] {
+  if embedding.length() == 0 || known.length() == 0 {
+    return None
+  }
+  let mut best : Option[(Int64, String, Double)] = None
+  for vp in known {
+    if vp.embedding.length() != embedding.length() {
+      continue
+    }
+    let score = cosine_similarity(embedding, vp.embedding)
+    if score >= threshold {
+      match best {
+        Some((_, _, bs)) => {
+          if score > bs {
+            best = Some((vp.id, vp.display_name, score))
+          }
+        }
+        None => best = Some((vp.id, vp.display_name, score))
+      }
+    }
+  }
+  best
+}
+
+pub fn match_voiceprint(
+  embedding : Array[Double],
+  known : Array[wb_core::VoiceprintRow],
+  threshold : Double,
+) -> Option[(Int64, String, Double)] {
+  let parsed = parse_known_voiceprints(known)
+  match_voiceprint_parsed(embedding, parsed, threshold)
+}
+
+pub fn resolve_sherpa_dylib_path(w : World, sherpa_bin_dir : String) -> Option[String] {
+  let parent = wb_core::path_parent(sherpa_bin_dir)
+  let base = if parent.length() > 0 { parent } else { "." }
+  let candidate = wb_core::path_join(wb_core::path_join(base, "lib"), "libsherpa-onnx-c-api.dylib")
+  match fs::lstat(w, candidate) {
+    Ok(_) => Some(candidate)
+    Err(_) => None
+  }
+}
+
+fn extract_speaker_embedding_impl(
+  w : World,
+  trusted_root : Option[String],
+  sherpa_bin_dir : String,
+  model_path : String,
+  wav_path : String,
+  num_threads : Int,
+) -> Result[Option[Array[Double]], wb_core::CoreError] {
+  let dylib_candidate = match resolve_sherpa_dylib_path(w, sherpa_bin_dir) {
+    Some(p) => p
+    None => return Ok(None)
+  }
+  let _ = wb_core::verify_sherpa_dylib_provenance(dylib_candidate, sherpa_bin_dir, trusted_root)?
+  let model_ok = match fs::stat(w, model_path) {
+    Ok(m) => match m.kind { fs::File => true; _ => false }
+    Err(_) => false
+  }
+  let wav_ok = match fs::stat(w, wav_path) {
+    Ok(m) => match m.kind { fs::File => true; _ => false }
+    Err(_) => false
+  }
+  if !model_ok || !wav_ok {
+    return Ok(None)
+  }
+  let samples = read_wav_mono_16k_f64(wav_path)?
+  if samples.length() < 1600 {
+    return Ok(None)
+  }
+  match wb_core::sherpa_extract_embedding_f64(
+    dylib_candidate,
+    sherpa_bin_dir,
+    trusted_root,
+    model_path,
+    samples,
+    if num_threads > 0 { num_threads } else { 1 },
+  )? {
+    Some(emb) => {
+      l2_normalize(emb)
+      Ok(Some(emb))
+    }
+    None => Ok(None)
+  }
+}
+
+pub fn extract_speaker_embedding_trusted(
+  w : World,
+  assistant_home : String,
+  sherpa_bin_dir : String,
+  model_path : String,
+  wav_path : String,
+  num_threads : Int,
+) -> Result[Option[Array[Double]], wb_core::CoreError] {
+  extract_speaker_embedding_impl(w, Some(assistant_home), sherpa_bin_dir, model_path, wav_path, num_threads)
+}
+
+pub fn extract_speaker_embedding(
+  w : World,
+  sherpa_bin_dir : String,
+  model_path : String,
+  wav_path : String,
+  num_threads : Int,
+) -> Result[Option[Array[Double]], wb_core::CoreError] {
+  extract_speaker_embedding_impl(w, None, sherpa_bin_dir, model_path, wav_path, num_threads)
+}
+
+fn push_u16_le(out : Array[Int], v : Int) -> Unit {
+  out.push(v & 255)
+  out.push((v >> 8) & 255)
+}
+
+fn push_u32_le(out : Array[Int], v : Int) -> Unit {
+  out.push(v & 255)
+  out.push((v >> 8) & 255)
+  out.push((v >> 16) & 255)
+  out.push((v >> 24) & 255)
+}
+
+fn push_ascii(out : Array[Int], s : String) -> Unit {
+  for i in 0..s.length() {
+    out.push(s[i])
+  }
+}
+
+fn build_test_wav_bytes(samples : Array[Int], extra_chunk : Bool) -> Bytes {
+  let data_len = samples.length() * 2
+  let extra_len = if extra_chunk { 12 } else { 0 }
+  let riff_size = 4 + 24 + extra_len + 8 + data_len
+  let raw : Array[Int] = []
+  push_ascii(raw, "RIFF")
+  push_u32_le(raw, riff_size)
+  push_ascii(raw, "WAVE")
+  push_ascii(raw, "fmt ")
+  push_u32_le(raw, 16)
+  push_u16_le(raw, 1) // PCM
+  push_u16_le(raw, 1) // mono
+  push_u32_le(raw, 16000)
+  push_u32_le(raw, 32000)
+  push_u16_le(raw, 2)
+  push_u16_le(raw, 16)
+  if extra_chunk {
+    push_ascii(raw, "JUNK")
+    push_u32_le(raw, 4)
+    push_ascii(raw, "abcd")
+  }
+  push_ascii(raw, "data")
+  push_u32_le(raw, data_len)
+  for s in samples {
+    let u = if s < 0 { 65536 + s } else { s }
+    push_u16_le(raw, u)
+  }
+  let buf = Bytes::new(raw.length())
+  for i in 0..raw.length() {
+    buf[i] = raw[i].to_byte()
+  }
+  buf
+}
+
+test "voice_speaker_wav_reader_extra_chunks_and_errors" (w : World) {
+  let dir = "/tmp/wb-wav-pion-" + os::pid(w).to_string() + "-" + clock_now_ms(w).to_string()
+  let _ = fs::create_dir_all(w, dir)
+  let wav = wb_core::path_join(dir, "ok.wav")
+  let _ = fs::write_file(w, wav, build_test_wav_bytes([0, 16384, -16384], true))
+  let samples = match read_wav_mono_16k_f64(wav) {
+    Ok(s) => s
+    Err(e) => {
+      let _ = fs::remove_all(w, dir)
+      panic(wb_core::core_error_message(e))
+    }
+  }
+  if samples.length() != 3 || (samples[1] - 0.5).abs() > 0.0001 || (samples[2] + 0.5).abs() > 0.0001 {
+    let _ = fs::remove_all(w, dir)
+    panic("unexpected wav sample values")
+  }
+
+  let bad = wb_core::path_join(dir, "bad.wav")
+  let _ = fs::write_file(w, bad, "NOT_A_WAV".to_bytes())
+  match read_wav_mono_16k_f64(bad) {
+    Ok(_) => {
+      let _ = fs::remove_all(w, dir)
+      panic("bad wav must fail")
+    }
+    Err(_) => ()
+  }
+
+  // Odd trailing byte in PCM data chunk must fail cleanly
+  let odd_base = build_test_wav_bytes([0, 100], false)
+  let odd = Bytes::new(odd_base.length() + 1)
+  for i in 0..odd_base.length() {
+    odd[i] = odd_base[i]
+  }
+  odd[odd_base.length()] = 66.to_byte()
+  let data_len_off = odd.length() - 5 - 4
+  odd[data_len_off] = 5.to_byte()
+  odd[data_len_off + 1] = 0.to_byte()
+  odd[data_len_off + 2] = 0.to_byte()
+  odd[data_len_off + 3] = 0.to_byte()
+  let odd_wav = wb_core::path_join(dir, "odd.wav")
+  let _ = fs::write_file(w, odd_wav, odd)
+  match read_wav_mono_16k_f64(odd_wav) {
+    Ok(_) => {
+      let _ = fs::remove_all(w, dir)
+      panic("odd wav must fail")
+    }
+    Err(_) => ()
+  }
+  let _ = fs::remove_all(w, dir)
+}
+
+test "voice_speaker_cosine_match_and_missing_dylib" (w : World) {
+  let a = [3.0, 4.0]
+  l2_normalize(a)
+  if (a[0] - 0.6).abs() > 0.0001 || (a[1] - 0.8).abs() > 0.0001 {
+    panic("l2_normalize wrong")
+  }
+  if (cosine_similarity(a, [0.6, 0.8]) - 1.0).abs() > 0.0001 {
+    panic("cosine similarity wrong")
+  }
+  if cosine_similarity(a, [1.0]) != 0.0 {
+    panic("dim mismatch must be 0")
+  }
+  let known = [
+    wb_core::VoiceprintRow::{
+      id: 1L,
+      display_name: "Alice",
+      embedding_json: "[0.6,0.8]",
+      embedding_dim: 2L,
+      sample_count: 1L,
+      source_record_id: None,
+      created_at: "2026-12-22T00:00:00Z",
+      updated_at: "2026-12-22T00:00:00Z",
+    },
+    wb_core::VoiceprintRow::{
+      id: 2L,
+      display_name: "Bob",
+      embedding_json: "[0.0,1.0]",
+      embedding_dim: 2L,
+      sample_count: 1L,
+      source_record_id: None,
+      created_at: "2026-12-22T00:00:00Z",
+      updated_at: "2026-12-22T00:00:00Z",
+    },
+  ]
+  match match_voiceprint(a, known, 0.90) {
+    Some((id, name, _)) => {
+      if id != 1L || name != "Alice" { panic("wrong match") }
+    }
+    None => panic("expected Alice match")
+  }
+  match match_voiceprint([-0.6, -0.8], known, 0.5) {
+    Some(_) => panic("opposite vector must not match")
+    None => ()
+  }
+  match extract_speaker_embedding(w, "/nonexistent/bin", "/nonexistent/model.onnx", "/nonexistent/a.wav", 2) {
+    Ok(None) => ()
+    _ => panic("missing dylib must return Ok(None)")
+  }
+}
+
+test "voice_speaker_provenance_and_symlink_wav_rejection" (w : World) {
+  let dir = "/tmp/wb-prov-pion-" + os::pid(w).to_string() + "-" + clock_now_ms(w).to_string()
+  let lib_dir = wb_core::path_join(dir, "lib")
+  let bin_dir = wb_core::path_join(dir, "bin")
+  let _ = fs::create_dir_all(w, lib_dir)
+  let _ = fs::create_dir_all(w, bin_dir)
+
+  let real_file = wb_core::path_join(dir, "real.dylib")
+  let _ = fs::write_file(w, real_file, "fake".to_bytes())
+  let _ = wb_core::chmod_path(real_file, 420) // 0o644
+
+  let sym_dylib = wb_core::path_join(lib_dir, "libsherpa-onnx-c-api.dylib")
+  let _ = fs::symlink_file(w, real_file, sym_dylib)
+  match wb_core::verify_sherpa_dylib_provenance(sym_dylib, bin_dir, Some(dir)) {
+    Ok(_) => {
+      let _ = fs::remove_all(w, dir)
+      panic("symlink dylib must be rejected")
+    }
+    Err(_) => ()
+  }
+  let _ = fs::remove_file(w, sym_dylib)
+
+  let _ = fs::write_file(w, sym_dylib, "fake".to_bytes())
+  let _ = wb_core::chmod_path(sym_dylib, 438) // 0o666
+  match wb_core::verify_sherpa_dylib_provenance(sym_dylib, bin_dir, Some(dir)) {
+    Ok(_) => {
+      let _ = fs::remove_all(w, dir)
+      panic("writable dylib must be rejected")
+    }
+    Err(_) => ()
+  }
+
+  let _ = wb_core::chmod_path(sym_dylib, 420) // 0o644
+  let _ = wb_core::chmod_path(lib_dir, 509) // 0o775
+  match wb_core::verify_sherpa_dylib_provenance(sym_dylib, bin_dir, Some(dir)) {
+    Ok(_) => {
+      let _ = fs::remove_all(w, dir)
+      panic("writable parent dir must be rejected")
+    }
+    Err(_) => ()
+  }
+
+  let _ = wb_core::chmod_path(lib_dir, 493) // 0o755
+  match wb_core::verify_sherpa_dylib_provenance(sym_dylib, bin_dir, Some(dir)) {
+    Ok(_) => ()
+    Err(e) => {
+      let _ = fs::remove_all(w, dir)
+      panic("safe dylib should pass: " + wb_core::core_error_message(e))
+    }
+  }
+
+  let real_wav = wb_core::path_join(dir, "real.wav")
+  let _ = fs::write_file(w, real_wav, build_test_wav_bytes([0, 100], false))
+  let sym_wav = wb_core::path_join(dir, "sym.wav")
+  let _ = fs::symlink_file(w, real_wav, sym_wav)
+  match read_wav_mono_16k_f64(sym_wav) {
+    Ok(_) => {
+      let _ = fs::remove_all(w, dir)
+      panic("symlink wav must be rejected")
+    }
+    Err(_) => ()
+  }
+  let _ = fs::remove_all(w, dir)
+}

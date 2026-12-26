@@ -1,0 +1,392 @@
+///| Tests for persona_learner.rs part A: reply-text cleaning, role context / management routing,
+///| audience classification (5 buckets, overrides, privacy exclusion), departed matchers, entities.json
+///| loading hardening, edit distance, topic keywords and the pure auto-close helpers.
+
+import "fs"
+import "json"
+import "wb_core"
+
+fn pla_t_dir(w : World, tag : String) -> String {
+  match fs::create_temp_dir(w, "/tmp", "wb-pla-" + tag + "-*") {
+    Ok(p) => p
+    Err(e) => panic(e.message)
+  }
+}
+
+fn pla_t_write(w : World, path : String, text : String) -> Unit {
+  match fs::write_file(w, path, text.to_bytes()) {
+    Ok(_) => ()
+    Err(e) => panic("write " + path + ": " + e.message)
+  }
+}
+
+fn pla_t_json(text : String) -> json::JsonValue {
+  match json::parse(text) {
+    Ok(v) => v
+    Err(e) => panic("json: " + e + " in " + text)
+  }
+}
+
+pub fn pla_t_config(w : World, home : String, persona_json : String) -> wb_core::Config {
+  let text = "{\"schema_version\":1,\"global\":{\"dry_run\":true},\"persona\":" + persona_json +
+  ",\"llm\":{\"base_url\":\"https://api.example.com/v1\",\"default_model\":\"mock\"},\"tasks\":{},\"channels\":{},\"groups\":{}}"
+  pla_t_write(w, wb_core::path_join(home, "monitor_config.json"), text)
+  match wb_core::Config::load_snapshot(w, home) {
+    Ok(c) => c
+    Err(e) => panic("load_snapshot: " + wb_core::core_error_message(e))
+  }
+}
+
+pub fn pla_t_item(id : Int64, channel : String, chat_id : String, title : String, summary : String, source_ref : String) -> wb_core::ItemRow {
+  wb_core::ItemRow::{
+    id: id,
+    event_id: None,
+    channel: channel,
+    chat_id: chat_id,
+    priority: "P1",
+    kind: "action",
+    relation: "",
+    title: title,
+    summary: summary,
+    source_ref: source_ref,
+    provenance: "external_untrusted",
+    status: "open",
+    occurred_at: "2026-12-22T09:00:00+08:00",
+    created_at: "2026-12-22T09:00:00+08:00",
+    updated_at: "2026-12-22T09:00:00+08:00",
+    entity: "",
+    action_needed: "reply",
+    owner: "",
+    due: "",
+    resolution_note: "",
+    snoozed_until: "",
+  }
+}
+
+test "pla_clean_episode_reply_text_strips_transport_media_and_attachment_lines" {
+  let raw = "[EXTERNAL_PRIORITY+1] [media_missing]\n" + "[media: /tmp/a.jpg]\n" +
+  "<file key=\"f1\" name=\"a.xlsx\"/>\n" + "<image key=\"i1\"/>\n" + "<img src=\"x\"/>\n" +
+  "<audio key=\"a1\"/>\n" + "<video key=\"v1\"/>\n" + "<media key=\"m1\"/>\n" + "![Image](img_1)\n" +
+  "manual.pdf\n" + "明天上午发你\n" + "看下 manual.pdf 第三页"
+  assert(clean_episode_reply_text(raw) == "明天上午发你\n看下 manual.pdf 第三页", "got: " + clean_episode_reply_text(raw))
+  assert(clean_episode_reply_text("report.XLSX\n[media_missing]") == "")
+  assert(clean_episode_reply_text("[external_priority] 收到") == "收到")
+  assert(clean_episode_reply_text("<p>第一段</p><p>第二段<br/>第三行</p>") == "第一段\n第二段\n第三行")
+  assert(clean_episode_reply_text("温度 <5 或 a < b > c") == "温度 <5 或 a < b > c")
+}
+
+test "pla_strip_markdown_and_xml_tags_handle_edge_cases" {
+  assert(clean_episode_reply_text("![a] keep ![b](img_1) end") == "![a] keep end")
+  assert(clean_episode_reply_text("<file key=\"f1\"></file>正文<file/path>") == "正文<file/path>")
+  // CRLF input lines are normalised, unicode whitespace collapses, bare filenames dropped.
+  assert(clean_episode_reply_text("a\r\n\u{3000}b\u{00a0}c  d\r\nREADME.docx\r\n") == "a\nb c d")
+  // Feishu rich-text nested bold (`****`) and self-links (`[url](url)`) are normalized cleanly.
+  let feishu_md = "A new **ACME FA10 update (****v1.0.0****)** is ready:\n**[https://example.com/a](https://example.com/a)**\n- **Note:** 2 * 3 = 6"
+  let expected_md = "A new ACME FA10 update (v1.0.0) is ready:\nhttps://example.com/a\n- Note: 2 * 3 = 6"
+  assert(clean_episode_reply_text(feishu_md) == expected_md, "got: " + clean_episode_reply_text(feishu_md))
+}
+
+test "pla_build_role_context_and_management_routing_respect_departed_and_overrides" (w : World) {
+  let tmp = pla_t_dir(w, "role")
+  let cfg = pla_t_config(
+    w,
+    tmp,
+    "{\"enabled\":true,\"audience_overrides\":{\"50000000007@chatroom\":\"supplier\"}}",
+  )
+  let entities = pla_t_json(
+    "{\"contacts\":[" +
+    "{\"name\":\"Alex\",\"aliases\":[\"Director A\"],\"department\":\"总经办\",\"role\":\"高管\"}," +
+    "{\"name\":\"Bob\",\"department\":\"供应链\",\"role\":\"采购 13800138000\"}," +
+    "{\"name\":\"OldStaff\",\"department\":\"研发\",\"role\":\"测试\",\"departed\":true}" +
+    "],\"excluded_work_scopes\":[{\"scope\":\"仓库盘点\",\"owner\":\"Bob\",\"note\":\"联系 13800138000\"}]}",
+  )
+  let role_ctx = build_role_context_from_entities(Some(entities))
+  assert(role_ctx.contains("Alex（Director A；总经办；高管）"), role_ctx)
+  assert(role_ctx.contains("Bob（供应链；采购"), role_ctx)
+  assert(role_ctx.contains("排除职责：仓库盘点（负责人：Bob；说明：联系"), role_ctx)
+  assert(!role_ctx.contains("OldStaff"), role_ctx)
+  assert(!role_ctx.contains("13800138000"), role_ctx)
+
+  let base_item = wb_core::ItemRow::{
+    ..pla_t_item(1L, "wechat", "50000000006@chatroom", "进度确认", "Alex要求下周一前同步测试结论", "wechat:50000000006@chatroom:研发内部群"),
+    entity: "SK27",
+  }
+  assert(classify_item_audience_bucket(cfg, Some(entities), base_item) == Some("management"))
+
+  let overridden = wb_core::ItemRow::{
+    ..base_item,
+    chat_id: "50000000007@chatroom",
+    source_ref: "wechat:50000000007@chatroom:采购群",
+  }
+  assert(classify_item_audience_bucket(cfg, Some(entities), overridden) == Some("supplier"))
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "pla_management_routing_enforces_word_boundary_and_internal_team_scope" (w : World) {
+  let tmp = pla_t_dir(w, "mgmt")
+  let cfg = pla_t_config(w, tmp, "{\"enabled\":true}")
+  let entities = pla_t_json(
+    "{\"contacts\":[" +
+    "{\"name\":\"Al\",\"aliases\":[\"CL\"],\"department\":\"总经办\",\"role\":\"高管\"}," +
+    "{\"name\":\"FamilyMember\",\"department\":\"家庭\",\"tags\":[\"family\"]}]}",
+  )
+  // Overseas client chat must never be hijacked to management.
+  let overseas = pla_t_item(1L, "whatsapp", "120363000001@g.us", "CLI tool update", "CL要求周五前确认版本", "whatsapp:120363000001@g.us")
+  assert(classify_item_audience_bucket(cfg, Some(entities), overseas) == Some("overseas_client"))
+
+  // Internal team with substring collisions ("CLI", "Total:") must stay internal_team.
+  let internal_collision = pla_t_item(
+    2L,
+    "wechat",
+    "50000000006@chatroom",
+    "CLI tool update",
+    "Total: 500 units, AlphaMod pending",
+    "wechat:50000000006@chatroom:研发内部群",
+  )
+  assert(classify_item_audience_bucket(cfg, Some(entities), internal_collision) == Some("internal_team"))
+
+  // A real management attribution still routes to management; a word-boundary miss does not.
+  let attributed = pla_t_item(3L, "wechat", "50000000006@chatroom", "Al: 请确认", "", "wechat:50000000006@chatroom:研发内部群")
+  assert(classify_item_audience_bucket(cfg, Some(entities), attributed) == Some("management"))
+  let boundary_miss = pla_t_item(4L, "wechat", "50000000006@chatroom", "Alpha 版本", "Albert要求确认", "wechat:50000000006@chatroom:研发内部群")
+  assert(classify_item_audience_bucket(cfg, Some(entities), boundary_miss) == Some("internal_team"))
+
+  // Private contact must not appear in role context.
+  let role_ctx = build_role_context_from_entities(Some(entities))
+  assert(!role_ctx.contains("FamilyMember"), role_ctx)
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "pla_audience_buckets_are_the_five_core_buckets" {
+  assert(wb_core::AUDIENCE_BUCKETS.length() == 5)
+  for b in ["internal_team", "management", "supplier", "overseas_client", "domestic_client_sales"] {
+    assert(canonical_bucket(b) == Some(b), b)
+    assert(canonical_bucket("  " + b + " ") == Some(b), b)
+  }
+  assert(canonical_bucket("Management").is_none())
+  assert(canonical_bucket("all").is_none())
+  assert(canonical_bucket("").is_none())
+}
+
+test "pla_classify_audience_bucket_priority_privacy_and_heuristics" (w : World) {
+  let tmp = pla_t_dir(w, "cls")
+  let cfg = pla_t_config(
+    w,
+    tmp,
+    "{\"enabled\":true,\"audience_overrides\":{\"oc_over\":\"management\",\"私人采购群\":\"supplier\"}}",
+  )
+  let ents = pla_t_json(
+    "{\"groups\":[{\"chat_id\":\"oc_ent\",\"name\":\"报价沟通\",\"audience_bucket\":\"supplier\"}," +
+    "{\"chat_id\":\"oc_priv\",\"name\":\"周末聚餐\",\"tags\":[\"family\"]}]," +
+    "\"suppliers\":{\"oc_sup\":{\"name\":\"华星\"}},\"clients\":[{\"id\":\"oc_cli\",\"name\":\"某客户\"}]," +
+    "\"chat_names\":{\"oc_named\":\"重要客户群\",\"oc_opq\":\"ou_demo_deadbeef\"}}",
+  )
+  // Priority 1: config override beats the entity bucket and heuristics.
+  assert(classify_audience_bucket(cfg, Some(ents), "feishu", "oc_over", "", "") == Some("management"))
+  // Priority 2: entity audience_bucket / section hint.
+  assert(classify_audience_bucket(cfg, Some(ents), "feishu", "oc_ent", "报价沟通", "") == Some("supplier"))
+  assert(classify_audience_bucket(cfg, Some(ents), "feishu", "oc_sup", "", "") == Some("supplier"))
+  assert(classify_audience_bucket(cfg, Some(ents), "feishu", "oc_cli", "某客户", "") == Some("domestic_client_sales"))
+  // Entity privacy exclusion wins even over a matching config override.
+  let cfg2 = pla_t_config(w, tmp, "{\"enabled\":true,\"audience_overrides\":{\"oc_priv\":\"management\"}}")
+  assert(classify_audience_bucket(cfg2, Some(ents), "feishu", "oc_priv", "周末聚餐", "").is_none())
+  // Private keywords in name / chat id / sender fail closed.
+  assert(classify_audience_bucket(cfg, None, "wechat", "x@chatroom", "Family 群", "").is_none())
+  assert(classify_audience_bucket(cfg, None, "wechat", "private_room", "x", "").is_none())
+  assert(classify_audience_bucket(cfg, None, "wechat", "r1", "采购群", "家人").is_none())
+  // Resolved display name (chat_names) feeds the heuristics when chat_name is empty or equals chat id.
+  assert(classify_audience_bucket(cfg, Some(ents), "wechat", "oc_named", "oc_named", "") == Some("domestic_client_sales"))
+  // Opaque ids are never used as display names.
+  assert(resolve_chat_display_name(cfg, Some(ents), "feishu", "oc_opq").is_none())
+  assert(resolve_chat_display_name(cfg, Some(ents), "feishu", "oc_named") == Some("重要客户群"))
+  assert(resolve_chat_display_name(cfg, Some(ents), "feishu", "  ").is_none())
+  // Priority 3 heuristics.
+  assert(classify_audience_bucket(cfg, None, "whatsapp", "123@g.us", "x", "") == Some("overseas_client"))
+  assert(classify_audience_bucket(cfg, None, "feishu_im", "oc_1", "Overseas Support", "") == Some("overseas_client"))
+  assert(classify_audience_bucket(cfg, None, "feishu", "oc_2", "供应商周会", "") == Some("supplier"))
+  assert(classify_audience_bucket(cfg, None, "wechat", "r2@chatroom", "闲聊", "") == Some("internal_team"))
+  assert(classify_audience_bucket(cfg, None, "telegram", "t1", "闲聊", "").is_none())
+  // Config override by chat name; unknown ids have no override.
+  assert(lookup_override_bucket(cfg, "zzz", "私人采购群") == Some("supplier"))
+  assert(lookup_override_bucket(cfg, "unknown_id", "").is_none())
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "pla_collect_departed_matchers_and_is_departed_object" {
+  let ents = pla_t_json(
+    "{\"departed\":[\"  Zed \",{\"wechat_id\":\"WX_Old\",\"name\":\"Old One\",\"aliases\":[\"OO\",\"\"]},5]," +
+    "\"contacts\":[{\"name\":\"Gone\",\"status\":\"Resigned\",\"open_id\":\"OU_1\"},{\"name\":\"Here\"}]," +
+    "\"members\":[{\"display_name\":\"Away\",\"departed\":true,\"alias\":\"Aw\"},\"junk\"]}",
+  )
+  let (ids, names) = collect_departed_matchers(Some(ents))
+  assert(ids.contains("zed") && names.contains("zed"))
+  assert(ids.contains("wx_old") && names.contains("old one") && names.contains("oo"))
+  assert(ids.contains("ou_1") && names.contains("gone"))
+  assert(names.contains("away") && names.contains("aw"))
+  assert(!names.contains("here") && !ids.contains("here"))
+  let (ids0, names0) = collect_departed_matchers(None)
+  assert(ids0.is_empty() && names0.is_empty())
+  assert(is_departed_object(pla_t_json("{\"status\":\" Inactive \"}")))
+  assert(is_departed_object(pla_t_json("{\"status\":\"offboarded\"}")))
+  assert(!is_departed_object(pla_t_json("{\"status\":\"active\"}")))
+  assert(!is_departed_object(pla_t_json("{\"departed\":false}")))
+  assert(!is_departed_object(pla_t_json("{\"departed\":\"true\"}")))
+}
+
+test "pla_load_entities_json_refuses_symlink_oversize_and_garbage" (w : World) {
+  let tmp = pla_t_dir(w, "ent")
+  assert(load_entities_json(w, tmp).is_none(), "missing")
+  pla_t_write(w, wb_core::path_join(tmp, "entities.json"), "{\"contacts\":[]}")
+  assert(load_entities_json(w, tmp).is_some(), "regular file")
+  pla_t_write(w, wb_core::path_join(tmp, "entities.json"), "{ not json")
+  assert(load_entities_json(w, tmp).is_none(), "garbage")
+
+  // Oversized (> 2 MiB) is refused.
+  let unit_sb = StringBuilder()
+  for _ in 0..1024 {
+    unit_sb.write_string("0123456789")
+  }
+  let unit = unit_sb.to_string()
+  let big = StringBuilder()
+  big.write_string("{\"pad\":\"")
+  for _ in 0..220 {
+    big.write_string(unit)
+  }
+  big.write_string("\"}")
+  pla_t_write(w, wb_core::path_join(tmp, "entities.json"), big.to_string())
+  assert(load_entities_json(w, tmp).is_none(), "oversize")
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "pla_load_entities_json_refuses_symlinked_file" (w : World) {
+  let tmp = pla_t_dir(w, "sym")
+  let target = wb_core::path_join(tmp, "real.json")
+  pla_t_write(w, target, "{\"contacts\":[]}")
+  match fs::symlink(w, target, wb_core::path_join(tmp, "entities.json")) {
+    Ok(_) => ()
+    Err(e) => panic("symlink: " + e.message)
+  }
+  assert(load_entities_json(w, tmp).is_none(), "symlinked entities.json must be refused")
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "pla_normalized_edit_distance_is_char_level_and_bounded" {
+  assert(normalized_edit_distance("", "") == 0.0)
+  assert(normalized_edit_distance("  ", "") == 0.0)
+  assert(normalized_edit_distance("abc", "") == 1.0)
+  assert(normalized_edit_distance("", "abc") == 1.0)
+  assert(normalized_edit_distance("abc", "abc") == 0.0)
+  assert(normalized_edit_distance("  abc  ", "abc") == 0.0)
+  assert(normalized_edit_distance("kitten", "sitting") == 3.0 / 7.0)
+  assert(normalized_edit_distance("sitting", "kitten") == 3.0 / 7.0)
+  // Chinese is compared per char, not per byte.
+  assert(normalized_edit_distance("收到了", "收到啦") == 1.0 / 3.0)
+  assert(normalized_edit_distance("abc", "xyz") == 1.0)
+}
+
+test "pla_chat_name_and_chat_id_from_source_ref" {
+  assert(chat_name_from_source_ref("wechat", "r1@chatroom", "wechat:r1@chatroom:采购群") == "采购群")
+  assert(chat_name_from_source_ref("wechat", "", "wechat:r1@chatroom:采购群") == "采购群")
+  assert(chat_name_from_source_ref("wechat", "r1@chatroom", "wechat:r1@chatroom") == "")
+  assert(chat_name_from_source_ref("wechat", "r1", "wechat:研发群") == "研发群")
+  assert(chat_name_from_source_ref("feishu", "oc_1", "audio:周会录音") == "周会录音")
+  assert(chat_name_from_source_ref("feishu", "oc_1", "minutes:abc(项目复盘)") == "项目复盘")
+  assert(chat_name_from_source_ref("feishu", "oc_1", "minutes:abc()") == "")
+  assert(chat_name_from_source_ref("feishu", "oc_1", "") == "")
+  assert(chat_id_from_item_source_ref("feishu", "feishu:chat:oc_1:extra") == "oc_1")
+  assert(chat_id_from_item_source_ref("wechat", "wechat:r1@chatroom:采购群") == "r1@chatroom")
+  assert(chat_id_from_item_source_ref("slack", "slack:C123:foo") == "C123")
+  assert(chat_id_from_item_source_ref("slack", "other") == "")
+  assert(chat_id_from_item_source_ref("", "wx:") == "")
+}
+
+test "pla_is_low_signal_reply_and_substantive_message" {
+  assert(is_low_signal_reply(""))
+  assert(is_low_signal_reply("[media_missing]"))
+  assert(is_low_signal_reply("@张三 "))
+  assert(is_low_signal_reply("收到。"))
+  assert(is_low_signal_reply("好的!!!"))
+  assert(is_low_signal_reply("ok"))
+  assert(is_low_signal_reply("可以"))
+  assert(is_low_signal_reply("abc"))
+  assert(is_low_signal_reply("Thanks!"))
+  assert(!is_low_signal_reply("明天上午把报价发你"))
+  assert(!is_low_signal_reply("@张三 明天上午把报价发你"))
+  assert(is_substantive_message("你好，请问报价"))
+  assert(!is_substantive_message("[图片]"))
+  assert(!is_substantive_message("@Sam\u{2005}"))
+  assert(strip_noise_and_mentions("@Sam\u{2005}看一下[Image]这个") == "看一下这个")
+  assert(strip_noise_and_mentions("@Sam@Tom x") == "x")
+  assert(strip_noise_and_mentions("@Sam@Tom") == "")
+}
+
+test "pla_extract_topic_keywords_splits_cjk_and_caps_at_five" {
+  let item = wb_core::ItemRow::{ ..pla_t_item(1L, "wechat", "c", "确认色板寄样及打样时间", "", "x"), entity: "AlphaMod / SK27" }
+  let kws = extract_topic_keywords(item)
+  assert(kws.contains("AlphaMod"), kws.join(","))
+  assert(kws.contains("SK27"), kws.join(","))
+  assert(kws.contains("色板寄样"), kws.join(","))
+  assert(kws.contains("色板") && kws.contains("寄样"), kws.join(","))
+  assert(kws.length() == MAX_TOPIC_KEYWORDS, kws.join(","))
+  let quote = wb_core::ItemRow::{ ..pla_t_item(4L, "wechat", "c", "打样报价", "", "x"), entity: "" }
+  let q = extract_topic_keywords(quote)
+  assert(q.length() == 3 && q[0] == "打样报价" && q[1] == "打样" && q[2] == "报价", q.join(","))
+  let many = wb_core::ItemRow::{ ..pla_t_item(2L, "wechat", "c", "aa bb cc dd ee ff gg alpha", "", "x"), entity: "" }
+  assert(extract_topic_keywords(many).length() == 5)
+  // Case-insensitive dedupe, single chars and pure splitter tokens dropped.
+  let dup = wb_core::ItemRow::{ ..pla_t_item(3L, "wechat", "c", "Alpha alpha 的 x 确认", "", "x"), entity: "ALPHA" }
+  let d = extract_topic_keywords(dup)
+  assert(d.length() == 1 && d[0] == "ALPHA", d.join(","))
+}
+
+test "pla_overlap_tokens_and_auto_close_scoring" {
+  let toks = extract_overlap_tokens("Hello 打样报价 ok V2 x")
+  assert(toks.contains("hello") && toks.contains("ok") && toks.contains("v2"))
+  assert(toks.contains("打样") && toks.contains("样报") && toks.contains("报价"))
+  assert(!toks.contains("x"))
+  let content = extract_content_overlap_tokens("Hello 打样报价 ok V2 123 确认")
+  assert(content.contains("hello") && content.contains("打样"))
+  assert(!content.contains("ok") && !content.contains("v2") && !content.contains("123") && !content.contains("确认"))
+
+  // A single 3-char CJK word (2 bigrams) is not strong enough; 打样报价 (3 bigrams, 4 chars) is.
+  let weak = content_overlap_score(extract_overlap_tokens("下周五"), extract_overlap_tokens("下周五交付"))
+  assert(weak == 0, "weak=" + weak.to_string())
+  let strong = content_overlap_score(extract_overlap_tokens("打样报价"), extract_overlap_tokens("跟进打样报价"))
+  assert(strong >= 4, "strong=" + strong.to_string())
+  // Two ASCII hits are strong on their own.
+  assert(content_overlap_score(extract_overlap_tokens("alphamod firmware"), extract_overlap_tokens("alphamod firmware v2")) == 4)
+
+  assert(reply_looks_non_closing(""))
+  assert(reply_looks_non_closing("是这样吗？"))
+  assert(reply_looks_non_closing("is it done?"))
+  assert(reply_looks_non_closing("我晚点看下"))
+  assert(!reply_looks_non_closing("报价已发出"))
+
+  assert(source_ref_matches_chat("feishu:chat:oc_1:x", "feishu", "oc_1", ""))
+  assert(source_ref_matches_chat("wechat:r1@chatroom:采购群", "wechat", "r1@chatroom", ""))
+  assert(source_ref_matches_chat("wechat:采购群", "wechat", "", "采购群"))
+  assert(!source_ref_matches_chat("wechat:r2@chatroom", "wechat", "r1@chatroom", ""))
+  assert(!source_ref_matches_chat("", "wechat", "r1", ""))
+}
+
+test "pla_text_helpers_match_rust_unicode_semantics" {
+  assert(pla_trim("\u{3000} 你好\u{00a0}\n") == "你好")
+  assert(pla_trim_start("  x ") == "x ")
+  assert(pla_trim_end("  x \u{2005}") == "  x")
+  assert(pla_char_count("a中😀") == 3)
+  assert(truncate_chars("你好世界", 2) == "你好…")
+  assert(truncate_chars("你好", 2) == "你好")
+  assert(contains_private_keyword("My FAMILY chat"))
+  assert(!contains_private_keyword("供应商"))
+  assert(pla_lines("a\r\n\nb\n") == ["a", "", "b"])
+  assert(pla_lines("").length() == 0)
+  assert(pla_split_whitespace("  a\u{3000}b \t c ") == ["a", "b", "c"])
+  assert(map_hint_to_bucket("Executive Team") == Some("management"))
+  assert(map_hint_to_bucket("海外渠道") == Some("overseas_client"))
+  assert(map_hint_to_bucket("  ").is_none())
+  assert(matches_with_ascii_word_boundary("Al: hi", "Al:"))
+  assert(!matches_with_ascii_word_boundary("CLI: hi", "LI:"))
+  assert(starts_with_ascii_word_boundary("Al 要求", "Al"))
+  assert(!starts_with_ascii_word_boundary("Alpha", "Al"))
+  assert(starts_with_ascii_word_boundary("张三要求", "张三"))
+}

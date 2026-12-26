@@ -1,0 +1,244 @@
+import "fs"
+import "ioerr"
+import "os"
+import "wb_core"
+
+pub fn resolve_path_template(w : World, raw : String, assistant_home : String) -> String {
+  wb_core::resolve_path_template(w,raw,assistant_home)
+}
+
+fn resolve_executable_bin(w : World, raw : String, home : String) -> String {
+  let bin = raw.trim()
+  if bin == "~" || bin.starts_with("~/") || bin.contains("$HOME") || bin.contains("${HOME}") ||
+    bin.contains("$ASSISTANT_HOME") || bin.contains("${ASSISTANT_HOME}") {
+    return resolve_path_template(w,bin,home)
+  }
+  bin
+}
+
+pub fn target_folder_for(mode : String, has_invoice : Bool, offset : Option[String]) -> String {
+  match mode {
+    "real" => if has_invoice { "待报销发票" } else { "待报销发票/无发票报销" }
+    "offset" => if !has_invoice { "无票截图-待抵票" }
+      else if ["toll","etc","高速费","高速费抵票"].contains(offset.unwrap_or("")) { "高速费抵票" }
+      else { "加油餐饮等抵票" }
+    _ => "非报销归档"
+  }
+}
+
+fn inv_io[T](r : Result[T,ioerr::IoError]) -> Result[T,wb_core::CoreError] {
+  match r { Ok(x) => Ok(x), Err(e) => Err(wb_core::Io(e.message)) }
+}
+
+// Anchor every descent at an open directory, including newly created components.
+// /tmp and /var are system aliases on Darwin, never resolve arbitrary user links.
+fn inv_dir(w : World, path : String, create : Bool) -> Result[fs::Dir,wb_core::CoreError] {
+  if path.is_empty() || path.contains("\x00") || path.split("/").contains("..") {
+    return Err(wb_core::InvalidInput("unsafe directory: "+path))
+  }
+  let mut base = if path.starts_with("/") { "/" } else { "." }
+  let mut tail = path
+  for alias in ["/tmp","/var"] {
+    if path == alias || path.starts_with(alias+"/") {
+      if fs::read_link(w,alias) is Ok(link) {
+        if link == "private"+alias || link == "/private"+alias {
+          base = "/private"+alias
+          tail = path.slice(alias.length(),path.length())
+        }
+      }
+    }
+  }
+  let mut dir = inv_io(fs::open_dir(w,base))?
+  for part in tail.split("/") {
+    if part == "" || part == "." { continue }
+    let mut next = fs::open_subdir(w,dir,part)
+    if create && next.is_err() {
+      if fs::dir_create_dir(w,dir,part,448L) is Err(err) {
+        if !ioerr::is_already_exists(err) {
+          let _ = fs::dir_close(w,dir)
+          return Err(wb_core::Io(err.message))
+        }
+      }
+      next = fs::open_subdir(w,dir,part)
+    }
+    let _ = fs::dir_close(w,dir)
+    dir = inv_io(next)?
+  }
+  Ok(dir)
+}
+
+fn inv_mkdir(w : World, path : String) -> Result[Unit,wb_core::CoreError] {
+  inv_io(fs::dir_close(w,inv_dir(w,path,true)?))
+}
+
+pub fn ensure_invoice_folders(w : World, root : String) -> Result[Unit,wb_core::CoreError] {
+  for sub in ["待分类","待报销发票/无发票报销","加油餐饮等抵票","高速费抵票","无票截图-待抵票","非报销归档"] {
+    inv_mkdir(w,wb_core::path_join(root,sub))?
+  }
+  Ok(())
+}
+
+fn inv_split_name(name : String) -> (String,String) {
+  let mut pos = name.length()-1
+  while pos > 0 {
+    if name[pos] == 46 { return (name.slice(0,pos),name.slice(pos,name.length())) }
+    pos -= 1
+  }
+  (name,"")
+}
+
+fn inv_extension(path : String) -> String {
+  let ext = inv_split_name(wb_core::path_basename(path)).1
+  if ext.is_empty() { "" } else { wb_core::ascii_lower(ext.slice(1,ext.length())) }
+}
+
+fn inv_open_regular(w : World, dir : fs::Dir, name : String) -> Result[fs::File,wb_core::CoreError] {
+  let meta = inv_io(fs::dir_symlink_metadata_at(w,dir,name))?
+  if meta.kind != fs::File { return Err(wb_core::InvalidInput("not a regular file: "+name)) }
+  let f = inv_io(fs::dir_open_file(w,dir,name,fs::OpenOptions::{..fs::open_options(),read:true,nofollow:true}))?
+  if fs::file_metadata(w,f) is Ok(m) {
+    if m.kind == fs::File && m.dev == meta.dev && m.ino == meta.ino { return Ok(f) }
+  }
+  let _ = fs::close(w,f)
+  Err(wb_core::Io("file changed: "+name))
+}
+
+fn inv_read_bytes(w : World, path : String, cap : Int) -> Result[Bytes,wb_core::CoreError] {
+  let dir = inv_dir(w,wb_core::path_parent(path),false)?
+  let opened = inv_open_regular(w,dir,wb_core::path_basename(path))
+  let _ = fs::dir_close(w,dir)
+  let file = opened?
+  let res = inv_read_handle(w,file,cap)
+  let _ = fs::close(w,file)
+  res
+}
+
+fn inv_read_handle(w : World, file : fs::File, cap : Int) -> Result[Bytes,wb_core::CoreError] {
+  let size = inv_io(fs::file_metadata(w,file))?.size
+  if size < 0L || size > cap.to_int64() { return Err(wb_core::InvalidInput("invoice file exceeds byte limit")) }
+  let data = Bytes::new(size.to_int())
+  let mut n = 0
+  while n < data.length() {
+    let got = inv_io(fs::read_into(w,file,data,n,data.length()-n))?
+    if got <= 0 { return Err(wb_core::Io("short invoice read")) }
+    n += got
+  }
+  if inv_io(fs::file_metadata(w,file))?.size != size { return Err(wb_core::Io("invoice changed during read")) }
+  Ok(data)
+}
+
+fn inv_temp_write(w : World, dir : fs::Dir, write : (fs::File) -> Result[Unit,wb_core::CoreError]) -> Result[String,wb_core::CoreError] {
+  let opts = fs::OpenOptions::{..fs::open_options(),write:true,create_new:true,nofollow:true,mode:384}
+  for i in 0..1000 {
+    let name = ".invoice.tmp."+os::pid(w).to_string()+"."+i.to_string()
+    let file = match fs::dir_open_file(w,dir,name,opts) {
+      Ok(f) => f
+      Err(e) => {
+        if ioerr::is_already_exists(e) { continue }
+        return Err(wb_core::Io(e.message))
+      }
+    }
+    let wrote = match write(file) { Ok(_) => inv_io(fs::sync(w,file)), Err(e) => Err(e) }
+    let closed = inv_io(fs::close(w,file))
+    if wrote.is_err() || closed.is_err() {
+      let _ = fs::dir_remove_file(w,dir,name)
+      wrote?
+      closed?
+    }
+    return Ok(name)
+  }
+  Err(wb_core::Io("too many invoice temporary files"))
+}
+
+fn inv_publish(w : World, dir : fs::Dir, name : String, data : Bytes, unique : Bool) -> Result[String,wb_core::CoreError] {
+  let tmp = inv_temp_write(w,dir,fn(f : fs::File) -> Result[Unit,wb_core::CoreError] { inv_io(fs::write_all(w,f,data)) })?
+  let (stem,ext) = inv_split_name(name)
+  for i in 1..1000 {
+    let target = if i == 1 { name } else { stem+"_"+i.to_string()+ext }
+    match fs::dir_rename_noreplace(w,dir,tmp,dir,target) {
+      Ok(_) => return Ok(target)
+      Err(e) => {
+        if unique && ioerr::is_already_exists(e) { continue }
+        let _ = fs::dir_remove_file(w,dir,tmp)
+        return Err(wb_core::Io(e.message))
+      }
+    }
+  }
+  let _ = fs::dir_remove_file(w,dir,tmp)
+  Err(wb_core::InvalidInput("too many archive collisions"))
+}
+
+fn inv_write_new(w : World, path : String, data : Bytes) -> Result[Unit,wb_core::CoreError] {
+  let dir = inv_dir(w,wb_core::path_parent(path),true)?
+  let res = inv_publish(w,dir,wb_core::path_basename(path),data,false)
+  let _ = fs::dir_close(w,dir)
+  let _ = res?
+  Ok(())
+}
+
+fn inv_copy(w : World, src : fs::File, dst : fs::File) -> Result[Unit,wb_core::CoreError] {
+  let buf = Bytes::new(65536)
+  while true {
+    let n = inv_io(fs::read_into(w,src,buf,0,buf.length()))?
+    if n == 0 { break }
+    inv_io(fs::write_all(w,dst,buf.slice(0,n)))?
+  }
+  Ok(())
+}
+
+fn inv_move_at(w : World, src : fs::Dir, dst : fs::Dir, name : String, hash : String) -> Result[String,wb_core::CoreError] {
+  let meta = inv_io(fs::dir_symlink_metadata_at(w,src,name))?
+  if meta.kind != fs::File { return Err(wb_core::InvalidInput("unsafe source: "+name)) }
+  let target = inv_io(fs::dir_metadata(w,dst))?
+  let parent = inv_io(fs::dir_metadata(w,src))?
+  if parent.dev == target.dev && parent.ino == target.ino { return Ok(name) }
+  let (stem,ext) = inv_split_name(name)
+  let prefix = if hash.length() > 8 { hash.slice(0,8) } else { hash }
+  for i in 0..100000 {
+    let suffix = if i == 0 { "" } else if i == 1 { "_"+prefix } else { "_"+prefix+"_"+(i-1).to_string() }
+    let to = stem+suffix+ext
+    if meta.dev == target.dev {
+      match fs::dir_rename_noreplace(w,src,name,dst,to) {
+        Ok(_) => return Ok(to)
+        Err(e) => {
+          if ioerr::is_already_exists(e) { continue }
+          return Err(wb_core::Io(e.message))
+        }
+      }
+    }
+    if inv_io(fs::dir_try_symlink_metadata_at(w,dst,to))?.is_some() { continue }
+    let input = inv_open_regular(w,src,name)?
+    let copied = inv_temp_write(w,dst,fn(out : fs::File) -> Result[Unit,wb_core::CoreError] { inv_copy(w,input,out) })
+    let _ = fs::close(w,input)
+    let tmp = copied?
+    if fs::dir_rename_noreplace(w,dst,tmp,dst,to) is Err(e) {
+      let _ = fs::dir_remove_file(w,dst,tmp)
+      if ioerr::is_already_exists(e) { continue }
+      return Err(wb_core::Io(e.message))
+    }
+    let live = inv_io(fs::dir_symlink_metadata_at(w,src,name))?
+    if live.dev != meta.dev || live.ino != meta.ino || live.size != meta.size || live.mtime_ms != meta.mtime_ms {
+      return Err(wb_core::Io("source changed during copy"))
+    }
+    inv_io(fs::dir_remove_file(w,src,name))?
+    return Ok(to)
+  }
+  Err(wb_core::Io("too many destination collisions"))
+}
+
+pub fn move_collision_safe(w : World, src : String, dest_dir : String, sha256 : String) -> Result[String,wb_core::CoreError] {
+  if sha256.contains("/") || sha256.contains("\\") || wb_core::cfg_has_control_char(sha256) {
+    return Err(wb_core::InvalidInput("unsafe collision suffix"))
+  }
+  let from = inv_dir(w,wb_core::path_parent(src),false)?
+  let result = match inv_dir(w,dest_dir,true) {
+    Err(e) => Err(e)
+    Ok(dst) => {
+      let moved = inv_move_at(w,from,dst,wb_core::path_basename(src),sha256)
+      let _ = fs::dir_close(w,dst)
+      moved
+    }
+  }
+  let _ = fs::dir_close(w,from)
+  Ok(wb_core::path_join(dest_dir,result?))
+}

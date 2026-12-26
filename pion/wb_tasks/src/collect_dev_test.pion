@@ -1,0 +1,370 @@
+import "wb_core"
+import "fs"
+import "json"
+import "proc"
+
+fn dev_test_actor(ctx : TaskContext) -> GhIdentity {
+  GhIdentity::{orgs:[],users:["me"],aliases:["alias"],now:ctx.now_rfc3339}
+}
+
+fn dev_test_budget(w : World, ms : Int) -> GhBudget {
+  GhBudget::{deadline:proc::deadline_after(w,5000),timeout:ms,delay:10,min_spawn:10,min_retry:50,stop:AtomicInt::new(0)}
+}
+
+test "dev fixed origin ETag scope and slurp validation" {
+  for path in ["//evil.test","/\\evil.test","https://evil.test/a","/a\r\nX: y","/a#b",""] { assert(!gh_path(path)) }
+  for link in ["http://api.github.com/a","https://api.github.com@evil.test/a","https://api.github.com.evil.test/a",
+    "https://user@api.github.com/a","https://api.github.com:444/a","https://api.github.com/a#x","//evil.test"] {
+    assert(gh_next("<"+link+">; rel=\"next\"").is_empty())
+  }
+  assert(gh_next("<https://api.github.com/path?page=2>; rel=\"next\"") == "/path?page=2")
+  assert(gh_etag("x\r\nInjected: abc").is_empty() && gh_etag(col_repeat("a",257)).is_empty())
+  let a : Map[String,Bool] = Map::new()
+  let b : Map[String,Bool] = Map::new()
+  let ep = "/notifications?participating=true"
+  assert(gh_notification_key(ep,a) == gh_etag_kv_key(ep))
+  a.set("x/y",true)
+  assert(gh_notification_key(ep,a) != gh_etag_kv_key(ep))
+  a.set("a/b",true)
+  b.set("a/b",true)
+  b.set("x/y",true)
+  assert(gh_notification_key(ep,a) == gh_notification_key(ep,b))
+  assert(gh_flatten(col_json("[[],{}]")).is_err() && gh_flatten(col_json("{}")).is_err())
+  assert(gh_cli_error("redacted","HTTP 403 rate limit") is GhAbort(_))
+  assert(gh_cli_error("redacted","HTTP 404") is GhSkip)
+  assert(!gh_valid_row(col_json("{\"number\":1,\"title\":\"ok\",\"labels\":[1]}"),0))
+}
+
+fn dev_http_server(w : World, sock : Int, requests : Channel[String]) -> Unit {
+  for i in 0..13 {
+    let fd = tcp_accept(w,sock)
+    if fd < 0 { return }
+    let mut request = ""
+    while !request.contains("\r\n\r\n") && request.length() < 16384 {
+      let chunk = tcp_read(w,fd,4096)
+      if chunk.is_empty() { break }
+      request += chunk
+    }
+    let _ = requests.send(wb_core::ascii_lower(request))
+    let code = if i == 1 { "304 Not Modified" } else if i == 2 { "302 Found" } else { "200 OK" }
+    let body = if i == 1 || i == 2 { "" } else { "[{\"number\":1,\"title\":\"hello\"}]" }
+    let extra = if i == 2 { "Location: /other\r\n" } else if i >= 3 {
+      "Link: <https://api.github.com/next>; rel=\"next\"\r\n"
+    } else { "" }
+    tcp_write(w,fd,"HTTP/1.1 "+code+"\r\nConnection: close\r\nETag: \"v1\"\r\n"+extra+
+      "Content-Length: "+body.length().to_string()+"\r\n\r\n"+body)
+    tcp_close(w,fd)
+  }
+}
+
+test "dev loopback HTTP 304 no redirects and drop first ETag after ten pages" (w : World) {
+  let ctx = col_fixture(w)
+  let sock = tcp_listen(w,"127.0.0.1",0)
+  assert(sock >= 0)
+  let port = tcp_local_port(w,sock)
+  let requests : Channel[String] = Channel::new(16)
+  let client = GhClient::{bin:"",token:"",http:true,store:ctx.store,loopback_port:port}
+  let ep = "/repos/acme/demo/issues"
+  let key = gh_etag_kv_key(ep)
+  assert(gh_page(w,GhClient::{..client,token:"never-send"},ep,key,false,500).is_err())
+  scope(w,fn(sc : Scope) -> Unit {
+    spawn(sc,fn() -> Unit { dev_http_server(w,sock,requests) })
+    let first = match gh_page(w,client,ep,key,false,3000) { Ok(p) => p, Err(e) => panic(gh_message(e)) }
+    assert(first.etag == "\"v1\"" && !first.unchanged && col_arr(first.value).length() == 1)
+    assert(!requests.recv().unwrap_or("").contains("if-none-match:"))
+    col_must(wb_core::set_kv(client.store,key,first.etag))
+    assert(match gh_page(w,client,ep,key,false,3000) { Ok(p) => p.unchanged, Err(_) => false })
+    assert(requests.recv().unwrap_or("").contains("if-none-match: \"v1\""))
+    assert(gh_page(w,client,ep,key,false,3000) is Err(GhSkip))
+    requests.recv()
+    let pages = match gh_pages(w,client,ep,key) { Ok(r) => r, Err(s) => panic(s) }
+    assert(pages.0.length() == 10 && pages.1.is_empty())
+    assert(requests.recv().unwrap_or("").contains("if-none-match"))
+    assert(!requests.recv().unwrap_or("").contains("if-none-match"))
+  })
+  tcp_close(w,sock)
+  col_clean(w,ctx)
+}
+
+test "dev issues PR security CI and filtered participation dedup" (w : World) {
+  let ctx = col_fixture(w)
+  let cfg = ctx.config.channels.dev
+  cfg.github_repos = ["Acme/widget","acme/WIDGET"]
+  cfg.github_users = ["me"]
+  cfg.include_participating = true
+  cfg.ignore_ci_activity = true
+  let script =
+  #|test "$1" = api
+  #|test -z "$LLM_API_KEY"
+  #|test -z "$GH_TOKEN"
+  #|case "$*" in
+  #| *issues*) echo '[{"number":1,"title":"issue 13800138000","user":{"login":"other"},"labels":[{"name":"type:bug"}],"comments":2},{"number":2,"title":"PR","user":{"login":"ME"},"pull_request":{},"html_url":"https://github.com/Acme/widget/pull/2"},{"number":3,"title":"bot","user":{"login":"dependabot[bot]"}}]' ;;
+  #| *dependabot*) echo '[{"number":7,"state":"open","dependency":{"package":{"name":"lib","ecosystem":"npm"}},"security_advisory":{"severity":"high","cve_id":"CVE-demo"}},{"number":8,"state":"closed"}]' ;;
+  #| *actions*) echo '{"workflow_runs":[{"id":2,"workflow_id":3,"status":"completed","conclusion":"failure"},{"id":4,"workflow_id":3,"status":"completed","conclusion":"failure"},{"id":1,"workflow_id":3,"status":"completed","conclusion":"success"},{"id":5,"workflow_id":3,"status":"in_progress"}]}' ;;
+  #| *notifications*) echo '[[{"id":"1","repository":{"full_name":"acme/widget"},"subject":{"type":"Release","title":"v1"},"sender":{"login":"me"}},{"id":"2","repository":{"full_name":"acme/no"}}],[{"id":"3","repository":{"full_name":"acme/widget"},"reason":"ci_activity","subject":{"title":"Success"}},{"id":"4","repository":{"full_name":"acme/widget"},"subject":{"title":"Renovate"}}]]' ;;
+  #| *) exit 2 ;;
+  #|esac
+  col_script(w,ctx.config.channels.integrations.gh_bin,script)
+  let out = col_must(run_collect_dev(w,TaskContext::{..ctx,dry_run:true}))
+  assert(out.status == "dry_run" && out.inserted_count == 5 && out.redacted_count > 0,out.error_summary)
+  assert(out.coverage_range.contains("Acme/widget"))
+  let issue = col_find(ctx,"gh-issue-Acme/widget-1-open")
+  assert(issue.body.contains("[GITHUB_EXTERNAL_ISSUE] [GITHUB_P0]") && !issue.body.contains("13800138000"))
+  let pr = col_find(ctx,"gh-issue-Acme/widget-2-open")
+  assert(pr.is_self && pr.body.contains("[GITHUB_PR]") && pr.source_ref.ends_with("/pull/2"))
+  assert(col_find(ctx,"gh-sec-alert-Acme/widget-7-open").body.contains("[GITHUB_P0] [high] #7 npm:lib"))
+  assert(col_find(ctx,"gh-ci-fail-Acme/widget-wf:3-default-4").body.contains("consecutive_failures=2"))
+  assert(col_find(ctx,"notif-1").body == "[Release] v1")
+  assert(col_must(run_collect_dev(w,ctx)).skipped_count == 5)
+  col_clean(w,ctx)
+}
+
+test "dev github discovery sorting malformed payload and cursor recovery" (w : World) {
+  let ctx = col_fixture(w)
+  let cfg = ctx.config.channels.dev
+  cfg.github_orgs = ["Acme"]
+  let bin = ctx.config.channels.integrations.gh_bin
+  let script =
+  #|case "$*" in
+  #| *--slurp*) echo '[[{"full_name":"Acme/a","updated_at":"2026-12-18T00:00:00Z"}],[{"full_name":"Acme/b"}]]' ;;
+  #| *issues*) echo '[{"number":1}]' ;;
+  #| *dependabot*) echo '[]' ;;
+  #| *) echo "HTTP 404" >&2; exit 1 ;;
+  #|esac
+  col_script(w,bin,script)
+  let out = col_must(run_collect_dev(w,ctx))
+  assert(out.status == "partial" && out.inserted_count == 2 && out.error_summary.contains("issues parse"))
+  let prev = col_prev(ctx,"collect_dev")
+  assert(prev.last_ok_cursor.is_empty() && prev.consecutive_fails == 1L)
+  col_script(w,bin,"echo 'bad credentials 13800138000' >&2; exit 1")
+  assert(run_collect_dev(w,ctx).is_err())
+  let failed = col_prev(ctx,"collect_dev")
+  assert(failed.consecutive_fails == 2L && failed.writeback_status == "fail" && !failed.last_err.contains("13800138000"))
+  col_script(w,bin,"echo '[]'")
+  assert(col_must(run_collect_dev(w,ctx)).status == "ok" && col_prev(ctx,"collect_dev").consecutive_fails == 0L)
+  let repos : Array[(String,Int64)] = []
+  for i in 0..25 { repos.push(("org/"+i.to_string(),ctx.now_epoch_secs+i.to_int64())) }
+  repos.push(("org/old",0L))
+  let selected = gh_select(repos,ctx.now_rfc3339)
+  assert(selected.length() == 20 && selected[0] == "org/24" && !selected.contains("org/old"))
+  col_clean(w,ctx)
+}
+
+test "dev timeout retry sibling isolation and budget stop" (w : World) {
+  let ctx = col_fixture(w)
+  let bin = ctx.config.channels.integrations.gh_bin
+  let c = gh_client(w,bin,ctx.store)
+  col_script(w,bin,"if ! test -f once; then : > once; exec sleep 5; fi\necho '[]'")
+  assert(gh_single(w,c,"/first",dev_test_budget(w,1000)).is_ok())
+  let script =
+  #|case "$*" in
+  #| *slow*issues*) echo x >> slow; exec sleep 5 ;;
+  #| *issues*) echo '[{"number":1,"title":"ok"}]' ;;
+  #| *actions*) echo '{"workflow_runs":[]}' ;;
+  #| *) echo '[]' ;;
+  #|esac
+  col_script(w,bin,script)
+  let run = dev_run()
+  gh_enrich(w,c,["a/slow","a/ok"],dev_test_actor(ctx),dev_test_budget(w,1000),run)
+  assert(run.errors.length() == 1 && run.errors[0].contains("after retry"))
+  assert(run.events.length() == 1 && run.events[0].chat_id == "a/ok" && col_read(w,ctx.assistant_home+"/slow") == "x\nx\n")
+  let budget = GhBudget::{..dev_test_budget(w,500),deadline:proc::deadline_after(w,100)}
+  assert(gh_single(w,c,"/slow/issues",budget) is Err(GhBudget))
+  col_clean(w,ctx)
+}
+
+test "dev four worker ordering and global rate stop" (w : World) {
+  let ctx = col_fixture(w)
+  let bin = ctx.config.channels.integrations.gh_bin
+  let c = gh_client(w,bin,ctx.store)
+  let script =
+  #|case "$*" in
+  #| *issues*)
+  #|   name=$(echo "$2" | cut -d/ -f4)
+  #|   touch "job-$name"
+  #|   while ! test -f job-a || ! test -f job-b || ! test -f job-c || ! test -f job-d; do sleep 0.01; done
+  #|   echo '[{"number":1,"title":"ok"}]' ;;
+  #| *actions*) echo '{"workflow_runs":[]}' ;;
+  #| *) echo '[]' ;;
+  #|esac
+  col_script(w,bin,script)
+  let run = dev_run()
+  gh_enrich(w,c,["org/d","org/b","org/c","org/a"],dev_test_actor(ctx),dev_test_budget(w,1500),run)
+  assert(run.errors.is_empty() && run.events.length() == 4)
+  assert(run.events[0].chat_id == "org/d" && run.events[3].chat_id == "org/a")
+  col_script(w,bin,"echo \"$*\" >> calls; echo 'rate limit HTTP 403' >&2; exit 1")
+  let stopped = dev_run()
+  let b = dev_test_budget(w,1000)
+  gh_enrich(w,c,["org/a","org/b","org/c","org/d","org/e","org/f"],dev_test_actor(ctx),b,stopped)
+  assert(b.stop.load() == 1 && !stopped.errors.is_empty())
+  let calls = col_read(w,ctx.assistant_home+"/calls")
+  assert(!calls.contains("org/e") && !calls.contains("org/f") && !calls.contains("dependabot"))
+  col_clean(w,ctx)
+}
+
+test "dev recursive discovery excludes protected paths aliases noise and gitdir escapes" (w : World) {
+  let ctx = col_fixture(w)
+  let home = ctx.assistant_home
+  let root = home+"/repos"
+  for name in ["A/demo","B/Sub_skip","C/Skip","tpl","node_modules/no","vendor/no",".secret","_private/no","1Password-db",
+    "开发证书目录","clash","normal","nested/team/other"] {
+    assert(fs::create_dir_all(w,root+"/"+name+"/.git").is_ok())
+  }
+  assert(fs::symlink(w,root+"/normal",root+"/alias").is_ok())
+  for name in ["link","blocked","valid","invalid"] { assert(fs::create_dir_all(w,root+"/"+name).is_ok()) }
+  assert(fs::symlink(w,root+"/normal/.git",root+"/link/.git").is_ok())
+  col_write(w,root+"/blocked/.git","gitdir: ../_private/no/.git")
+  col_write(w,root+"/valid/.git","gitdir: ../normal/.git")
+  col_write(w,root+"/invalid/.git","invalid")
+  let rules = git_rules(w,["b/sub_skip","skip","$ASSISTANT_HOME/repos/tpl"],home)
+  let repos = git_discover(w,root,2,rules)
+  let names : Array[String] = []
+  for repo in repos { names.push(repo.id) }
+  assert(names.join(",") == "A/demo,normal,valid",names.join(","))
+  assert(git_mentions("demo","demo",true) && !git_mentions("other/demo","demo",true))
+  assert(!git_mentions("项目名称","项目",true) && !git_mentions("dev-demo","demo",false))
+  assert(git_mentions("（项目）","项目",true))
+  assert(!git_blocked("repo/cert/demo"))
+  assert(wb_core::is_forbidden_scan_root(w,home,Some(home)))
+  col_clean(w,ctx)
+}
+
+test "dev git fingerprint nested branch remote and symlink invalidate" (w : World) {
+  let ctx = col_fixture(w)
+  let dir = ctx.assistant_home+"/repo"
+  let refs = dir+"/.git/refs"
+  assert(fs::create_dir_all(w,refs+"/heads/feature").is_ok())
+  assert(fs::create_dir_all(w,refs+"/remotes/origin").is_ok())
+  let branch = refs+"/heads/feature/demo"
+  let remote = refs+"/remotes/origin/dev"
+  col_write(w,branch,"a")
+  col_write(w,remote,"a")
+  let first = git_fingerprint(w,dir,None).unwrap_or("")
+  assert(first.length() == 16)
+  col_write(w,branch,"aa")
+  let second = git_fingerprint(w,dir,None).unwrap_or("")
+  assert(first != second)
+  col_write(w,remote,"aaa")
+  assert(second != git_fingerprint(w,dir,None).unwrap_or(""))
+  assert(fs::symlink(w,branch,refs+"/heads/link").is_ok())
+  assert(git_fingerprint(w,dir,None).is_none())
+  col_clean(w,ctx)
+}
+
+test "dev mock git stable state hash docs root dedup and skip unchanged" (w : World) {
+  let ctx = col_fixture(w)
+  let home = ctx.assistant_home
+  let bin = home+"/git"
+  let root = home+"/repos"
+  let dir = root+"/tools/demo"
+  assert(fs::create_dir_all(w,dir+"/.git").is_ok())
+  let cfg = ctx.config.channels.dev
+  cfg.local_git_roots = [root,root+"/tools",root]
+  cfg.projects_doc_path = home+"/PROJECTS.md"
+  col_write(w,cfg.projects_doc_path,"other/demo")
+  let script =
+  #|echo "$*" >> calls
+  #|case "$*" in
+  #| *status*) printf ' M b\n M a\n' ;;
+  #| *log*) printf 'abc123\0372026-12-20T09:10:00+08:00\037abc summary\n' ;;
+  #| *rev-list*) printf '1\t0\n' ;;
+  #| *) exit 1 ;;
+  #|esac
+  col_script(w,bin,script)
+  let a = dev_run()
+  git_scan(w,ctx,a,false,bin)
+  assert(a.events.length() == 2 && a.events[0].chat_id == "tools/demo")
+  let hash = dev_hash(["tools/demo","abc123"," M a\n M b","1 0"])
+  assert(a.events[0].msg_id == "git-tools/demo-"+hash && a.events[0].body.contains("dirty_files=2"))
+  assert(a.events[1].body.contains("repo_unlisted_in_projects_doc"))
+  dev_cache(ctx,a)
+  let b = dev_run()
+  git_scan(w,ctx,b,true,bin)
+  assert(b.events.is_empty() && col_read(w,home+"/calls").split("\n").length() == 4)
+  col_write(w,dir+"/.git/index","new")
+  git_scan(w,ctx,b,true,bin)
+  assert(b.events.length() == 2 && b.events[0].msg_id == a.events[0].msg_id)
+  col_clean(w,ctx)
+}
+
+test "dev real temporary git dirty working tree reinspection and dedup" (w : World) {
+  let ctx = col_fixture(w)
+  let dir = ctx.assistant_home+"/local"
+  assert(fs::create_dir_all(w,dir).is_ok())
+  for args in [["init","-q"],["-c","user.name=Fixture","-c","user.email=test@example.invalid","-c","commit.gpgsign=false",
+    "-c","core.hooksPath=/dev/null","commit","-q","--allow-empty","-m","local test"]] {
+    let o = col_must(wb_core::run_command(w,wb_core::ProcRequest::{..wb_core::proc_request("/usr/bin/git",args),
+      extra_env:[("HOME",ctx.assistant_home),("GIT_CONFIG_NOSYSTEM","1")],cwd:dir}))
+    assert(o.exit_code == 0,wb_core::proc_stderr_str(o))
+  }
+  col_write(w,dir+"/file","x")
+  ctx.config.channels.dev.local_git_roots = [dir]
+  let out = col_must(run_collect_dev(w,ctx))
+  assert(out.inserted_count == 1 && col_rows(ctx)[0].body.contains("dirty_files=1"))
+  assert(col_kv(ctx.store,"dev_git_fp:local").length() == 16)
+  assert(col_must(run_collect_dev(w,ctx)).fetched_count == 0)
+  col_write(w,dir+"/second","y")
+  assert(col_must(run_collect_dev(w,ctx)).inserted_count == 1)
+  col_clean(w,ctx)
+}
+
+test "dev MDM dry preview live recovery suppression aggregate and no amplification" (w : World) {
+  let ctx = col_fixture(w)
+  let home = ctx.assistant_home
+  let now = ctx.now_rfc3339
+  let f = ctx.config.channels.feishu
+  f.mdm_chat_id = "oc_mdm"
+  f.user_open_id = "ou_fixture"
+  ctx.config.global.paused = false
+  ctx.config.global.notify_window = "00:00-23:59"
+  ctx.config.global.allow_hard_p0_night = true
+  col_script(w,ctx.config.channels.integrations.lark_cli_bin,"echo x >> sends\necho '{\"ok\":true,\"data\":{\"message_id\":\"om_fixture\"}}'")
+  for s in ["每日状态报告\noffline","[card title=\"已恢复\"]\nerror","系统正常\n离线","[card title=\"Daily status\"]"] {
+    assert(parse_mdm_alert_line(s).is_none())
+  }
+  let events : Array[wb_core::NewEvent] = []
+  let bodies = ["[card title=\"【告警】server\"]","[card title=\"【已恢复】server\"]","告警 one","offline two","offline self","offline stale"]
+  for i in 0..bodies.length() {
+    events.push(col_event("feishu","oc_mdm",i.to_string(),"sender",if i == 5 { "2026-12-19T00:00:00+08:00" } else { now },
+      now,bodies[i],"feishu:chat:oc_mdm",i == 4))
+  }
+  col_must(wb_core::insert_events_with_cursor(ctx.store,events,None))
+  let dry = col_must(run_collect_dev(w,TaskContext::{..ctx,dry_run:true}))
+  assert(dry.status == "dry_run" && dry.inserted_count == 3 && !fs_exists(w,home+"/sends"))
+  let live = col_must(run_collect_dev(w,ctx))
+  assert(live.inserted_count == 0 && live.skipped_count == 3)
+  assert(col_arr(col_json(col_kv(ctx.store,"mdm_notified_source_ids"))).length() == 2)
+  assert(col_must(run_collect_dev(w,ctx)).fetched_count == 3)
+  assert(col_read(w,home+"/sends") == "x\n")
+  let single = col_event("feishu","oc_mdm","new","bot",now,now,"[card title=\"P0 down\"]","feishu:chat:oc_mdm",false)
+  col_must(wb_core::insert_events_with_cursor(ctx.store,[single],None))
+  assert(col_must(run_collect_dev(w,ctx)).inserted_count == 1)
+  assert(col_must(run_collect_dev(w,ctx)).inserted_count == 0 && col_read(w,home+"/sends") == "x\nx\n")
+  col_clean(w,ctx)
+}
+
+test "dev and feishu unconfigured skip and invalid envelopes fail closed" (w : World) {
+  let ctx = col_fixture(w)
+  assert(col_must(run_collect_dev(w,ctx)).status == "skipped" && col_must(run_collect_feishu(w,ctx)).status == "skipped")
+  assert(fs_rows(json::JObj([]),"mail").is_err())
+  assert(!gh_valid_row(json::JObj([]),2))
+  ctx.config.channels.dev.github_repos = ["../bad","a/b/c","a/b?token"]
+  assert(col_must(run_collect_dev(w,ctx)).status == "partial")
+  col_clean(w,ctx)
+}
+
+test "dev oversized CLI output cannot advance cursor or persist a fingerprint" (w : World) {
+  let ctx = col_fixture(w)
+  let bin = ctx.config.channels.integrations.gh_bin
+  col_script(w,bin,"printf '[]'; /usr/bin/head -c 2200000 /dev/zero")
+  let c = gh_client(w,bin,ctx.store)
+  let r = gh_page(w,c,"/repos/org/demo/issues","",false,10000)
+  if r is Err(e) { assert(gh_message(e).contains("truncated")) } else { panic("accepted oversized response") }
+  let path = ctx.assistant_home+"/repo"
+  assert(fs::create_dir_all(w,path+"/.git").is_ok())
+  col_script(w,bin,"case \"$*\" in *status*) /usr/bin/head -c 300000 /dev/zero ;; *) echo ok ;; esac")
+  let repo = GitRepo::{path,id:"repo",leaf:"repo",cached:""}
+  let result = git_inspect(w,repo,bin,ctx.now_rfc3339,None,proc::deadline_after(w,15000))
+  assert(result.fp.is_empty() && result.events.length() == 0)
+  col_clean(w,ctx)
+}

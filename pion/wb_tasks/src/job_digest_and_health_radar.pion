@@ -1,0 +1,1153 @@
+///| Wave 3C (`tasks/src/job_digest_and_health.rs`): shared constants, time/slot utilities,
+///| Stage-1 0-token P0/P1 radar signals, event bucketing (with strict R19 G5 isolation),
+///| cursor seen-chat extraction & weekly chat diff, and human-readable source attribution.
+
+import "crypto"
+import "fmt"
+import "json"
+import "rand"
+import "time"
+import "url"
+import "wb_core"
+
+pub let DEGRADED_MARKER : String = "AI 服务不可用（降级模式）"
+
+let JDH_KV_WEEKLY_SEEN_CHATS : String = "weekly_seen_chats"
+let JDH_KV_LAST_RETENTION_DATE : String = "last_retention_date"
+let JDH_KV_PERSONA_COLD_START_DONE : String = "persona_cold_start_done"
+let JDH_KV_LAST_RADAR_EVENT_ID : String = "digest_last_triaged_event_id"
+let JDH_KV_LAST_DAILY_PERSIST_EVENT_ID : String = "digest_last_daily_persist_event_id"
+let JDH_KV_LEGACY_RADAR_EVENT_ID : String = "last_radar_event_id"
+
+let JDH_RETENTION_EVENT_DAYS : Int64 = 90L
+let JDH_RETENTION_BACKUP_KEEP : Int = 7
+let JDH_RETENTION_LOG_MAX_DAYS : Int64 = 14L
+let JDH_MAX_REPLY_DRAFTS_PER_RUN : Int = 3
+let JDH_MAX_REPLY_DRAFT_SOURCE_AGE_HOURS : Int64 = 48L
+let JDH_MAX_PERSONA_RULE_CARDS_PER_WEEK : Int = 5
+let JDH_MAX_DIGEST_DM_BYTES : Int = 3000
+let JDH_HIST_WINDOW_HOURS : Int64 = 72L
+let JDH_HEALTH_MCP_PROTOCOL_VERSION : String = "2025-11-25"
+let JDH_MAX_HEALTH_MCP_RESPONSE_BYTES : Int = 65536
+let JDH_MAX_DEGRADED_HUMAN_EVENTS : Int = 32
+let JDH_MAX_DEGRADED_LOCAL_GIT_EVENTS : Int = 8
+let JDH_DB_SIZE_WARN_BYTES : Int64 = 1073741824L
+
+pub struct Stage1Signals {
+  pub mut is_p0_candidate : Bool
+  pub mut is_p1_candidate : Bool
+  pub mut tags : Array[String]
+}
+
+pub fn stage1_signals_default() -> Stage1Signals {
+  Stage1Signals::{ is_p0_candidate: false, is_p1_candidate: false, tags: [] }
+}
+
+/// Evaluates zero-token Stage-1 radar heuristics on a single event (`tasks/src/job_digest_and_health.rs`).
+pub fn stage1_radar_signals(ev : wb_core::EventRow, config : wb_core::Config) -> Stage1Signals {
+  let sig = stage1_signals_default()
+  let body_lower = wb_core::ascii_lower(ev.body)
+  let sender_lower = wb_core::ascii_lower(ev.sender)
+
+  let mut matched_p0_kw = false
+  for kw in config.channels.wechat.p0_keywords {
+    let k = ctx_trim(kw)
+    if k.length() == 0 {
+      continue
+    }
+    let kl = wb_core::ascii_lower(k)
+    if body_lower.contains(kl) || sender_lower.contains(kl) {
+      matched_p0_kw = true
+      break
+    }
+  }
+  if !matched_p0_kw {
+    for kw in config.channels.feishu.p0_keywords {
+      let k = ctx_trim(kw)
+      if k.length() == 0 {
+        continue
+      }
+      let kl = wb_core::ascii_lower(k)
+      if body_lower.contains(kl) || sender_lower.contains(kl) {
+        matched_p0_kw = true
+        break
+      }
+    }
+  }
+  if matched_p0_kw {
+    sig.is_p0_candidate = true
+    sig.tags.push("P0_KEYWORD")
+  }
+
+  let mut matched_p1_kw = false
+  for kw in config.channels.wechat.p1_keywords {
+    let k = ctx_trim(kw)
+    if k.length() == 0 {
+      continue
+    }
+    let kl = wb_core::ascii_lower(k)
+    if body_lower.contains(kl) || sender_lower.contains(kl) {
+      matched_p1_kw = true
+      break
+    }
+  }
+  if !matched_p1_kw {
+    for kw in config.channels.feishu.p1_keywords {
+      let k = ctx_trim(kw)
+      if k.length() == 0 {
+        continue
+      }
+      let kl = wb_core::ascii_lower(k)
+      if body_lower.contains(kl) || sender_lower.contains(kl) {
+        matched_p1_kw = true
+        break
+      }
+    }
+  }
+  if matched_p1_kw {
+    sig.is_p1_candidate = true
+    sig.tags.push("P1_KEYWORD")
+  }
+
+  if config.channels.wechat.wave1_chat_ids.contains(ev.chat_id) {
+    sig.is_p0_candidate = true
+    sig.tags.push("WAVE1_CHAT")
+  }
+  if config.channels.wechat.whitelist_dm_ids.contains(ev.chat_id) {
+    sig.is_p0_candidate = true
+    sig.tags.push("WHITELIST_DM")
+  }
+  if config.channels.feishu.external_chat_ids.contains(ev.chat_id) || ev.body.contains("[EXTERNAL_PRIORITY+1]") {
+    sig.is_p0_candidate = true
+    sig.tags.push("EXTERNAL_PRIORITY+1")
+  }
+  if ev.body.contains("[MAIL_P0_UNREPLIED_24H]") {
+    sig.is_p0_candidate = true
+    sig.tags.push("MAIL_P0_UNREPLIED_24H")
+  }
+  if ev.body.contains("[GITHUB_P0]") {
+    sig.is_p0_candidate = true
+    sig.tags.push("GITHUB_P0")
+  }
+  if ev.body.contains("[GITHUB_SECURITY_ALERT]") {
+    sig.is_p0_candidate = true
+    sig.tags.push("GITHUB_SECURITY_ALERT")
+  }
+  if ev.body.contains("[CI_CONSECUTIVE_FAILURE]") {
+    sig.is_p0_candidate = true
+    sig.tags.push("CI_CONSECUTIVE_FAILURE")
+  }
+  if ev.body.contains("[MDM_ALERT]") || ev.body.contains("MDM_ALERT:") {
+    sig.is_p0_candidate = true
+    sig.tags.push("MDM_ALERT")
+  }
+
+  sig
+}
+
+/// Deterministic `BTreeMap`-order chat diff between `previous` and `current` chat snapshots.
+pub fn compute_chat_diff(
+  previous : Map[String, String],
+  current : Map[String, String],
+) -> Array[String] {
+  let diffs : Array[String] = []
+  for id in fmt::sorted_keys(current) {
+    let name = current.get(id).unwrap_or("")
+    match previous.get(id) {
+      None => diffs.push("New chat: " + id + " (" + name + ")")
+      Some(old_name) => {
+        if old_name != name {
+          diffs.push("Renamed chat: " + id + " '" + old_name + "' -> '" + name + "'")
+        }
+      }
+    }
+  }
+  for id in fmt::sorted_keys(previous) {
+    if !current.contains(id) {
+      let old_name = previous.get(id).unwrap_or("")
+      diffs.push("Removed chat: " + id + " (" + old_name + ")")
+    }
+  }
+  diffs
+}
+
+/// Extracts redacted seen chat names from `collect_feishu` (`seen_chat_names`) and
+/// `collect_wechat` (`chat_snapshots`) cursor metadata.
+pub fn extract_seen_chats_from_cursors(cursors : Array[wb_core::CursorRow]) -> Map[String, String] {
+  let seen : Map[String, String] = Map::new()
+  for cursor in cursors {
+    if cursor.source_key != "collect_feishu" && cursor.source_key != "collect_wechat" {
+      continue
+    }
+    let meta = match json::parse(cursor.meta_json) {
+      Ok(v) => v
+      Err(_) => continue
+    }
+    if pla_get(meta, "seen_chat_names") is Some(scn) {
+      if pla_obj_entries(scn) is Some(entries) {
+        for f in entries {
+          let cid_trimmed = ctx_trim(f.key)
+          if cid_trimmed.length() == 0 {
+            continue
+          }
+          if f.value is json::JStr(raw_name) {
+            let name = ctx_trim(raw_name)
+            if name.length() > 0 {
+              seen.set(cid_trimmed, wb_core::redact(name).text)
+            }
+          }
+        }
+      }
+    }
+    if pla_get(meta, "chat_snapshots") is Some(cs) {
+      if pla_obj_entries(cs) is Some(entries) {
+        for f in entries {
+          let cid_trimmed = ctx_trim(f.key)
+          if cid_trimmed.length() == 0 || !pla_is_object(f.value) {
+            continue
+          }
+          if seen.contains(cid_trimmed) {
+            continue
+          }
+          let mut name = cid_trimmed
+          for k in ["chat_name", "display_name", "name"] {
+            if pla_as_str(pla_get(f.value, k)) is Some(cand) {
+              let ct = ctx_trim(cand)
+              if ct.length() > 0 {
+                name = ct
+                break
+              }
+            }
+          }
+          seen.set(cid_trimmed, wb_core::redact(name).text)
+        }
+      }
+    }
+  }
+  seen
+}
+
+fn jdh_collect_current_seen_chats(store : wb_core::Store) -> Result[Map[String, String], wb_core::CoreError] {
+  let cursors = wb_core::list_cursors(store)?
+  Ok(extract_seen_chats_from_cursors(cursors))
+}
+
+// ---------------------------------------------------------------------------
+// Time, Hash, Token & Slot Helpers
+// ---------------------------------------------------------------------------
+
+struct JdhLocalClock {
+  now_nt : wb_core::NotifyTime
+  now_rfc : String
+  date : time::Date
+  date_str : String
+  month_str : String
+  week_str : String
+  hhmmss : String
+  hour : Int
+  is_sunday : Bool
+  is_last_two_days_of_month : Bool
+}
+
+fn jdh_pad2(n : Int) -> String {
+  if n < 10 { "0" + n.to_string() } else { n.to_string() }
+}
+
+fn jdh_pad4(n : Int) -> String {
+  if n < 10 {
+    "000" + n.to_string()
+  } else if n < 100 {
+    "00" + n.to_string()
+  } else if n < 1000 {
+    "0" + n.to_string()
+  } else {
+    n.to_string()
+  }
+}
+
+fn jdh_clock_from_ctx(ctx : TaskContext) -> JdhLocalClock {
+  let (nt, y, mo, d, hh, mi, ss) = match time::FixedDateTime::parse_rfc3339(ctx_trim(ctx.now_rfc3339)) {
+    Ok(fdt) => {
+      let epoch = match fdt.to_timestamp() {
+        Ok(ts) => ts.secs
+        Err(_) => ctx.now_epoch_secs
+      }
+      let dt = fdt.datetime
+      (
+        wb_core::notify_time_new(epoch, fdt.offset.seconds),
+        dt.date.year,
+        dt.date.month,
+        dt.date.day,
+        dt.time.hour,
+        dt.time.minute,
+        dt.time.second,
+      )
+    }
+    Err(_) => {
+      let fallback_nt = wb_core::notify_time_new(ctx.now_epoch_secs, 0)
+      let (cy, cmo, cd, chh, cmi, css) = wb_core::notify_time_civil(fallback_nt)
+      (fallback_nt, cy, cmo, cd, chh, cmi, css)
+    }
+  }
+  let date = match time::Date::new(y, mo, d) {
+    Ok(dt) => dt
+    Err(_) => time::Date::min()
+  }
+  let iso = date.iso_week_date()
+  let is_sun = time::weekday_eq(date.weekday(), time::Weekday::Sun)
+  let last_two = match date.add_days(2) {
+    Ok(plus2) => plus2.month != date.month
+    Err(_) => false
+  }
+  let date_str = jdh_pad4(y) + "-" + jdh_pad2(mo) + "-" + jdh_pad2(d)
+  let month_str = jdh_pad4(y) + "-" + jdh_pad2(mo)
+  let week_str = jdh_pad4(iso.year) + "-W" + jdh_pad2(iso.week)
+  let hhmmss = jdh_pad2(hh) + jdh_pad2(mi) + jdh_pad2(ss)
+  JdhLocalClock::{
+    now_nt: nt,
+    now_rfc: wb_core::notify_time_to_rfc3339(nt),
+    date: date,
+    date_str: date_str,
+    month_str: month_str,
+    week_str: week_str,
+    hhmmss: hhmmss,
+    hour: hh,
+    is_sunday: is_sun,
+    is_last_two_days_of_month: last_two,
+  }
+}
+
+fn jdh_sha256_hex_16(input : String) -> String {
+  crypto::sha256_hex(input.to_bytes()).slice(0, 16)
+}
+
+fn jdh_generate_callback_token_hex32(w : World) -> String {
+  match rand::random_hex(w, 16) {
+    Ok(h) => h
+    Err(_) => crypto::sha256_hex((clock_now_ms(w).to_string() + ":jdh_cb").to_bytes()).slice(0, 32)
+  }
+}
+
+fn jdh_daily_slot_key(clk : JdhLocalClock) -> String {
+  "daily:" + clk.date_str
+}
+
+fn jdh_weekly_slot_key(clk : JdhLocalClock) -> String {
+  "weekly:" + clk.week_str
+}
+
+fn jdh_monthly_slot_key(clk : JdhLocalClock) -> String {
+  "monthly:" + clk.month_str
+}
+
+fn jdh_slot_covers(last_slot_key : String, token : String) -> Bool {
+  for part in last_slot_key.split("|") {
+    if part == token {
+      return true
+    }
+  }
+  false
+}
+
+fn jdh_merge_slot_key(prev : String, add_tokens : Array[String], clk : JdhLocalClock) -> String {
+  let cur_daily = jdh_daily_slot_key(clk)
+  let cur_weekly = jdh_weekly_slot_key(clk)
+  let cur_monthly = jdh_monthly_slot_key(clk)
+
+  let kept : Array[String] = []
+  for raw_part in prev.split("|") {
+    let part = ctx_trim(raw_part)
+    if part.length() == 0 {
+      continue
+    }
+    let still_current = part == cur_daily || part == cur_weekly || part == cur_monthly
+    if still_current && !kept.contains(part) {
+      kept.push(part)
+    }
+  }
+  for raw_tok in add_tokens {
+    let t = ctx_trim(raw_tok)
+    if t.length() > 0 && !kept.contains(t) {
+      kept.push(t)
+    }
+  }
+  kept.join("|")
+}
+
+fn jdh_is_effective_dry(ctx : TaskContext) -> Bool {
+  let task_dry = match ctx.config.tasks.get(task_id_as_str(JobDigestAndHealth)) {
+    Some(t) => t.dry_run
+    None => false
+  }
+  ctx.dry_run || ctx.config.global.dry_run || task_dry
+}
+
+fn jdh_is_calendar_conflict_event(ev : wb_core::EventRow) -> Bool {
+  ev.channel == "feishu_calendar" && (ev.chat_id == "calendar_conflicts" || ev.body.contains("[CALENDAR_CONFLICT]"))
+}
+
+fn jdh_is_calendar_agenda_event(ev : wb_core::EventRow) -> Bool {
+  ev.channel == "feishu_calendar" && ev.chat_id == "calendar_agenda" && !ev.body.contains("[CALENDAR_CONFLICT]")
+}
+
+fn jdh_is_no_due_feishu_task(ev : wb_core::EventRow) -> Bool {
+  ev.channel == "feishu_task" && pla_trim_start(ev.body).starts_with("[NO_DUE]")
+}
+
+fn jdh_is_due_overdue(due : String, clk : JdhLocalClock) -> Bool {
+  let trimmed = ctx_trim(due)
+  if trimmed.length() == 0 {
+    return false
+  }
+  if time::Timestamp::parse_rfc3339(trimmed) is Ok(ts) {
+    return ts.secs < clk.now_nt.epoch_secs
+  }
+  if time::Date::parse(trimmed) is Ok(d) {
+    return d.cmp(clk.date) < 0
+  }
+  false
+}
+
+/// Buckets non-G5, non-calendar events into sorted `(group_name, events)` groups (`BTreeMap` order).
+fn jdh_bucket_events(
+  config : wb_core::Config,
+  events : Array[wb_core::EventRow],
+) -> Array[(String, Array[wb_core::EventRow])] {
+  let groups : Map[String, Array[wb_core::EventRow]] = Map::new()
+  let gcfg = config.groups
+  let g5 = collect_g5_chat_ids(config)
+  let product_keys = fmt::sorted_keys(gcfg.g1_products)
+
+  for ev in events {
+    // R19: G5 high-sensitivity invoice events are strictly isolated from digest LLM batches.
+    if is_g5_invoice_event(ev, g5) {
+      continue
+    }
+    if ev.channel == "feishu_calendar" {
+      continue
+    }
+    let mut matched_group = ""
+    for prod in product_keys {
+      let chat_ids = gcfg.g1_products.get(prod).unwrap_or([])
+      if chat_ids.contains(ev.chat_id) || ev.body.contains(prod) {
+        matched_group = "G1_" + prod
+        break
+      }
+    }
+    let target = if matched_group.length() > 0 {
+      matched_group
+    } else if gcfg.g2_supply.contains(ev.chat_id) {
+      "G2_supply"
+    } else if gcfg.g3_customers.contains(ev.chat_id) {
+      "G3_customers"
+    } else if gcfg.g4_mgmt.contains(ev.chat_id) || ev.channel == "github" || ev.channel == "local_git" {
+      "G4_mgmt"
+    } else {
+      "G3_customers"
+    }
+    match groups.get(target) {
+      Some(arr) => arr.push(ev)
+      None => groups.set(target, [ev])
+    }
+  }
+
+  let ordered : Array[(String, Array[wb_core::EventRow])] = []
+  for k in fmt::sorted_keys(groups) {
+    if groups.get(k) is Some(arr) {
+      ordered.push((k, arr))
+    }
+  }
+  ordered
+}
+
+// ---------------------------------------------------------------------------
+// Source Humanization & Readable Source Resolution
+// ---------------------------------------------------------------------------
+
+fn jdh_ascii_upper(s : String) -> String {
+  let sb = StringBuilder::with_capacity(s.length())
+  for i in 0..s.length() {
+    let b = s[i]
+    if b >= 97 && b <= 122 {
+      sb.write_byte((b - 32).to_byte())
+    } else {
+      sb.write_byte(b.to_byte())
+    }
+  }
+  sb.to_string()
+}
+
+fn jdh_is_ascii_digit(b : Int) -> Bool {
+  b >= 48 && b <= 57
+}
+
+fn jdh_is_ascii_hexdigit(b : Int) -> Bool {
+  (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+fn jdh_normalize_dimension_asterisks(input : String) -> String {
+  let cps = pla_codepoints(input)
+  let sb = StringBuilder::with_capacity(input.length() + 8)
+  let n = cps.length()
+  for i in 0..n {
+    let c = cps[i]
+    if c == 42 && i > 0 && i + 1 < n && jdh_is_ascii_digit(cps[i - 1]) && jdh_is_ascii_digit(cps[i + 1]) {
+      sb.write_string("×")
+    } else {
+      sb.write_string(pla_cps_to_string(cps, i, i + 1))
+    }
+  }
+  sb.to_string()
+}
+
+fn jdh_bucket_code_display_zh(raw : String) -> Option[String] {
+  let upper = jdh_ascii_upper(ctx_trim(raw))
+  if upper == "G1" || upper.starts_with("G1_") {
+    Some("产品研发")
+  } else if upper == "G2" || upper.starts_with("G2_") {
+    Some("采购与供应链")
+  } else if upper == "G3" || upper.starts_with("G3_") {
+    Some("客户与商务")
+  } else if upper == "G4" || upper.starts_with("G4_") {
+    Some("内部管理")
+  } else if upper == "G5" || upper.starts_with("G5_") {
+    Some("财务发票")
+  } else {
+    None
+  }
+}
+
+fn jdh_is_uuid_like(s : String) -> Bool {
+  let t = ctx_trim(s)
+  if t.length() != 36 {
+    return false
+  }
+  for i in 0..36 {
+    let ch = t[i]
+    if i == 8 || i == 13 || i == 18 || i == 23 {
+      if ch != 45 {
+        return false
+      }
+    } else if !jdh_is_ascii_hexdigit(ch) {
+      return false
+    }
+  }
+  true
+}
+
+fn jdh_is_opaque_chat_identifier(id : String) -> Bool {
+  let s = ctx_trim(id)
+  s.starts_with("oc_") ||
+    s.starts_with("ou_") ||
+    s.starts_with("wxid_") ||
+    s.ends_with("@chatroom") ||
+    s.ends_with("@g.us") ||
+    s.ends_with("@s.whatsapp.net")
+}
+
+fn jdh_is_prefixed_opaque_source_token(token : String) -> Bool {
+  let lower = wb_core::ascii_lower(ctx_trim(token))
+  lower.starts_with("feishu:task:") ||
+    lower.starts_with("feishu_task:") ||
+    lower.starts_with("feishu:chat:") ||
+    lower.starts_with("feishu:mail") ||
+    lower.starts_with("feishu_mail") ||
+    lower.starts_with("feishu:calendar") ||
+    lower.starts_with("feishu_calendar") ||
+    lower.starts_with("wechat:") ||
+    lower.starts_with("wx:") ||
+    lower.starts_with("whatsapp:")
+}
+
+fn jdh_is_removable_opaque_token(token : String) -> Bool {
+  let t = ctx_trim(token)
+  jdh_is_opaque_chat_identifier(t) || jdh_is_uuid_like(t) || jdh_is_prefixed_opaque_source_token(t)
+}
+
+fn jdh_humanize_embedded_token(
+  config : wb_core::Config,
+  entities : Option[json::JsonValue],
+  token : String,
+) -> Option[String] {
+  let t = ctx_trim(token)
+  if t.length() == 0 {
+    return None
+  }
+  if jdh_is_uuid_like(t) {
+    return Some("")
+  }
+  if jdh_bucket_code_display_zh(t).is_some() ||
+    jdh_is_opaque_chat_identifier(t) ||
+    jdh_is_prefixed_opaque_source_token(t) {
+    return Some(jdh_humanize_single_source_ref_inner(config, entities, t, false))
+  }
+  None
+}
+
+fn jdh_is_bracket_cp(cp : Int) -> Bool {
+  cp == 40 || cp == 41 || cp == 65288 || cp == 65289 || cp == 91 || cp == 93 || cp == 12304 || cp == 12305
+}
+
+fn jdh_scrub_embedded_opaque_tokens(
+  config : wb_core::Config,
+  entities : Option[json::JsonValue],
+  input : String,
+) -> String {
+  // Pass 1: drop redundant parenthetical opaque IDs like `TeamChat (50000000001@chatroom)`.
+  let cps = pla_codepoints(input)
+  let n = cps.length()
+  let pass1_cps : Array[Int] = []
+  let mut i = 0
+  while i < n {
+    let ch = cps[i]
+    let close_cp = if ch == 40 { 41 } else if ch == 65288 { 65289 } else { 0 }
+    if close_cp != 0 {
+      let mut close_idx = -1
+      let mut k = i + 1
+      while k < n {
+        if cps[k] == close_cp {
+          close_idx = k
+          break
+        }
+        k += 1
+      }
+      if close_idx >= 0 {
+        let inner = pla_cps_to_string(cps, i + 1, close_idx)
+        let inner_trim = ctx_trim(inner)
+        if jdh_is_removable_opaque_token(inner_trim) {
+          let pass1_so_far = pla_cps_to_string(pass1_cps, 0, pass1_cps.length())
+          if ctx_trim(pass1_so_far).length() == 0 {
+            let replaced = jdh_humanize_single_source_ref_inner(config, entities, inner_trim, false)
+            if replaced.length() > 0 {
+              for rc in pla_codepoints(replaced) {
+                pass1_cps.push(rc)
+              }
+            }
+          } else {
+            while pass1_cps.length() > 0 && pass1_cps[pass1_cps.length() - 1] == 32 {
+              pass1_cps.pop()
+            }
+          }
+          i = close_idx + 1
+          continue
+        }
+      }
+    }
+    pass1_cps.push(ch)
+    i += 1
+  }
+
+  // Pass 2: replace remaining inline opaque tokens separated by whitespace or brackets.
+  let out = StringBuilder()
+  let tok_cps : Array[Int] = []
+  for cp in pass1_cps {
+    if pla_is_whitespace_cp(cp) || jdh_is_bracket_cp(cp) {
+      if tok_cps.length() > 0 {
+        let tok_str = pla_cps_to_string(tok_cps, 0, tok_cps.length())
+        tok_cps.clear()
+        match jdh_humanize_embedded_token(config, entities, tok_str) {
+          Some(repl) => {
+            if repl.length() > 0 {
+              out.write_string(repl)
+            }
+          }
+          None => out.write_string(tok_str)
+        }
+      }
+      out.write_string(pla_cps_to_string([cp], 0, 1))
+    } else {
+      tok_cps.push(cp)
+    }
+  }
+  if tok_cps.length() > 0 {
+    let tok_str = pla_cps_to_string(tok_cps, 0, tok_cps.length())
+    match jdh_humanize_embedded_token(config, entities, tok_str) {
+      Some(repl) => {
+        if repl.length() > 0 {
+          out.write_string(repl)
+        }
+      }
+      None => out.write_string(tok_str)
+    }
+  }
+
+  let raw_out = out.to_string().replace("()", "").replace("（）", "")
+  pla_split_whitespace(raw_out).join(" ")
+}
+
+fn jdh_first_colon_or_slash(s : String) -> String {
+  let n = s.length()
+  for i in 0..n {
+    if s[i] == 58 || s[i] == 47 {
+      return s.slice(0, i)
+    }
+  }
+  s
+}
+
+fn jdh_humanize_single_source_ref_inner(
+  config : wb_core::Config,
+  entities : Option[json::JsonValue],
+  raw : String,
+  scrub_fallback : Bool,
+) -> String {
+  let trimmed = ctx_trim(raw)
+  if trimmed.length() == 0 {
+    return ""
+  }
+  if jdh_bucket_code_display_zh(trimmed) is Some(label) {
+    return label
+  }
+  let lower = wb_core::ascii_lower(trimmed)
+  if lower == "feishu:task" || lower.starts_with("feishu:task:") ||
+    lower == "feishu_task" || lower.starts_with("feishu_task:") {
+    return "飞书任务"
+  }
+  if lower.starts_with("feishu:mail") || lower.starts_with("feishu_mail") {
+    return "飞书邮件"
+  }
+  if lower.starts_with("feishu:calendar") || lower.starts_with("feishu_calendar") {
+    return "飞书日历"
+  }
+  if lower == "local_git" || lower.starts_with("local_git:") || lower.starts_with("git:") {
+    if lower.starts_with("git:") {
+      // Fall through if git:<repo> should keep repo or scrub; wait: Rust checks local_git / local_git:,
+      // while git:repo falls through to scrub_fallback returning "git:repo". Keep exact Rust behavior!
+      ()
+    } else {
+      return "本地研发"
+    }
+  }
+  if lower == "github" || lower.starts_with("github:") {
+    return "GitHub"
+  }
+
+  let wx_rest : Option[String] = if trimmed.starts_with("wechat:") {
+    Some(trimmed.slice(7, trimmed.length()))
+  } else if trimmed.starts_with("wx:") {
+    Some(trimmed.slice(3, trimmed.length()))
+  } else {
+    None
+  }
+  if wx_rest is Some(rest) {
+    let chat_id = ctx_trim(jdh_first_colon_or_slash(rest))
+    if resolve_chat_display_name(config, entities, "wechat", chat_id) is Some(name) {
+      let scrubbed = jdh_scrub_embedded_opaque_tokens(config, entities, name)
+      return "微信 · " + wb_core::redact(scrubbed).text
+    }
+    let embedded = chat_name_from_source_ref("wechat", chat_id, trimmed)
+    if embedded.length() > 0 && !jdh_is_opaque_chat_identifier(embedded) {
+      let scrubbed = jdh_scrub_embedded_opaque_tokens(config, entities, embedded)
+      if scrubbed.length() > 0 {
+        return "微信 · " + wb_core::redact(scrubbed).text
+      }
+    }
+    return if chat_id.starts_with("wxid_") { "微信私聊" } else { "微信群" }
+  }
+
+  let fs_rest : Option[String] = if trimmed.starts_with("feishu:chat:") {
+    Some(trimmed.slice(12, trimmed.length()))
+  } else if trimmed.starts_with("feishu:") {
+    Some(trimmed.slice(7, trimmed.length()))
+  } else {
+    None
+  }
+  if fs_rest is Some(rest) {
+    let chat_id = ctx_trim(jdh_first_colon_or_slash(rest))
+    if resolve_chat_display_name(config, entities, "feishu", chat_id) is Some(name) {
+      let scrubbed = jdh_scrub_embedded_opaque_tokens(config, entities, name)
+      return "飞书 · " + wb_core::redact(scrubbed).text
+    }
+    return if chat_id.starts_with("ou_") { "飞书私聊" } else { "飞书群" }
+  }
+
+  if trimmed.starts_with("whatsapp:") {
+    let rest = trimmed.slice(9, trimmed.length())
+    let jid = ctx_trim(jdh_first_colon_or_slash(rest))
+    if resolve_chat_display_name(config, entities, "whatsapp", jid) is Some(name) {
+      let scrubbed = jdh_scrub_embedded_opaque_tokens(config, entities, name)
+      return "WhatsApp · " + wb_core::redact(scrubbed).text
+    }
+    return if jid.ends_with("@s.whatsapp.net") { "WhatsApp 私聊" } else { "WhatsApp 群" }
+  }
+
+  if resolve_chat_display_name(config, entities, "", trimmed) is Some(name) {
+    let scrubbed = jdh_scrub_embedded_opaque_tokens(config, entities, name)
+    return wb_core::redact(scrubbed).text
+  }
+  if jdh_is_opaque_chat_identifier(trimmed) {
+    return if trimmed.starts_with("oc_") {
+      "飞书群"
+    } else if trimmed.starts_with("ou_") {
+      "飞书私聊"
+    } else if trimmed.ends_with("@chatroom") {
+      "微信群"
+    } else if trimmed.starts_with("wxid_") {
+      "微信私聊"
+    } else if trimmed.ends_with("@g.us") {
+      "WhatsApp 群"
+    } else {
+      "WhatsApp 私聊"
+    }
+  }
+  if jdh_is_uuid_like(trimmed) {
+    return ""
+  }
+  if scrub_fallback {
+    let scrubbed = jdh_scrub_embedded_opaque_tokens(config, entities, trimmed)
+    wb_core::redact(scrubbed).text
+  } else {
+    wb_core::redact(trimmed).text
+  }
+}
+
+fn jdh_should_split_on_slash(segment : String) -> Bool {
+  let lower = wb_core::ascii_lower(ctx_trim(segment))
+  !lower.starts_with("/") &&
+    !lower.starts_with("http://") &&
+    !lower.starts_with("https://") &&
+    !lower.starts_with("github:") &&
+    !lower.starts_with("local_git:") &&
+    !lower.starts_with("git:") &&
+    !lower.starts_with("file://")
+}
+
+fn jdh_is_source_list_sep_cp(cp : Int) -> Bool {
+  cp == 124 || cp == 12289 || cp == 65307 || cp == 59 || cp == 44
+}
+
+fn jdh_split_source_delims(seg : String) -> Array[String] {
+  let cps = pla_codepoints(seg)
+  let out : Array[String] = []
+  let mut start = 0
+  for i in 0..cps.length() {
+    if jdh_is_source_list_sep_cp(cps[i]) {
+      out.push(pla_cps_to_string(cps, start, i))
+      start = i + 1
+    }
+  }
+  out.push(pla_cps_to_string(cps, start, cps.length()))
+  out
+}
+
+/// Pure variant of `humanize_digest_source_ref` using an already-loaded `entities` JSON tree.
+pub fn humanize_digest_source_ref_with_entities(
+  config : wb_core::Config,
+  entities : Option[json::JsonValue],
+  raw : String,
+) -> String {
+  let trimmed = ctx_trim(raw)
+  if trimmed.length() == 0 {
+    return ""
+  }
+  let parts : Array[String] = []
+  for seg0 in trimmed.split(" / ") {
+    for seg in jdh_split_source_delims(seg0) {
+      let s = ctx_trim(seg)
+      if s.length() == 0 {
+        continue
+      }
+      if s.contains("/") && jdh_should_split_on_slash(s) {
+        for sub_raw in s.split("/") {
+          let sub = ctx_trim(sub_raw)
+          if sub.length() > 0 {
+            parts.push(sub)
+          }
+        }
+      } else {
+        parts.push(s)
+      }
+    }
+  }
+  let out : Array[String] = []
+  for part in parts {
+    let label = jdh_humanize_single_source_ref_inner(config, entities, part, true)
+    if label.length() > 0 && !out.contains(label) {
+      out.push(label)
+    }
+  }
+  out.join(" / ")
+}
+
+/// Converts raw digest `source_ref` / internal bucket codes into clean Chinese display labels.
+pub fn humanize_digest_source_ref(
+  w : World,
+  config : wb_core::Config,
+  assistant_home : String,
+  raw : String,
+) -> String {
+  let entities = load_entities_json(w, assistant_home)
+  humanize_digest_source_ref_with_entities(config, entities, raw)
+}
+
+fn jdh_extract_source_ref_chat_id(source_ref : String) -> Option[String] {
+  let trimmed = ctx_trim(source_ref)
+  if trimmed.length() == 0 {
+    return None
+  }
+  for prefix in ["feishu:chat:", "wechat:", "wx:", "whatsapp:", "mdm:"] {
+    if trimmed.starts_with(prefix) {
+      let rest = trimmed.slice(prefix.length(), trimmed.length())
+      let candidate = ctx_trim(jdh_first_colon_or_slash(rest))
+      if candidate.length() > 0 {
+        return Some(candidate)
+      }
+    }
+  }
+  None
+}
+
+fn jdh_channel_display_label(channel : String, source_ref : String) -> String {
+  let ch = wb_core::ascii_lower(ctx_trim(channel))
+  if ch == "feishu" || ch == "feishu_im" {
+    return "飞书"
+  }
+  if ch == "feishu_mail" {
+    return "飞书邮件"
+  }
+  if ch == "feishu_calendar" {
+    return "飞书日历"
+  }
+  if ch == "feishu_task" {
+    return "飞书任务"
+  }
+  if ch == "wechat" {
+    return "微信"
+  }
+  if ch == "whatsapp" {
+    return "WhatsApp"
+  }
+  if ch == "github" || ch == "git" || ch == "dev" {
+    return "研发/GitHub"
+  }
+  if ch == "voice" {
+    return "录音纪要"
+  }
+  if ch == "mdm" {
+    return "MDM"
+  }
+  let sref = wb_core::ascii_lower(ctx_trim(source_ref))
+  if sref.starts_with("feishu:mail") {
+    "飞书邮件"
+  } else if sref.starts_with("feishu:calendar") {
+    "飞书日历"
+  } else if sref.starts_with("feishu:task") {
+    "飞书任务"
+  } else if sref.starts_with("feishu:") {
+    "飞书"
+  } else if sref.starts_with("wechat:") || sref.starts_with("wx:") {
+    "微信"
+  } else if sref.starts_with("whatsapp:") {
+    "WhatsApp"
+  } else if sref.starts_with("github:") || sref.starts_with("git:") {
+    "研发/GitHub"
+  } else if sref.starts_with("mdm:") {
+    "MDM"
+  } else if sref.starts_with("audio:") || sref.starts_with("minutes:") {
+    "录音纪要"
+  } else {
+    "工作台"
+  }
+}
+
+/// Pure variant of `resolve_readable_source` using a preloaded `chat_names` map.
+pub fn resolve_readable_source_with_map(
+  chat_names : Map[String, String],
+  channel : String,
+  chat_id : String,
+  source_ref : String,
+) -> String {
+  let label = jdh_channel_display_label(channel, source_ref)
+  let cid = ctx_trim(chat_id)
+  let ref_cid = jdh_extract_source_ref_chat_id(source_ref)
+  let sref_trim = ctx_trim(source_ref)
+
+  let candidates : Array[String] = []
+  if cid.length() > 0 {
+    candidates.push(cid)
+  }
+  if ref_cid is Some(rc) {
+    candidates.push(rc)
+  }
+  if sref_trim.length() > 0 {
+    candidates.push(sref_trim)
+  }
+  for cand in candidates {
+    if chat_names.get(cand) is Some(display) {
+      let clean_name = ctx_trim(wb_core::redact(display).text)
+      if clean_name.length() > 0 {
+        return label + " · " + clean_name
+      }
+    }
+  }
+
+  let raw_id = if cid.length() > 0 {
+    cid
+  } else {
+    ref_cid.unwrap_or("")
+  }
+  if raw_id.length() > 0 {
+    if raw_id.starts_with("oc_") {
+      return if label == "飞书" { "飞书群" } else { label + " · 飞书群" }
+    }
+    if raw_id.starts_with("ou_") {
+      return "飞书私聊"
+    }
+    if raw_id.ends_with("@chatroom") {
+      return "微信群"
+    }
+    if raw_id.starts_with("wxid_") {
+      return "微信私聊"
+    }
+    if raw_id.ends_with("@g.us") {
+      return "WhatsApp 群"
+    }
+    if raw_id.ends_with("@s.whatsapp.net") {
+      return "WhatsApp 私聊"
+    }
+    if wb_core::ascii_lower(raw_id) == "inbox" && label == "飞书邮件" {
+      return "飞书邮件 · 收件箱"
+    }
+    if !jdh_is_opaque_chat_identifier(raw_id) {
+      let clean = ctx_trim(wb_core::redact(raw_id).text)
+      if clean.length() > 0 {
+        return label + " · " + clean
+      }
+    }
+  }
+  label
+}
+
+/// Resolves a human-readable source attribution label without leaking raw opaque chat IDs.
+pub fn resolve_readable_source(
+  w : World,
+  assistant_home : String,
+  channel : String,
+  chat_id : String,
+  source_ref : String,
+) -> String {
+  let chat_names = load_entity_chat_name_map(w, assistant_home)
+  resolve_readable_source_with_map(chat_names, channel, chat_id, source_ref)
+}
+
+// ---------------------------------------------------------------------------
+// Degraded Sender Humanization & LLM Error Category Summarizer
+// ---------------------------------------------------------------------------
+
+fn jdh_classify_opaque_sender_id(id : String) -> Option[String] {
+  let lower = wb_core::ascii_lower(ctx_trim(id))
+  if lower.ends_with("@s.whatsapp.net") || lower.starts_with("ou_") || lower.starts_with("wxid_") {
+    return Some("联系人")
+  }
+  if lower.ends_with("@lid") || lower.ends_with("@g.us") || lower.ends_with("@chatroom") {
+    return Some("群成员")
+  }
+  None
+}
+
+fn jdh_humanize_degraded_sender(sender : String) -> String {
+  let sb = StringBuilder::with_capacity(sender.length())
+  for cp in pla_codepoints(sender) {
+    if !(cp < 32 || (cp >= 127 && cp <= 159)) {
+      sb.write_string(pla_cps_to_string([cp], 0, 1))
+    }
+  }
+  let clean = pla_split_whitespace(sb.to_string()).join(" ")
+  if clean.length() == 0 {
+    return "未知"
+  }
+  if clean.ends_with(")") {
+    let open_idx = pla_rfind(clean, "(")
+    if open_idx >= 0 {
+      let inner = clean.slice(open_idx + 1, clean.length() - 1)
+      if jdh_classify_opaque_sender_id(inner) is Some(fallback) {
+        let display = ctx_trim(clean.slice(0, open_idx))
+        return if display.length() == 0 { fallback } else { display }
+      }
+    }
+  }
+  if jdh_classify_opaque_sender_id(clean) is Some(fallback) {
+    return fallback
+  }
+  clean
+}
+
+fn jdh_sanitize_llm_base_url(base_url : String) -> String {
+  let trimmed = ctx_trim(base_url)
+  if trimmed.length() == 0 {
+    return ""
+  }
+  if url::Url::parse(trimmed) is Ok(parsed) {
+    let _ = parsed.set_username("")
+    let _ = parsed.set_password(None)
+    parsed.set_query(None)
+    parsed.set_fragment(None)
+    return wb_core::redact(parsed.as_str()).text
+  }
+  let mut cut = trimmed.length()
+  for i in 0..trimmed.length() {
+    if trimmed[i] == 63 || trimmed[i] == 35 {
+      cut = i
+      break
+    }
+  }
+  let no_query = trimmed.slice(0, cut)
+  let sch_idx = no_query.index_of("://")
+  let cleaned = if sch_idx >= 0 {
+    let scheme = no_query.slice(0, sch_idx)
+    let rest = no_query.slice(sch_idx + 3, no_query.length())
+    let at_idx = pla_rfind(rest, "@")
+    let host_part = if at_idx >= 0 { rest.slice(at_idx + 1, rest.length()) } else { rest }
+    scheme + "://" + host_part
+  } else {
+    no_query
+  }
+  wb_core::redact(cleaned).text
+}
+
+fn jdh_summarize_llm_failure_reason(raw_err : String, base_url : String) -> String {
+  let lower = wb_core::ascii_lower(raw_err)
+  if lower.contains("error sending request") ||
+    lower.contains("connection refused") ||
+    lower.contains("dns") ||
+    lower.contains("failed to connect") ||
+    lower.contains("connect error") {
+    return "无法连接模型服务（" + jdh_sanitize_llm_base_url(base_url) + "），请检查本机网关或网络是否启动"
+  }
+  if lower.contains("timed out") || lower.contains("timeout") {
+    return "模型请求超时，请检查服务响应或调大超时配置"
+  }
+  if lower.contains("http 401") ||
+    lower.contains("status 401") ||
+    lower.contains("401 ") ||
+    lower.contains("http 403") ||
+    lower.contains("status 403") ||
+    lower.contains("403 ") ||
+    lower.contains("unauthorized") ||
+    lower.contains("forbidden") ||
+    lower.contains("api key") {
+    return "模型鉴权失败（401/403），请检查 API Key 配置"
+  }
+  if lower.contains("http 429") ||
+    lower.contains("status 429") ||
+    lower.contains("429 ") ||
+    lower.contains("rate limit") ||
+    lower.contains("daily_call_cap") ||
+    lower.contains("monthly_call_cap") ||
+    lower.contains("call cap") ||
+    lower.contains("cap reached") ||
+    lower.contains("cap exceeded") ||
+    lower.contains("calls disabled") ||
+    lower.contains("quota") {
+    return "已触发模型限流或日/月调用上限"
+  }
+  if lower.contains("json") || lower.contains("schema") || lower.contains("parse") || lower.contains("eof") {
+    return "模型返回格式不符合结构化要求"
+  }
+  let single = pla_split_whitespace(raw_err).join(" ")
+  let redacted = wb_core::redact(ctx_trim(single)).text
+  if redacted.length() == 0 {
+    return "模型服务调用失败"
+  }
+  wb_core::notify_take_chars(redacted, 120)
+}

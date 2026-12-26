@@ -1,0 +1,65 @@
+///| Tests for notify_text.pion (ported from core/src/notify.rs tests + extra edge cases).
+
+test "format_plain_notification_body_strips_markdown_redacts_and_dedups_title" {
+  let title = "☀️ 每日晨报 · 2026-12-20"
+  let raw_body = "# 每日晨报 (2026-12-20)\n\n> **AI 服务不可用**（降级模式）\n---\n- 联系 `Demo` 13800138000\n* **SK27** 产线待确认\n"
+  let plain = format_plain_notification_body(title, raw_body)
+  assert(!plain.contains("#") && !plain.contains(">") && !plain.contains("**") && !plain.contains("`") && !plain.contains("---"), "markdown markers must be stripped: " + plain)
+  assert(!plain.contains("每日晨报 (2026-12-20)"), "duplicate title heading must be skipped: " + plain)
+  assert(!plain.contains("13800138000") && plain.contains("[PHONE_1]"), "phone redacted: " + plain)
+  assert(plain.contains("AI 服务不可用"), "kept: " + plain)
+  assert(plain.contains("SK27 产线待确认"), "kept: " + plain)
+  assert(notify_char_count(plain) <= NOTIFY_MAX_LOCAL_BODY_CHARS, "length")
+
+  let mut long_body = ""
+  for _ in 0..50 {
+    long_body = long_body + "产线风险待处理"
+  }
+  let clipped = format_plain_notification_body("告警", long_body)
+  assert(notify_char_count(clipped) <= NOTIFY_MAX_LOCAL_BODY_CHARS, "clipped length")
+  assert(clipped.ends_with("…"), "ellipsis")
+  assert(notify_char_count(clipped) == NOTIFY_MAX_LOCAL_BODY_CHARS, "exactly 160 chars incl ellipsis")
+}
+
+test "format_plain_notification_body_empty_and_title_only" {
+  assert(format_plain_notification_body("t", "") == "请打开本地工作台查看详情", "empty body")
+  assert(format_plain_notification_body("t", "---\n***\n\n") == "请打开本地工作台查看详情", "dividers only")
+  assert(format_plain_notification_body("每日晨报", "# 每日晨报") == "请打开本地工作台查看详情", "only the title line")
+  // title line only skipped when it is the FIRST kept line
+  let r = format_plain_notification_body("A", "x\nA")
+  assert(r == "x · A", "second title-equal line is kept: " + r)
+}
+
+test "format_plain_notification_body_redacts_secrets_and_strips_nul_and_html" {
+  let fake = "sk" + "-" + "test1234567890abcdef"
+  let r = format_plain_notification_body("t", "key " + fake + "\n<b>bold</b> <script>x</script> end\u{0}z")
+  assert(!r.contains(fake), "secret redacted: " + r)
+  assert(!r.contains("<") && !r.contains(">"), "html stripped: " + r)
+  assert(!r.contains("\u{0}"), "nul stripped")
+  assert(r.contains("bold"), "text kept: " + r)
+}
+
+test "clean_markdown_line_cases" {
+  assert(notify_clean_markdown_line("## > - **Hi** `x` __y__") == "Hi x y", "nested prefixes")
+  assert(notify_clean_markdown_line("• 项目 · 进展") == "项目 · 进展", "bullet prefix only at line start")
+  assert(notify_clean_markdown_line("   a   b \t c ") == "a b c", "whitespace collapsed")
+  assert(notify_clean_markdown_line("-no space") == "-no space", "dash without space stays")
+  assert(notify_clean_markdown_line("<a href=\"x\">link</a>") == "link", "html")
+  assert(notify_clean_markdown_line("***") == "*", "Rust replace(\"**\") leaves one star")
+  assert(notify_is_markdown_divider_line("- - -") && notify_is_markdown_divider_line("___") && !notify_is_markdown_divider_line("--") && !notify_is_markdown_divider_line("-a-"), "divider")
+}
+
+test "unicode_helpers" {
+  assert(notify_char_count("a中😀") == 3, "char count")
+  assert(notify_take_chars("a中😀b", 3) == "a中😀", "take chars")
+  assert(notify_take_chars("abc", 10) == "abc", "take beyond")
+  assert(notify_trim("\u{3000} x \n") == "x", "unicode trim")
+  assert(notify_trim("  ") == "", "trim all")
+  assert(notify_normalize_alnum_key("☀️ 每日晨报 · 2026-12-20") == "每日晨报20261220", "alnum key")
+  assert(notify_normalize_alnum_key("ÀB-c") == "àbc", "lowercase latin1")
+  assert(notify_split_whitespace(" a\u{3000}b  c ").length() == 3, "split ws")
+  assert(notify_strip_nul("a\u{0}b\u{0}") == "ab", "strip nul")
+  assert(notify_ascii_lower("AbÇ") == "abÇ", "ascii lower keeps non-ascii")
+  let (cp, l) = notify_cp_at("€", 0)
+  assert(cp == 8364 && l == 3, "euro decode")
+}

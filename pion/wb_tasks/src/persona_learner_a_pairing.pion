@@ -1,0 +1,972 @@
+///| persona_learner.rs lines 1437-2010: auto-close overlap scoring, noise stripping and
+///| `run_passive_episode_pairing`.
+
+import "json"
+import "time"
+import "wb_core"
+
+pub fn source_ref_matches_chat(source_ref : String, channel : String, chat_id : String, chat_name : String) -> Bool {
+  let sref = pla_trim(source_ref)
+  let ch = pla_trim(channel)
+  let cid = pla_trim(chat_id)
+  let cname = pla_trim(chat_name)
+  if sref.length() == 0 || ch.length() == 0 {
+    return false
+  }
+  if cid.length() > 0 {
+    let exact = ch + ":" + cid
+    let prefix = ch + ":" + cid + ":"
+    if sref == exact || sref.starts_with(prefix) {
+      return true
+    }
+    if ch == "feishu" || ch == "feishu_im" {
+      let feishu_exact = "feishu:chat:" + cid
+      let feishu_prefix = "feishu:chat:" + cid + ":"
+      if sref == feishu_exact || sref.starts_with(feishu_prefix) {
+        return true
+      }
+    }
+  }
+  if cname.length() > 0 {
+    if cid.length() > 0 && sref == ch + ":" + cid + ":" + cname {
+      return true
+    }
+    if sref == ch + ":" + cname {
+      return true
+    }
+    if (ch == "feishu" || ch == "feishu_im") && sref == "feishu:chat:" + cname {
+      return true
+    }
+  }
+  false
+}
+
+pub fn add_cjk_bigrams(chars : Array[Int], out : Map[String, Bool]) -> Unit {
+  if chars.length() < 2 {
+    return
+  }
+  for i in 0..(chars.length() - 1) {
+    out.set(pla_cps_to_string(chars, i, i + 2), true)
+  }
+}
+
+pub fn extract_overlap_tokens(text : String) -> Map[String, Bool] {
+  let tokens : Map[String, Bool] = Map::new()
+  let sb = StringBuilder()
+  let mut ascii_len = 0
+  let mut cjk_chars : Array[Int] = []
+  for ch in pla_codepoints(text) {
+    let is_alnum = ch < 128 && pla_is_ascii_alnum_byte(ch)
+    if is_alnum {
+      let lowered = if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
+      sb.write_byte(lowered.to_byte())
+      ascii_len += 1
+      if cjk_chars.length() > 0 {
+        add_cjk_bigrams(cjk_chars, tokens)
+        cjk_chars = []
+      }
+    } else if pla_is_cjk_cp(ch) {
+      if ascii_len >= 2 {
+        tokens.set(sb.to_string(), true)
+      }
+      sb.reset()
+      ascii_len = 0
+      cjk_chars.push(ch)
+    } else {
+      if ascii_len >= 2 {
+        tokens.set(sb.to_string(), true)
+      }
+      sb.reset()
+      ascii_len = 0
+      if cjk_chars.length() > 0 {
+        add_cjk_bigrams(cjk_chars, tokens)
+        cjk_chars = []
+      }
+    }
+  }
+  if ascii_len >= 2 {
+    tokens.set(sb.to_string(), true)
+  }
+  if cjk_chars.length() > 0 {
+    add_cjk_bigrams(cjk_chars, tokens)
+  }
+  tokens
+}
+
+pub let AUTO_CLOSE_STOP_BIGRAMS : ImmArray[String] = [
+  "确认", "收到", "好的", "回复", "处理", "需要", "问题", "麻烦", "帮忙", "下午", "上午", "今天",
+  "明天", "后天", "可以", "没有", "已经", "沟通", "一下", "这边", "那边", "我们", "你们", "他们",
+  "各位", "老板", "大家", "这个", "那个", "什么", "怎么", "知道", "看看", "先看", "再看", "跟进",
+  "同步", "进行", "安排", "推动", "落实", "准备", "情况", "进度", "谢谢", "辛苦", "下周", "本周",
+  "周一", "周二", "周三", "周四", "周五", "供应", "应商", "方案", "时间", "版本", "客户",
+].to_imm()
+
+pub let AUTO_CLOSE_STOP_ASCII : ImmArray[String] = [
+  "ok", "pm", "am", "id", "to", "on", "in", "no", "hi", "re", "cc", "fyi", "yes", "all", "for",
+  "the", "and", "not", "ai", "v1", "v2", "v3",
+].to_imm()
+
+pub let AUTO_CLOSE_NON_CLOSING_MARKERS : ImmArray[String] = [
+  "待确认",
+  "再确认",
+  "晚点",
+  "稍后",
+  "再看看",
+  "再研究",
+  "研究下",
+  "沟通中",
+  "在沟通",
+  "处理中",
+  "跟进中",
+  "核对中",
+  "还没",
+  "尚未",
+  "未确认",
+  "未完成",
+  "问一下",
+  "找一下",
+  "查一下",
+].to_imm()
+
+fn pla_all_ascii_digits(s : String) -> Bool {
+  for i in 0..s.length() {
+    if s[i] < 48 || s[i] > 57 {
+      return false
+    }
+  }
+  true
+}
+
+pub fn extract_content_overlap_tokens(text : String) -> Map[String, Bool] {
+  let out : Map[String, Bool] = Map::new()
+  let all = extract_overlap_tokens(text)
+  for tok in all.keys() {
+    let keep = if pla_is_ascii(tok) {
+      !AUTO_CLOSE_STOP_ASCII.contains(tok) && !pla_all_ascii_digits(tok)
+    } else {
+      !AUTO_CLOSE_STOP_BIGRAMS.contains(tok)
+    }
+    if keep {
+      out.set(tok, true)
+    }
+  }
+  out
+}
+
+pub fn reply_looks_non_closing(body : String) -> Bool {
+  let trimmed = pla_trim(body)
+  if trimmed.length() == 0 || trimmed.ends_with("?") || trimmed.ends_with("？") {
+    return true
+  }
+  for m in AUTO_CLOSE_NON_CLOSING_MARKERS {
+    if trimmed.contains(m) {
+      return true
+    }
+  }
+  false
+}
+
+/// Measure independent overlap strength so a single 3-char CJK word (2 overlapping bigrams)
+/// cannot satisfy auto-close on its own.
+pub fn content_overlap_score(reply_tokens : Map[String, Bool], item_tokens : Map[String, Bool]) -> Int {
+  let mut ascii_hits = 0
+  let cjk_bigrams : Array[String] = []
+  for tok in reply_tokens.keys() {
+    if item_tokens.contains(tok) {
+      if pla_is_ascii(tok) {
+        ascii_hits += 1
+      } else {
+        cjk_bigrams.push(tok)
+      }
+    }
+  }
+  // Count distinct CJK bigrams weighted by non-shared chars: 2 overlapping bigrams from one
+  // 3-char word (e.g. 下周+周五) contribute only 3 chars, while 打样+样报+报价 contribute 4+.
+  let mut covered_chars = 0
+  if cjk_bigrams.length() > 0 {
+    cjk_bigrams.sort()
+    let first_chars : Map[Int, Bool] = Map::new()
+    for bg in cjk_bigrams {
+      let cps = pla_codepoints(bg)
+      if cps.length() >= 2 {
+        // Only count c1 once per chain unless starting a disjoint bigram.
+        if first_chars.is_empty() {
+          covered_chars += 2
+        } else {
+          covered_chars += 1
+        }
+        first_chars.set(cps[0], true)
+        first_chars.set(cps[1], true)
+      }
+    }
+    if first_chars.length() > covered_chars {
+      covered_chars = first_chars.length()
+    }
+  }
+  let strong = ascii_hits >= 2 || (ascii_hits >= 1 && covered_chars >= 2) || covered_chars >= 4
+  if strong {
+    ascii_hits * 2 + covered_chars
+  } else {
+    0
+  }
+}
+
+/// Extracts explicit product model codes like `fa8`, `fa10`, `sk27`, `sc5w`, `sm6` from text,
+/// skipping URLs so repo paths like `acme-sdk-fa8-fa10` do not mask model mismatches.
+pub fn extract_model_codes(text : String) -> Map[String, Bool] {
+  let out : Map[String, Bool] = Map::new()
+  let n = text.length()
+  let mut i = 0
+  while i < n {
+    let b = text[i]
+    // Skip http:// or https:// URLs completely.
+    if (b == 104 || b == 72) && (text.slice(i, n).starts_with("http://") || text.slice(i, n).starts_with("https://") ||
+    text.slice(i, n).starts_with("HTTP://") || text.slice(i, n).starts_with("HTTPS://")) {
+      while i < n && text[i] > 32 && text[i] != 41 && text[i] != 93 && text[i] != 62 {
+        i += 1
+      }
+      continue
+    }
+    if b < 128 && pla_is_ascii_alnum_byte(b) {
+      let start = i
+      while i < n && text[i] < 128 && pla_is_ascii_alnum_byte(text[i]) {
+        i += 1
+      }
+      let tok = wb_core::ascii_lower(text.slice(start, i))
+      let tl = tok.length()
+      if tl >= 3 && tl <= 7 {
+        let mut letters = 0
+        while letters < tl && tok[letters] >= 97 && tok[letters] <= 122 {
+          letters += 1
+        }
+        let mut digits = 0
+        while letters + digits < tl && tok[letters + digits] >= 48 && tok[letters + digits] <= 57 {
+          digits += 1
+        }
+        let tail = tl - letters - digits
+        let tail_ok = tail == 0 || (tail == 1 && tok[tl - 1] >= 97 && tok[tl - 1] <= 122)
+        if letters >= 2 && letters <= 3 && digits >= 1 && digits <= 3 && tail_ok {
+          let excluded = tok == "utf8" || tok == "md5" || tok == "mp4" || tok == "os14" ||
+          tok == "ios14" || tok == "ios15" || tok == "ios16" || tok == "ios17" || tok == "ios18" ||
+          tok == "api1" || tok == "api2" || tok == "sha256" || tok == "sha512" || tok == "aes128" ||
+          tok == "aes256" || tok == "rc1" || tok == "rc2" || tok == "rc3"
+          if !excluded {
+            out.set(tok, true)
+          }
+        }
+      }
+    } else {
+      i += 1
+    }
+  }
+  out
+}
+
+fn pla_maps_intersect(a : Map[String, Bool], b : Map[String, Bool]) -> Bool {
+  for k in a.keys() {
+    if b.contains(k) {
+      return true
+    }
+  }
+  false
+}
+
+fn pla_strip_parens(s : String) -> String {
+  let sb = StringBuilder()
+  let mut depth = 0
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    let b = s[i]
+    if b == 40 {
+      depth += 1
+      i += 1
+    } else if b == 41 {
+      if depth > 0 { depth -= 1 }
+      i += 1
+    } else if b == 239 && i + 2 < n && s[i + 1] == 188 && s[i + 2] == 136 {
+      // UTF-8 '（'
+      depth += 1
+      i += 3
+    } else if b == 239 && i + 2 < n && s[i + 1] == 188 && s[i + 2] == 137 {
+      // UTF-8 '）'
+      if depth > 0 { depth -= 1 }
+      i += 3
+    } else {
+      if depth == 0 {
+        sb.write_byte(b.to_byte())
+      }
+      i += 1
+    }
+  }
+  sb.to_string()
+}
+
+/// Returns true when the item title and reply explicitly target disjoint product model codes
+/// (e.g. item is `FA8` while reply headline/body targets `FA10`).
+pub fn has_conflicting_model_codes(reply_text : String, item_title : String) -> Bool {
+  let item_models = extract_model_codes(item_title)
+  if item_models.is_empty() {
+    return false
+  }
+  let reply_models = extract_model_codes(reply_text)
+  if reply_models.is_empty() {
+    return false
+  }
+  if !pla_maps_intersect(item_models, reply_models) {
+    return true
+  }
+  // Check the headline (first two non-empty lines, e.g. greeting + announcement title), stripping
+  // parenthetical compatibility notes like `(unified across FA8 & FA10)` when a primary model exists.
+  let head_parts : Array[String] = []
+  for raw_line in pla_lines(reply_text) {
+    let t = pla_trim(raw_line)
+    if t.length() > 0 {
+      head_parts.push(t)
+      if head_parts.length() >= 2 {
+        break
+      }
+    }
+  }
+  let head_joined = head_parts.join(" ")
+  let stripped_head_models = extract_model_codes(pla_strip_parens(head_joined))
+  let head_models = if stripped_head_models.is_empty() {
+    extract_model_codes(head_joined)
+  } else {
+    stripped_head_models
+  }
+  !head_models.is_empty() && !pla_maps_intersect(item_models, head_models)
+}
+
+pub fn find_unambiguous_open_item(
+  open_items : Array[wb_core::ItemRow],
+  self_ev : wb_core::EventRow,
+  chat_name : String,
+) -> Option[wb_core::ItemRow] {
+  if reply_looks_non_closing(self_ev.body) {
+    return None
+  }
+  let self_ts = parse_ts(self_ev.occurred_at)?
+  let matches : Array[wb_core::ItemRow] = []
+  for item in open_items {
+    let chan_match = pla_trim(item.channel) == pla_trim(self_ev.channel)
+    let same_chat_id = pla_trim(self_ev.chat_id).length() > 0 && pla_trim(item.chat_id) == pla_trim(self_ev.chat_id)
+    let ref_match = source_ref_matches_chat(item.source_ref, self_ev.channel, self_ev.chat_id, chat_name)
+    if !(chan_match && (same_chat_id || ref_match)) {
+      continue
+    }
+    if has_conflicting_model_codes(self_ev.body, item.title) {
+      continue
+    }
+    // Fail closed on unparseable timestamps and require strictly earlier item time.
+    if parse_ts(item.occurred_at) is Some(it) {
+      if pla_ts_cmp(it, self_ts) < 0 {
+        matches.push(item)
+      }
+    }
+  }
+
+  if matches.length() == 0 {
+    return None
+  }
+
+  // Never auto-close an open item solely because it is the only one in the chat;
+  // require unambiguous non-filler content-token overlap with the reply itself.
+  let reply_tokens = extract_content_overlap_tokens(self_ev.body)
+  if reply_tokens.is_empty() {
+    return None
+  }
+  let mut best_score = 0
+  let mut best_item : Option[wb_core::ItemRow] = None
+  let mut tied = false
+  for item in matches {
+    let item_tokens = extract_content_overlap_tokens(item.title + " " + item.summary)
+    let score = content_overlap_score(reply_tokens, item_tokens)
+    if score > best_score {
+      best_score = score
+      best_item = Some(item)
+      tied = false
+    } else if score == best_score && score > 0 {
+      tied = true
+    }
+  }
+  if best_score > 0 && !tied {
+    best_item
+  } else {
+    None
+  }
+}
+
+pub fn is_noise_bracket_tag(inner : String) -> Bool {
+  let t = pla_trim(inner)
+  if t.length() == 0 {
+    return true
+  }
+  let lower = wb_core::ascii_lower(t)
+  if lower == "media_missing" || lower.starts_with("media:") {
+    return true
+  }
+  if t.contains("\n") {
+    return false
+  }
+  let cps = pla_codepoints(t)
+  if cps.length() > 10 {
+    return false
+  }
+  for c in cps {
+    if !pla_is_alphabetic_cp(c) {
+      return false
+    }
+  }
+  true
+}
+
+pub fn strip_bracket_noise_tags(line : String) -> String {
+  let chars = pla_codepoints(line)
+  let out : Array[Int] = []
+  let n = chars.length()
+  let mut i = 0
+  while i < n {
+    if chars[i] == 91 {
+      let mut rel_end = -1
+      let mut k = i + 1
+      while k < n {
+        if chars[k] == 93 {
+          rel_end = k - (i + 1)
+          break
+        }
+        k += 1
+      }
+      if rel_end >= 0 {
+        let inner = pla_cps_to_string(chars, i + 1, i + 1 + rel_end)
+        if is_noise_bracket_tag(inner) {
+          i += rel_end + 2
+          continue
+        }
+      }
+    }
+    out.push(chars[i])
+    i += 1
+  }
+  pla_cps_to_string(out, 0, out.length())
+}
+
+fn pla_min_nonneg(a : Int, b : Int) -> Int {
+  if a < 0 {
+    b
+  } else if b < 0 {
+    a
+  } else if a < b {
+    a
+  } else {
+    b
+  }
+}
+
+pub fn strip_noise_and_mentions(text : String) -> String {
+  let cleaned_lines : Array[String] = []
+  for raw_line in pla_lines(text) {
+    let mut s = pla_trim(raw_line)
+    while true {
+      let before = s
+      s = pla_trim(strip_bracket_noise_tags(s))
+      while s.starts_with("@") {
+        let rest = s.slice(1, s.length())
+        let end_idx = pla_min_nonneg(pla_min_nonneg(rest.index_of(" "), rest.index_of("\u{2005}")), rest.index_of("\t"))
+        if end_idx >= 0 {
+          s = pla_trim_start(rest.slice(end_idx, rest.length()))
+        } else {
+          s = ""
+          break
+        }
+      }
+      if s == before {
+        break
+      }
+    }
+    if s.length() > 0 {
+      cleaned_lines.push(s)
+    }
+  }
+  cleaned_lines.join("\n")
+}
+
+pub fn is_substantive_message(text : String) -> Bool {
+  strip_noise_and_mentions(text).length() > 0
+}
+
+/// Returns true for trivial pure-acknowledgement replies (`好的`/`收到`/`ok`) that do NOT
+/// settle/consume the prior incoming conversation turn (a later substantive reply still answers it).
+/// Concrete short directives like `@PeerA 打样` return false and DO consume the prior turn.
+pub fn is_pure_ack_reply(text : String) -> Bool {
+  let core = strip_noise_and_mentions(text)
+  let trimmed = pla_trim(core)
+  if trimmed.length() == 0 {
+    return true
+  }
+  let stripped = trimmed.trim("。.!！,，~～?？ \t\n")
+  if stripped.length() == 0 {
+    return true
+  }
+  let lower = wb_core::ascii_lower(stripped)
+  for m in ["ok", "yes", "no", "thanks", "thx", "收到", "好的", "好", "对", "嗯", "明白", "知道了", "可以", "行"] {
+    if lower == m {
+      return true
+    }
+  }
+  false
+}
+
+/// Defense-in-depth detector for chat system events (pin/unpin, recall, group join/leave/rename)
+/// that may already exist in `events` from earlier collections.
+pub fn is_system_noise_event(ev : wb_core::EventRow) -> Bool {
+  if ev.is_self {
+    return false
+  }
+  let body = pla_trim(ev.body)
+  if body.length() == 0 {
+    return true
+  }
+  let lower = wb_core::ascii_lower(body)
+  if lower.starts_with("{name} ") || lower.starts_with("{user} ") || lower.contains("clipped content to top") {
+    return true
+  }
+  if pla_trim(ev.sender).length() == 0 {
+    for marker in [
+      "pinned a message",
+      "unpinned a message",
+      "recalled a message",
+      "joined the group",
+      "left the group",
+      "changed the group name",
+      "renamed the group",
+      "置顶了一条消息",
+      "取消置顶",
+      "撤回了一条消息",
+      "加入了群聊",
+      "退出了群聊",
+      "修改群名为",
+    ] {
+      if lower.contains(marker) {
+        return true
+      }
+    }
+  }
+  false
+}
+
+/// Detects customer-facing boilerplate announcements (e.g. `Dear Customer, ... Technical Support`)
+/// pasted into an internal team/management group for colleagues to forward, so they do not pollute
+/// internal communication style buckets.
+pub fn is_external_template_in_internal_bucket(bucket : String, reply : String) -> Bool {
+  if bucket != "internal_team" && bucket != "management" {
+    return false
+  }
+  let lower = wb_core::ascii_lower(pla_trim(reply))
+  if lower.length() == 0 {
+    return false
+  }
+  for greeting in ["dear customer", "dear client", "dear partner", "dear sir", "dear madam", "hello customer"] {
+    if lower.starts_with(greeting) {
+      return true
+    }
+  }
+  let has_greeting = lower.contains("dear customer") || lower.contains("dear client") || lower.contains("dear partner")
+  let has_signoff = lower.contains("technical support") || lower.contains("customer support") ||
+  lower.contains("best regards,") || lower.contains("kind regards,") || lower.contains("sincerely,")
+  has_greeting && has_signoff
+}
+
+/// Returns true for single-line short clarifying/rhetorical question fragments (e.g. "发哪个群",
+/// "要有能怎么样了", or a short standalone "Is this the SN on the label?") that carry no decision
+/// or substantive answer on their own. Multi-line sessions combining a question with an answer
+/// return false and are preserved.
+pub fn is_short_question_fragment(core : String) -> Bool {
+  let t = pla_trim(core)
+  if t.length() == 0 || t.contains("\n") {
+    return false
+  }
+  let chars = pla_char_count(t)
+  let ends_q = t.ends_with("?") || t.ends_with("？")
+  if ends_q {
+    if contains_cjk(t) {
+      return chars < 24
+    } else {
+      return chars < 70
+    }
+  }
+  if chars <= 12 && contains_cjk(t) {
+    for kw in ["哪个", "什么", "怎么", "多少", "吗", "呢", "哪儿", "哪里", "谁"] {
+      if t.contains(kw) {
+        return true
+      }
+    }
+  }
+  false
+}
+
+/// Returns `true` for empty, media/emoji-only, mention-only, `<4` char, trivial ack, or
+/// standalone short clarifying-question replies.
+pub fn is_low_signal_reply(text : String) -> Bool {
+  if is_pure_ack_reply(text) {
+    return true
+  }
+  let core = strip_noise_and_mentions(text)
+  let stripped = pla_trim(core).trim("。.!！,，~～?？ \t\n")
+  if stripped.length() == 0 || pla_char_count(stripped) < 4 {
+    return true
+  }
+  is_short_question_fragment(core)
+}
+
+fn pla_chat_key(channel : String, chat_id : String) -> String {
+  channel + "\u{0}" + chat_id
+}
+
+/// Passively pairs coalesced `is_self == true` reply bursts with substantive prior incoming
+/// context from the chat's chronological timeline and unambiguous open items.
+pub fn run_passive_episode_pairing(
+  store : wb_core::Store,
+  config : wb_core::Config,
+  entities : Option[json::JsonValue],
+  since_rfc3339 : String,
+  now_rfc3339 : String,
+  dry_run : Bool,
+) -> Result[PersonaPairingReport, wb_core::CoreError] {
+  if !config.persona.enabled || dry_run {
+    return Ok(persona_pairing_report_default())
+  }
+  let report = persona_pairing_report_default()
+  let self_events = wb_core::list_self_events_since(store, since_rfc3339, 200)?
+  if self_events.length() == 0 {
+    return Ok(report)
+  }
+  let open_items = wb_core::list_open_items(store, 200)?
+  let closed_item_ids : Map[Int64, Bool] = Map::new()
+  let since_dt = parse_ts(since_rfc3339)
+
+  // BTreeMap<(channel, chat_id), Vec<EventRow>>: groups iterate in ascending (channel, chat_id) order.
+  let group_keys : Array[(String, String)] = []
+  let groups : Map[String, Array[wb_core::EventRow]] = Map::new()
+  for ev in self_events {
+    if pla_trim(ev.body).length() == 0 {
+      continue
+    }
+    let key = pla_chat_key(ev.channel, ev.chat_id)
+    match groups.get(key) {
+      Some(arr) => arr.push(ev)
+      None => {
+        groups.set(key, [ev])
+        group_keys.push((ev.channel, ev.chat_id))
+      }
+    }
+  }
+  let gn = group_keys.length()
+  for i in 1..gn {
+    let key = group_keys[i]
+    let mut j = i - 1
+    while j >= 0 && (key.0 < group_keys[j].0 || (key.0 == group_keys[j].0 && key.1 < group_keys[j].1)) {
+      group_keys[j + 1] = group_keys[j]
+      j -= 1
+    }
+    group_keys[j + 1] = key
+  }
+
+  let reply_parts : Array[String] = []
+  let prior_non_self : Array[wb_core::EventRow] = []
+  let context_lines : Array[String] = []
+  for gk in group_keys {
+    let (channel, chat_id) = gk
+    let chat_self_events = match groups.get(pla_chat_key(channel, chat_id)) {
+      Some(arr) => arr
+      None => continue
+    }
+    let mut chat_name = ""
+    for ev in chat_self_events {
+      let n = chat_name_from_source_ref(ev.channel, ev.chat_id, ev.source_ref)
+      if pla_trim(n).length() > 0 && pla_trim(n) != pla_trim(chat_id) {
+        chat_name = n
+        break
+      }
+    }
+    if pla_trim(chat_name).length() == 0 || pla_trim(chat_name) == pla_trim(chat_id) {
+      if resolve_chat_display_name(config, entities, channel, chat_id) is Some(resolved) {
+        chat_name = resolved
+      }
+    }
+    let sample_sender = if chat_self_events.length() > 0 { chat_self_events[0].sender } else { "" }
+    if classify_audience_bucket(config, entities, channel, chat_id, chat_name, sample_sender).is_none() {
+      continue
+    }
+
+    let lookback_hours = if channel == "feishu_mail" {
+      PASSIVE_MAIL_LOOKBACK_HOURS
+    } else {
+      PASSIVE_DEFAULT_LOOKBACK_HOURS
+    }
+    let mut earliest_self_dt : Option[time::Timestamp] = None
+    for ev in chat_self_events {
+      if parse_ts(ev.occurred_at) is Some(t) {
+        match earliest_self_dt {
+          Some(cur) => {
+            if pla_ts_cmp(t, cur) < 0 {
+              earliest_self_dt = Some(t)
+            }
+          }
+          None => earliest_self_dt = Some(t)
+        }
+      }
+    }
+    let timeline_since = match earliest_self_dt {
+      Some(dt) => pla_ts_to_rfc3339_utc(pla_ts_minus_hours(dt, lookback_hours))
+      None => since_rfc3339
+    }
+
+    let timeline = wb_core::list_recent_events_for_chat(
+      store,
+      channel,
+      chat_id,
+      timeline_since,
+      None,
+      MAX_PASSIVE_TIMELINE_EVENTS,
+    )?
+
+    // Coalesce active back-and-forth exchanges into conversation sessions:
+    // - opposite-side turns merge within PASSIVE_SESSION_MAX_GAP_SECS (10 min),
+    // - same-side continuations merge within PASSIVE_BURST_MAX_GAP_SECS (3 min),
+    // - total session span is bounded by PASSIVE_SESSION_MAX_SPAN_SECS (30 min).
+    let sessions : Array[Array[wb_core::EventRow]] = []
+    let mut cur_session : Array[wb_core::EventRow] = []
+    for ev in timeline {
+      let body = pla_trim(ev.body)
+      if ev.is_self {
+        if body.length() == 0 {
+          continue
+        }
+        let ev_ts = parse_ts(ev.occurred_at)
+        let in_window = match (since_dt, ev_ts) {
+          (Some(sdt), Some(edt)) => pla_ts_cmp(edt, sdt) >= 0
+          _ => ev.occurred_at >= since_rfc3339
+        }
+        if in_window {
+          report.self_events_scanned += 1
+        }
+      } else if is_system_noise_event(ev) || !is_substantive_message(body) {
+        continue
+      }
+
+      let mut extend_session = false
+      if cur_session.length() > 0 {
+        let prev = cur_session[cur_session.length() - 1]
+        let first_s = cur_session[0]
+        match (parse_ts(prev.occurred_at), parse_ts(first_s.occurred_at), parse_ts(ev.occurred_at)) {
+          (Some(pt), Some(ft), Some(et)) => {
+            let gap = pla_gap_secs(pt, et)
+            let span = pla_gap_secs(ft, et)
+            let max_gap = if ev.is_self == prev.is_self {
+              PASSIVE_BURST_MAX_GAP_SECS
+            } else {
+              PASSIVE_SESSION_MAX_GAP_SECS
+            }
+            extend_session = gap >= 0L && gap <= max_gap && span >= 0L && span <= PASSIVE_SESSION_MAX_SPAN_SECS
+          }
+          _ => ()
+        }
+      }
+      if extend_session {
+        cur_session.push(ev)
+      } else {
+        if cur_session.length() > 0 {
+          sessions.push(cur_session)
+          cur_session = []
+        }
+        cur_session.push(ev)
+      }
+    }
+    if cur_session.length() > 0 {
+      sessions.push(cur_session)
+    }
+
+    let session_self : Array[wb_core::EventRow] = []
+    for sess in sessions {
+      session_self.clear()
+      let mut has_in_window_self = false
+      for ev in sess {
+        if ev.is_self {
+          session_self.push(ev)
+          let ev_ts = parse_ts(ev.occurred_at)
+          let in_window = match (since_dt, ev_ts) {
+            (Some(sdt), Some(edt)) => pla_ts_cmp(edt, sdt) >= 0
+            _ => ev.occurred_at >= since_rfc3339
+          }
+          if in_window {
+            has_in_window_self = true
+          }
+        }
+      }
+      if session_self.length() == 0 || !has_in_window_self {
+        continue
+      }
+      reply_parts.clear()
+      prior_non_self.clear()
+      context_lines.clear()
+      let first_ev = session_self[0]
+      let last_ev = session_self[session_self.length() - 1]
+      let bucket = match classify_audience_bucket(config, entities, channel, chat_id, chat_name, first_ev.sender) {
+        Some(b) => b
+        None => continue
+      }
+      for ev in session_self {
+        let t = pla_trim(ev.body)
+        if t.length() > 0 && !reply_parts.contains(t) {
+          reply_parts.push(t)
+        }
+      }
+      let raw_merged_reply = reply_parts.join("\n")
+      let merged_reply = clean_episode_reply_text(raw_merged_reply)
+      if merged_reply.length() == 0 || is_low_signal_reply(merged_reply) ||
+      is_external_template_in_internal_bucket(bucket, merged_reply) {
+        continue
+      }
+
+      let burst_start_dt = parse_ts(first_ev.occurred_at)
+      let burst_end_dt = parse_ts(last_ev.occurred_at)
+      // Find the latest substantive (non-pure-ack) prior self event strictly before this session.
+      // Incoming messages before that boundary were already addressed/consumed and must not be
+      // re-attached to a later standalone announcement or new topic.
+      let mut prev_self_boundary : Option[wb_core::EventRow] = None
+      for ev in timeline {
+        if !ev.is_self || ev.id == first_ev.id || is_pure_ack_reply(ev.body) {
+          continue
+        }
+        let strictly_before = match (burst_start_dt, parse_ts(ev.occurred_at)) {
+          (Some(st), Some(et)) => pla_ts_cmp(et, st) < 0 || (pla_ts_cmp(et, st) == 0 && ev.id < first_ev.id)
+          _ => ev.id < first_ev.id
+        }
+        if !strictly_before {
+          continue
+        }
+        match prev_self_boundary {
+          None => prev_self_boundary = Some(ev)
+          Some(cur) => {
+            let is_newer = match (parse_ts(cur.occurred_at), parse_ts(ev.occurred_at)) {
+              (Some(ct), Some(et)) => pla_ts_cmp(et, ct) > 0 || (pla_ts_cmp(et, ct) == 0 && ev.id > cur.id)
+              _ => ev.id > cur.id
+            }
+            if is_newer {
+              prev_self_boundary = Some(ev)
+            }
+          }
+        }
+      }
+
+      for ev in timeline {
+        if ev.is_self || ev.id == first_ev.id || is_system_noise_event(ev) || !is_substantive_message(ev.body) {
+          continue
+        }
+        let after_prev_self = match prev_self_boundary {
+          None => true
+          Some(ps) => {
+            match (parse_ts(ps.occurred_at), parse_ts(ev.occurred_at)) {
+              (Some(pt), Some(et)) => pla_ts_cmp(et, pt) > 0 || (pla_ts_cmp(et, pt) == 0 && ev.id > ps.id)
+              _ => ev.id > ps.id
+            }
+          }
+        }
+        if !after_prev_self {
+          continue
+        }
+        let keep = match (burst_start_dt, burst_end_dt, parse_ts(ev.occurred_at)) {
+          (Some(st), Some(end_t), Some(et)) => {
+            pla_ts_cmp(et, end_t) <= 0 && pla_ts_cmp(et, pla_ts_minus_hours(st, lookback_hours)) >= 0 &&
+            !(pla_ts_cmp(et, end_t) == 0 && ev.id > last_ev.id)
+          }
+          _ => ev.id < last_ev.id
+        }
+        if keep {
+          prior_non_self.push(ev)
+        }
+      }
+
+      if prior_non_self.length() == 0 {
+        continue
+      }
+
+      let total_prior = prior_non_self.length()
+      let first_idx = if total_prior > MAX_PASSIVE_CONTEXT_MESSAGES { total_prior - MAX_PASSIVE_CONTEXT_MESSAGES } else { 0 }
+      for k in first_idx..total_prior {
+        let ev = prior_non_self[k]
+        let cleaned = clean_episode_reply_text(ev.body)
+        if cleaned.length() == 0 {
+          continue
+        }
+        let who = if pla_trim(ev.sender).length() == 0 { "other" } else { pla_trim(ev.sender) }
+        context_lines.push(who + ": " + truncate_chars(cleaned, 120))
+      }
+      let context_summary = truncate_chars(
+        wb_core::redact(context_lines.join(" | ")).text,
+        MAX_CONTEXT_SUMMARY_CHARS,
+      )
+      if pla_trim(context_summary).length() == 0 {
+        continue
+      }
+
+      let remaining_open : Array[wb_core::ItemRow] = []
+      for it in open_items {
+        if !closed_item_ids.contains(it.id) {
+          remaining_open.push(it)
+        }
+      }
+      let match_probe = wb_core::EventRow::{ ..last_ev, body: merged_reply }
+      let matched_item = find_unambiguous_open_item(remaining_open, match_probe, chat_name)
+      let dedup_key = "passive:" + channel + ":" + chat_id + ":" + first_ev.msg_id
+      let created_at = if burst_start_dt.is_some() { first_ev.occurred_at } else { now_rfc3339 }
+
+      let matched_id : Option[Int64] = match matched_item {
+        Some(mi) => Some(mi.id)
+        None => None
+      }
+      let inserted = wb_core::upsert_passive_behavior_episode(
+        store,
+        wb_core::NewBehaviorEpisode::{
+          item_id: matched_id,
+          channel: channel,
+          chat_id: chat_id,
+          audience_bucket: bucket,
+          topic_bucket: "",
+          context_summary: context_summary,
+          ai_draft: "",
+          user_action: "reply",
+          user_reply: merged_reply,
+          delegate_to: "",
+          // Store schema validates outcome in ('resolved', 'follow_up', 'unknown').
+          outcome: "resolved",
+          edit_distance_ratio: 0.0,
+          provenance: "user_direct",
+          source_ref: first_ev.source_ref,
+          dedup_key: dedup_key,
+          created_at: created_at,
+          updated_at: now_rfc3339,
+        },
+      )?
+
+      if inserted.is_some() {
+        report.episodes_inserted += 1
+        if matched_item is Some(item) {
+          let _ = wb_core::update_item_status_and_note(
+            store,
+            item.id,
+            Some("done"),
+            Some("已在原会话直接回复（自动闭环）"),
+            None,
+            now_rfc3339,
+          )?
+          closed_item_ids.set(item.id, true)
+          report.items_auto_closed += 1
+        }
+      }
+    }
+  }
+
+  Ok(report)
+}

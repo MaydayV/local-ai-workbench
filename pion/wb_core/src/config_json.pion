@@ -1,0 +1,354 @@
+///| JSON tree helpers for config.pion: serde-style strict readers, pretty printer
+///| (serde_json::to_vec_pretty layout) and the unknown-key-preserving merge used by
+///| the locked read-modify-write of monitor_config.json (ConfigStore.swift parity).
+
+import "json"
+
+// ---------------------------------------------------------------------------
+// Strict readers (serde `#[serde(default)]` semantics: absent => default,
+// present with the wrong type => error).
+// ---------------------------------------------------------------------------
+
+fn cfg_rd_str(v : json::JsonValue, key : String, def : String) -> Result[String, String] {
+  match json::obj_get(v, key) {
+    None => Ok(def)
+    Some(json::JStr(s)) => Ok(s)
+    Some(_) => Err(key + ": expected string")
+  }
+}
+
+fn cfg_rd_req_str(v : json::JsonValue, key : String) -> Result[String, String] {
+  match json::obj_get(v, key) {
+    None => Err("missing field `" + key + "`")
+    Some(json::JStr(s)) => Ok(s)
+    Some(_) => Err(key + ": expected string")
+  }
+}
+
+fn cfg_rd_bool(v : json::JsonValue, key : String, def : Bool) -> Result[Bool, String] {
+  match json::obj_get(v, key) {
+    None => Ok(def)
+    Some(json::JBool(b)) => Ok(b)
+    Some(_) => Err(key + ": expected boolean")
+  }
+}
+
+fn cfg_int_from(key : String, n : Int64) -> Result[Int, String] {
+  if n < 0L || n > 2147483647L {
+    return Err(key + ": integer out of supported unsigned range")
+  }
+  Ok(n.to_int())
+}
+
+fn cfg_rd_uint(v : json::JsonValue, key : String, def : Int) -> Result[Int, String] {
+  match json::obj_get(v, key) {
+    None => Ok(def)
+    Some(json::JInt(n)) => cfg_int_from(key, n)
+    Some(_) => Err(key + ": expected unsigned integer")
+  }
+}
+
+fn cfg_rd_req_uint(v : json::JsonValue, key : String) -> Result[Int, String] {
+  match json::obj_get(v, key) {
+    None => Err("missing field `" + key + "`")
+    Some(json::JInt(n)) => cfg_int_from(key, n)
+    Some(_) => Err(key + ": expected unsigned integer")
+  }
+}
+
+fn cfg_rd_double(v : json::JsonValue, key : String, def : Double) -> Result[Double, String] {
+  match json::obj_get(v, key) {
+    None => Ok(def)
+    Some(json::JFloat(f)) => Ok(f)
+    Some(json::JInt(n)) => Ok(n.to_double())
+    Some(_) => Err(key + ": expected number")
+  }
+}
+
+fn cfg_rd_opt_str(v : json::JsonValue, key : String) -> Result[Option[String], String] {
+  match json::obj_get(v, key) {
+    None => Ok(None)
+    Some(json::JNull) => Ok(None)
+    Some(json::JStr(s)) => Ok(Some(s))
+    Some(_) => Err(key + ": expected string or null")
+  }
+}
+
+fn cfg_str_array(key : String, v : json::JsonValue) -> Result[Array[String], String] {
+  match v {
+    json::JArr(items) => {
+      let out : Array[String] = []
+      for it in items {
+        match it {
+          json::JStr(s) => out.push(s)
+          _ => return Err(key + ": expected array of strings")
+        }
+      }
+      Ok(out)
+    }
+    _ => Err(key + ": expected array of strings")
+  }
+}
+
+fn cfg_rd_strs(v : json::JsonValue, key : String) -> Result[Array[String], String] {
+  match json::obj_get(v, key) {
+    None => Ok([])
+    Some(x) => cfg_str_array(key, x)
+  }
+}
+
+fn cfg_rd_str_map(v : json::JsonValue, key : String) -> Result[Map[String, String], String] {
+  let out : Map[String, String] = Map::new()
+  match json::obj_get(v, key) {
+    None => Ok(out)
+    Some(json::JObj(fields)) => {
+      for f in fields {
+        match f.value {
+          json::JStr(s) => out.set(f.key, s)
+          _ => return Err(key + "." + f.key + ": expected string")
+        }
+      }
+      Ok(out)
+    }
+    Some(_) => Err(key + ": expected object")
+  }
+}
+
+fn cfg_rd_strs_map(v : json::JsonValue, key : String) -> Result[Map[String, Array[String]], String] {
+  let out : Map[String, Array[String]] = Map::new()
+  match json::obj_get(v, key) {
+    None => Ok(out)
+    Some(json::JObj(fields)) => {
+      for f in fields {
+        let arr = cfg_str_array(key + "." + f.key, f.value)?
+        out.set(f.key, arr)
+      }
+      Ok(out)
+    }
+    Some(_) => Err(key + ": expected object")
+  }
+}
+
+/// A nested struct field: absent => None (caller applies its Default), present but not an object => error.
+fn cfg_rd_obj(v : json::JsonValue, key : String) -> Result[Option[json::JsonValue], String] {
+  match json::obj_get(v, key) {
+    None => Ok(None)
+    Some(json::JObj(f)) => Ok(Some(json::JObj(f)))
+    Some(_) => Err(key + ": expected object")
+  }
+}
+
+fn cfg_rd_req_obj(v : json::JsonValue, key : String) -> Result[json::JsonValue, String] {
+  match json::obj_get(v, key) {
+    None => Err("missing field `" + key + "`")
+    Some(json::JObj(f)) => Ok(json::JObj(f))
+    Some(_) => Err(key + ": expected object")
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Writers
+// ---------------------------------------------------------------------------
+
+fn cfg_j_strs(items : Array[String]) -> json::JsonValue {
+  let out : Array[json::JsonValue] = []
+  for s in items {
+    out.push(json::JStr(s))
+  }
+  json::JArr(out)
+}
+
+fn cfg_j_str_map(m : Map[String, String]) -> json::JsonValue {
+  let out : Array[json::JsonField] = []
+  for k in json::sorted_keys(m) {
+    match m.get(k) {
+      Some(s) => out.push(json::field(k, json::JStr(s)))
+      None => ()
+    }
+  }
+  json::JObj(out)
+}
+
+fn cfg_j_strs_map(m : Map[String, Array[String]]) -> json::JsonValue {
+  let out : Array[json::JsonField] = []
+  for k in json::sorted_keys(m) {
+    match m.get(k) {
+      Some(a) => out.push(json::field(k, cfg_j_strs(a)))
+      None => ()
+    }
+  }
+  json::JObj(out)
+}
+
+fn cfg_j_int(n : Int) -> json::JsonValue {
+  json::JInt(n.to_int64())
+}
+
+fn cfg_indent(sb : StringBuilder, depth : Int) -> Unit {
+  for _ in 0..depth {
+    sb.write_string("  ")
+  }
+}
+
+fn cfg_pretty_into(sb : StringBuilder, v : json::JsonValue, depth : Int) -> Unit {
+  match v {
+    json::JArr(items) => {
+      if items.length() == 0 {
+        sb.write_string("[]")
+        return
+      }
+      sb.write_string("[\n")
+      for i in 0..items.length() {
+        if i > 0 {
+          sb.write_string(",\n")
+        }
+        cfg_indent(sb, depth + 1)
+        cfg_pretty_into(sb, items[i], depth + 1)
+      }
+      sb.write_string("\n")
+      cfg_indent(sb, depth)
+      sb.write_string("]")
+    }
+    json::JObj(fields) => {
+      if fields.length() == 0 {
+        sb.write_string("{}")
+        return
+      }
+      sb.write_string("{\n")
+      for i in 0..fields.length() {
+        if i > 0 {
+          sb.write_string(",\n")
+        }
+        cfg_indent(sb, depth + 1)
+        sb.write_string(json::stringify(json::JStr(fields[i].key)))
+        sb.write_string(": ")
+        cfg_pretty_into(sb, fields[i].value, depth + 1)
+      }
+      sb.write_string("\n")
+      cfg_indent(sb, depth)
+      sb.write_string("}")
+    }
+    other => sb.write_string(json::stringify(other))
+  }
+}
+
+/// serde_json::to_vec_pretty layout (2-space indent, `"k": v`), no trailing newline.
+pub fn cfg_json_pretty(v : json::JsonValue) -> String {
+  let sb = StringBuilder()
+  cfg_pretty_into(sb, v, 0)
+  sb.to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Object helpers and unknown-key-preserving merge
+// ---------------------------------------------------------------------------
+
+fn cfg_obj_fields(v : json::JsonValue) -> Option[Array[json::JsonField]] {
+  match v {
+    json::JObj(f) => Some(f)
+    _ => None
+  }
+}
+
+/// New object with `key` replaced in place (or appended when absent).
+pub fn cfg_obj_set(v : json::JsonValue, key : String, value : json::JsonValue) -> json::JsonValue {
+  let out : Array[json::JsonField] = []
+  let mut done = false
+  match cfg_obj_fields(v) {
+    Some(fields) => {
+      for f in fields {
+        if f.key == key && !done {
+          out.push(json::field(key, value))
+          done = true
+        } else if f.key != key {
+          out.push(f)
+        }
+      }
+    }
+    None => ()
+  }
+  if !done {
+    out.push(json::field(key, value))
+  }
+  json::JObj(out)
+}
+
+pub fn cfg_obj_remove(v : json::JsonValue, key : String) -> json::JsonValue {
+  let out : Array[json::JsonField] = []
+  match cfg_obj_fields(v) {
+    Some(fields) => {
+      for f in fields {
+        if f.key != key {
+          out.push(f)
+        }
+      }
+    }
+    None => ()
+  }
+  json::JObj(out)
+}
+
+fn cfg_path_is(path : Array[String], a : String, b : String) -> Bool {
+  path.length() == 2 && path[0] == a && path[1] == b
+}
+
+fn cfg_path_is3(path : Array[String], a : String, b : String, c : String) -> Bool {
+  path.length() == 3 && path[0] == a && path[1] == b && path[2] == c
+}
+
+fn cfg_is_replace_wholesale(path : Array[String]) -> Bool {
+  cfg_path_is(path, "llm", "task_models") ||
+  cfg_path_is(path, "groups", "g1_products") ||
+  cfg_path_is3(path, "channels", "voice", "hotword_aliases") ||
+  cfg_path_is(path, "persona", "audience_overrides")
+}
+
+fn cfg_child_path(path : Array[String], key : String) -> Array[String] {
+  let out = path.copy()
+  out.push(key)
+  out
+}
+
+/// Overlay (typed config) onto base (existing on-disk JSON): every key only present in `base`
+/// survives; user-editable maps replace wholesale; `tasks` keeps only overlay task ids but
+/// preserves unknown keys inside each retained task.
+pub fn cfg_merge_json(base : json::JsonValue, overlay : json::JsonValue, path : Array[String]) -> json::JsonValue {
+  let overlay_fields = match cfg_obj_fields(overlay) {
+    Some(f) => f
+    None => return overlay
+  }
+  let mut result = base
+  for f in overlay_fields {
+    let child = cfg_child_path(path, f.key)
+    if cfg_is_replace_wholesale(child) {
+      result = cfg_obj_set(result, f.key, f.value)
+    } else if child.length() == 1 && child[0] == "tasks" {
+      match (json::obj_get(base, f.key), cfg_obj_fields(f.value)) {
+        (Some(base_tasks), Some(ov_tasks)) => {
+          let merged : Array[json::JsonField] = []
+          for t in ov_tasks {
+            match json::obj_get(base_tasks, t.key) {
+              Some(bt) => {
+                match (bt, t.value) {
+                  (json::JObj(_), json::JObj(_)) => merged.push(json::field(t.key, cfg_merge_json(bt, t.value, cfg_child_path(child, t.key))))
+                  _ => merged.push(t)
+                }
+              }
+              None => merged.push(t)
+            }
+          }
+          result = cfg_obj_set(result, f.key, json::JObj(merged))
+        }
+        _ => result = cfg_obj_set(result, f.key, f.value)
+      }
+    } else {
+      match (json::obj_get(base, f.key), f.value) {
+        (Some(json::JObj(bf)), json::JObj(of)) => {
+          result = cfg_obj_set(result, f.key, cfg_merge_json(json::JObj(bf), json::JObj(of), child))
+        }
+        _ => result = cfg_obj_set(result, f.key, f.value)
+      }
+    }
+  }
+  result
+}

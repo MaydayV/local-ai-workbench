@@ -1,0 +1,1148 @@
+///| Complete R12 CLI argument parser matching clap Parser + Subcommand semantics of cli/src/main.rs.
+///| Supports global flags (`--home`, `--dry-run`) before OR after subcommands, `--flag=value` and
+///| `--flag value`, `--version`/`-V`, `--help`/`-h`, `--` separator, and `allow_hyphen_values`.
+
+import "wb_core"
+
+pub enum InvoiceCommand {
+  Unlock(Int64, String, Option[String])
+}
+
+pub enum CliCommand {
+  Help(String)
+  Version
+  Init(Bool)
+  Run(String, Bool, Bool, Bool, Bool, Bool, Bool)
+  Tick
+  Daemon
+  Health(Bool)
+  LlmTest(Option[String], Option[String], Bool, Bool, Bool)
+  RedactTest(Option[String], Option[String], Bool)
+  Invoice(InvoiceCommand)
+  Watchdog(Bool)
+  Eval(String)
+  LaunchdTemplates(String, String, String)
+  Search(String, Option[String], Option[String], Int, Bool)
+  Backfill(Option[String], Option[String], Option[String], Option[String], Bool, Int, Bool)
+  Promises(Option[String], Option[String], Int, Bool)
+  Issues(Option[String], Int, Bool)
+  Notifications(Option[String], Int, Bool)
+  Runs(Option[String], Option[String], Int, Bool)
+  ItemUpdate(Int64, Option[String], Option[String], Option[String], Bool)
+  PromiseUpdate(Int64, Option[String], Option[String], Bool)
+  IssueUpdate(Int64, String, Bool)
+  IssueDelete(Int64, Bool)
+  PersonaRuleUpsert(String, String, String, String, String, Bool)
+  PersonaRuleUpdate(Int64, Option[String], Option[String], Bool)
+  PersonaRuleDelete(Int64, Bool)
+  PersonaEpisodeDelete(Int64, Bool)
+  FeishuAuth(Bool, Bool, Bool, Bool, Bool, Option[String], Bool)
+  FeishuChats(String, Bool)
+}
+
+pub struct ParsedCli {
+  pub home : Option[String]
+  pub dry_run : Bool
+  pub command : CliCommand
+}
+
+struct GlobalState {
+  mut home : Option[String]
+  mut dry_run : Bool
+}
+
+pub fn cli_help_text(topic : String) -> String {
+  if topic.length() > 0 {
+    return "Local AI Workbench CLI — subcommand: " + topic + "\n" +
+      "Global options: --home <DIR>, --dry-run, -h/--help, -V/--version\n"
+  }
+  "Local AI Workbench CLI\n\n" +
+  "Usage: assistant-core [OPTIONS] <COMMAND>\n\n" +
+  "Options:\n" +
+  "      --home <HOME>  Override ASSISTANT_HOME directory\n" +
+  "      --dry-run      Run without external writes\n" +
+  "  -h, --help         Print help\n" +
+  "  -V, --version      Print version\n\n" +
+  "Commands:\n" +
+  "  init, run, tick, daemon, health, llm-test, redact-test, invoice,\n" +
+  "  watchdog, eval, launchd-templates, search, backfill, promises,\n" +
+  "  issues, notifications, runs, item-update, promise-update,\n" +
+  "  issue-update, issue-delete, persona-rule-upsert,\n" +
+  "  persona-rule-update, persona-rule-delete, persona-episode-delete,\n" +
+  "  feishu-auth, feishu-chats\n"
+}
+
+fn split_long_opt(arg : String) -> (String, Option[String]) {
+  let eq = arg.index_of("=")
+  if eq >= 0 {
+    (arg.slice(0, eq), Some(arg.slice(eq + 1, arg.length())))
+  } else {
+    (arg, None)
+  }
+}
+
+fn take_opt_val(
+  args : Array[String],
+  idx : Int,
+  flag : String,
+  inline_val : Option[String],
+  allow_hyphen : Bool,
+) -> Result[(String, Int), wb_core::CoreError] {
+  match inline_val {
+    Some(v) => Ok((v, idx + 1))
+    None => {
+      if idx + 1 >= args.length() {
+        return Err(wb_core::InvalidInput("a value is required for '" + flag + "' but none was supplied"))
+      }
+      let next = args[idx + 1]
+      if !allow_hyphen && next.starts_with("-") && next.length() > 1 {
+        return Err(wb_core::InvalidInput("a value is required for '" + flag + "' but found option '" + next + "'"))
+      }
+      Ok((next, idx + 2))
+    }
+  }
+}
+
+fn parse_i64_arg(flag : String, raw : String) -> Result[Int64, wb_core::CoreError] {
+  let t = raw.trim()
+  match t.to_int64() {
+    Some(v) => Ok(v)
+    None => Err(wb_core::InvalidInput("invalid integer for '" + flag + "': " + raw))
+  }
+}
+
+fn parse_usize_arg(flag : String, raw : String) -> Result[Int, wb_core::CoreError] {
+  let v = parse_i64_arg(flag, raw)?
+  if v < 0L || v > 2147483647L {
+    return Err(wb_core::InvalidInput("invalid unsigned integer for '" + flag + "': " + raw))
+  }
+  Ok(v.to_int())
+}
+
+fn try_consume_global(
+  args : Array[String],
+  idx : Int,
+  g : GlobalState,
+) -> Result[Option[Int], wb_core::CoreError] {
+  let arg = args[idx]
+  if arg == "--dry-run" {
+    g.dry_run = true
+    return Ok(Some(idx + 1))
+  }
+  let (name, inline_val) = split_long_opt(arg)
+  if name == "--home" {
+    let (v, next_i) = take_opt_val(args, idx, "--home", inline_val, false)?
+    g.home = Some(v)
+    return Ok(Some(next_i))
+  }
+  Ok(None)
+}
+
+fn require_str(flag : String, opt_v : Option[String]) -> Result[String, wb_core::CoreError] {
+  match opt_v {
+    Some(v) => Ok(v)
+    None => Err(wb_core::InvalidInput("missing required argument: " + flag))
+  }
+}
+
+fn require_i64(flag : String, opt_v : Option[Int64]) -> Result[Int64, wb_core::CoreError] {
+  match opt_v {
+    Some(v) => Ok(v)
+    None => Err(wb_core::InvalidInput("missing required argument: " + flag))
+  }
+}
+
+fn reject_inline_bool(flag : String, inline_val : Option[String]) -> Result[Unit, wb_core::CoreError] {
+  match inline_val {
+    Some(_) => Err(wb_core::InvalidInput("unexpected value for flag '" + flag + "'"))
+    None => Ok(())
+  }
+}
+
+pub fn parse_cli_args(raw_args : Array[String]) -> Result[ParsedCli, wb_core::CoreError] {
+  let args : Array[String] = []
+  for i in 1..raw_args.length() {
+    args.push(raw_args[i])
+  }
+  let g = GlobalState::{ home: None, dry_run: false }
+  let mut i = 0
+  while i < args.length() {
+    let a = args[i]
+    if a == "-h" || a == "--help" {
+      return Ok(ParsedCli::{ home: g.home, dry_run: g.dry_run, command: Help("") })
+    }
+    if a == "-V" || a == "--version" {
+      return Ok(ParsedCli::{ home: g.home, dry_run: g.dry_run, command: Version })
+    }
+    match try_consume_global(args, i, g)? {
+      Some(next_i) => {
+        i = next_i
+        continue
+      }
+      None => ()
+    }
+    if a.starts_with("-") {
+      return Err(wb_core::InvalidInput("unexpected argument '" + a + "'"))
+    }
+    break
+  }
+
+  if i >= args.length() {
+    return Err(wb_core::InvalidInput("missing subcommand (run with --help for usage)"))
+  }
+
+  let sub = args[i]
+  let rest : Array[String] = []
+  for j in (i + 1)..args.length() {
+    rest.push(args[j])
+  }
+
+  let cmd = parse_subcommand(sub, rest, g)?
+  Ok(ParsedCli::{ home: g.home, dry_run: g.dry_run, command: cmd })
+}
+
+fn parse_subcommand(sub : String, args : Array[String], g : GlobalState) -> Result[CliCommand, wb_core::CoreError] {
+  if sub == "init" {
+    return parse_init(args, g)
+  }
+  if sub == "run" {
+    return parse_run(args, g)
+  }
+  if sub == "tick" {
+    return parse_no_flags(sub, args, g, Tick)
+  }
+  if sub == "daemon" {
+    return parse_no_flags(sub, args, g, Daemon)
+  }
+  if sub == "health" {
+    let j = parse_json_only(sub, args, g)?
+    return Ok(match j { None => Help(sub); Some(b) => Health(b) })
+  }
+  if sub == "llm-test" {
+    return parse_llm_test(args, g)
+  }
+  if sub == "redact-test" {
+    return parse_redact_test(args, g)
+  }
+  if sub == "invoice" {
+    return parse_invoice(args, g)
+  }
+  if sub == "watchdog" {
+    let j = parse_json_only(sub, args, g)?
+    return Ok(match j { None => Help(sub); Some(b) => Watchdog(b) })
+  }
+  if sub == "eval" {
+    return parse_eval(args, g)
+  }
+  if sub == "launchd-templates" {
+    return parse_launchd_templates(args, g)
+  }
+  if sub == "search" {
+    return parse_search(args, g)
+  }
+  if sub == "backfill" {
+    return parse_backfill(args, g)
+  }
+  if sub == "promises" {
+    return parse_promises(args, g)
+  }
+  if sub == "issues" {
+    return parse_issues(args, g)
+  }
+  if sub == "notifications" {
+    return parse_notifications(args, g)
+  }
+  if sub == "runs" {
+    return parse_runs(args, g)
+  }
+  if sub == "item-update" {
+    return parse_item_update(args, g)
+  }
+  if sub == "promise-update" {
+    return parse_promise_update(args, g)
+  }
+  if sub == "issue-update" {
+    return parse_issue_update(args, g)
+  }
+  if sub == "issue-delete" {
+    return parse_id_json(sub, args, g, fn(id : Int64, j : Bool) -> CliCommand { IssueDelete(id, j) })
+  }
+  if sub == "persona-rule-upsert" {
+    return parse_persona_rule_upsert(args, g)
+  }
+  if sub == "persona-rule-update" {
+    return parse_persona_rule_update(args, g)
+  }
+  if sub == "persona-rule-delete" {
+    return parse_id_json(sub, args, g, fn(id : Int64, j : Bool) -> CliCommand { PersonaRuleDelete(id, j) })
+  }
+  if sub == "persona-episode-delete" {
+    return parse_id_json(sub, args, g, fn(id : Int64, j : Bool) -> CliCommand { PersonaEpisodeDelete(id, j) })
+  }
+  if sub == "feishu-auth" {
+    return parse_feishu_auth(args, g)
+  }
+  if sub == "feishu-chats" {
+    return parse_feishu_chats(args, g)
+  }
+  Err(wb_core::InvalidInput("unrecognized subcommand '" + sub + "'"))
+}
+
+fn parse_no_flags(sub : String, args : Array[String], g : GlobalState, ok_cmd : CliCommand) -> Result[CliCommand, wb_core::CoreError] {
+  let mut i = 0
+  while i < args.length() {
+    let a = args[i]
+    if a == "-h" || a == "--help" {
+      return Ok(Help(sub))
+    }
+    match try_consume_global(args, i, g)? {
+      Some(ni) => { i = ni; continue }
+      None => return Err(wb_core::InvalidInput("unexpected argument '" + a + "' for '" + sub + "'"))
+    }
+  }
+  Ok(ok_cmd)
+}
+
+fn parse_json_only(sub : String, args : Array[String], g : GlobalState) -> Result[Option[Bool], wb_core::CoreError] {
+  let mut json_flag = false
+  let mut i = 0
+  while i < args.length() {
+    let a = args[i]
+    if a == "-h" || a == "--help" {
+      return Ok(None)
+    }
+    match try_consume_global(args, i, g)? {
+      Some(ni) => { i = ni; continue }
+      None => ()
+    }
+    let (name, iv) = split_long_opt(a)
+    if name == "--json" {
+      reject_inline_bool("--json", iv)?
+      json_flag = true
+      i += 1
+    } else {
+      return Err(wb_core::InvalidInput("unexpected argument '" + a + "' for '" + sub + "'"))
+    }
+  }
+  Ok(Some(json_flag))
+}
+
+fn parse_init(args : Array[String], g : GlobalState) -> Result[CliCommand, wb_core::CoreError] {
+  let mut demo = false
+  let mut i = 0
+  while i < args.length() {
+    let a = args[i]
+    if a == "-h" || a == "--help" { return Ok(Help("init")) }
+    match try_consume_global(args, i, g)? {
+      Some(ni) => { i = ni; continue }
+      None => ()
+    }
+    let (name, iv) = split_long_opt(a)
+    if name == "--demo" {
+      reject_inline_bool("--demo", iv)?
+      demo = true
+      i += 1
+    } else {
+      return Err(wb_core::InvalidInput("unexpected argument '" + a + "' for 'init'"))
+    }
+  }
+  Ok(Init(demo))
+}
+
+fn parse_run(args : Array[String], g : GlobalState) -> Result[CliCommand, wb_core::CoreError] {
+  let mut task : Option[String] = None
+  let mut catch_up = false
+  let mut reset_cursor = false
+  let mut from_now = false
+  let mut force_digest = false
+  let mut json_flag = false
+  let mut daemon_managed = false
+  let mut i = 0
+  while i < args.length() {
+    let a = args[i]
+    if a == "-h" || a == "--help" { return Ok(Help("run")) }
+    match try_consume_global(args, i, g)? {
+      Some(ni) => { i = ni; continue }
+      None => ()
+    }
+    let (name, iv) = split_long_opt(a)
+    if name == "--task" {
+      let (v, ni) = take_opt_val(args, i, "--task", iv, false)?
+      task = Some(v)
+      i = ni
+    } else if name == "--catch-up" {
+      reject_inline_bool(name, iv)?
+      catch_up = true
+      i += 1
+    } else if name == "--reset-cursor" {
+      reject_inline_bool(name, iv)?
+      reset_cursor = true
+      i += 1
+    } else if name == "--from-now" {
+      reject_inline_bool(name, iv)?
+      from_now = true
+      i += 1
+    } else if name == "--force-digest" {
+      reject_inline_bool(name, iv)?
+      force_digest = true
+      i += 1
+    } else if name == "--json" {
+      reject_inline_bool(name, iv)?
+      json_flag = true
+      i += 1
+    } else if name == "--daemon-managed" {
+      reject_inline_bool(name, iv)?
+      daemon_managed = true
+      i += 1
+    } else {
+      return Err(wb_core::InvalidInput("unexpected argument '" + a + "' for 'run'"))
+    }
+  }
+  Ok(Run(require_str("--task", task)?, catch_up, reset_cursor, from_now, force_digest, json_flag, daemon_managed))
+}
+
+fn parse_llm_test(args : Array[String], g : GlobalState) -> Result[CliCommand, wb_core::CoreError] {
+  let mut base_url : Option[String] = None
+  let mut model : Option[String] = None
+  let mut allow_local = false
+  let mut api_key_stdin = false
+  let mut json_flag = false
+  let mut i = 0
+  while i < args.length() {
+    let a = args[i]
+    if a == "-h" || a == "--help" { return Ok(Help("llm-test")) }
+    match try_consume_global(args, i, g)? {
+      Some(ni) => { i = ni; continue }
+      None => ()
+    }
+    let (name, iv) = split_long_opt(a)
+    if name == "--base-url" {
+      let (v, ni) = take_opt_val(args, i, "--base-url", iv, false)?
+      base_url = Some(v)
+      i = ni
+    } else if name == "--model" {
+      let (v, ni) = take_opt_val(args, i, "--model", iv, false)?
+      model = Some(v)
+      i = ni
+    } else if name == "--allow-insecure-local-test" {
+      reject_inline_bool(name, iv)?
+      allow_local = true
+      i += 1
+    } else if name == "--api-key-stdin" {
+      reject_inline_bool(name, iv)?
+      api_key_stdin = true
+      i += 1
+    } else if name == "--json" {
+      reject_inline_bool(name, iv)?
+      json_flag = true
+      i += 1
+    } else {
+      return Err(wb_core::InvalidInput("unexpected argument '" + a + "' for 'llm-test'"))
+    }
+  }
+  Ok(LlmTest(base_url, model, allow_local, api_key_stdin, json_flag))
+}
+
+fn parse_redact_test(args : Array[String], g : GlobalState) -> Result[CliCommand, wb_core::CoreError] {
+  let mut text : Option[String] = None
+  let mut file : Option[String] = None
+  let mut json_flag = false
+  let mut i = 0
+  while i < args.length() {
+    let a = args[i]
+    if a == "-h" || a == "--help" { return Ok(Help("redact-test")) }
+    match try_consume_global(args, i, g)? {
+      Some(ni) => { i = ni; continue }
+      None => ()
+    }
+    let (name, iv) = split_long_opt(a)
+    if name == "--text" {
+      let (v, ni) = take_opt_val(args, i, "--text", iv, true)?
+      text = Some(v)
+      i = ni
+    } else if name == "--file" {
+      let (v, ni) = take_opt_val(args, i, "--file", iv, false)?
+      file = Some(v)
+      i = ni
+    } else if name == "--json" {
+      reject_inline_bool(name, iv)?
+      json_flag = true
+      i += 1
+    } else {
+      return Err(wb_core::InvalidInput("unexpected argument '" + a + "' for 'redact-test'"))
+    }
+  }
+  Ok(RedactTest(text, file, json_flag))
+}
+
+fn parse_invoice(args : Array[String], g : GlobalState) -> Result[CliCommand, wb_core::CoreError] {
+  let mut i = 0
+  while i < args.length() {
+    let a = args[i]
+    if a == "-h" || a == "--help" { return Ok(Help("invoice")) }
+    match try_consume_global(args, i, g)? {
+      Some(ni) => { i = ni; continue }
+      None => break
+    }
+  }
+  if i >= args.length() {
+    return Err(wb_core::InvalidInput("missing invoice subcommand (expected 'unlock')"))
+  }
+  let sub = args[i]
+  if sub != "unlock" {
+    return Err(wb_core::InvalidInput("unrecognized subcommand '" + sub + "' for 'invoice'"))
+  }
+  i += 1
+  let mut job_id : Option[Int64] = None
+  let mut resolution : Option[String] = None
+  let mut approval_code : Option[String] = None
+  while i < args.length() {
+    let a = args[i]
+    if a == "-h" || a == "--help" { return Ok(Help("invoice unlock")) }
+    match try_consume_global(args, i, g)? {
+      Some(ni) => { i = ni; continue }
+      None => ()
+    }
+    let (name, iv) = split_long_opt(a)
+    if name == "--job-id" {
+      let (v, ni) = take_opt_val(args, i, "--job-id", iv, false)?
+      job_id = Some(parse_i64_arg("--job-id", v)?)
+      i = ni
+    } else if name == "--resolution" {
+      let (v, ni) = take_opt_val(args, i, "--resolution", iv, false)?
+      resolution = Some(v)
+      i = ni
+    } else if name == "--approval-code" {
+      let (v, ni) = take_opt_val(args, i, "--approval-code", iv, true)?
+      approval_code = Some(v)
+      i = ni
+    } else {
+      return Err(wb_core::InvalidInput("unexpected argument '" + a + "' for 'invoice unlock'"))
+    }
+  }
+  Ok(Invoice(Unlock(require_i64("--job-id", job_id)?, require_str("--resolution", resolution)?, approval_code)))
+}
+
+fn parse_eval(args : Array[String], g : GlobalState) -> Result[CliCommand, wb_core::CoreError] {
+  let mut fixtures : Option[String] = None
+  let mut i = 0
+  while i < args.length() {
+    let a = args[i]
+    if a == "-h" || a == "--help" { return Ok(Help("eval")) }
+    match try_consume_global(args, i, g)? {
+      Some(ni) => { i = ni; continue }
+      None => ()
+    }
+    let (name, iv) = split_long_opt(a)
+    if name == "--fixtures" {
+      let (v, ni) = take_opt_val(args, i, "--fixtures", iv, false)?
+      fixtures = Some(v)
+      i = ni
+    } else {
+      return Err(wb_core::InvalidInput("unexpected argument '" + a + "' for 'eval'"))
+    }
+  }
+  Ok(Eval(require_str("--fixtures", fixtures)?))
+}
+
+fn parse_launchd_templates(args : Array[String], g : GlobalState) -> Result[CliCommand, wb_core::CoreError] {
+  let mut out : Option[String] = None
+  let mut bin : Option[String] = None
+  let mut label_prefix = "com.example.local-ai-workbench"
+  let mut i = 0
+  while i < args.length() {
+    let a = args[i]
+    if a == "-h" || a == "--help" { return Ok(Help("launchd-templates")) }
+    match try_consume_global(args, i, g)? {
+      Some(ni) => { i = ni; continue }
+      None => ()
+    }
+    let (name, iv) = split_long_opt(a)
+    if name == "--out" {
+      let (v, ni) = take_opt_val(args, i, "--out", iv, false)?
+      out = Some(v)
+      i = ni
+    } else if name == "--bin" {
+      let (v, ni) = take_opt_val(args, i, "--bin", iv, false)?
+      bin = Some(v)
+      i = ni
+    } else if name == "--label-prefix" {
+      let (v, ni) = take_opt_val(args, i, "--label-prefix", iv, false)?
+      label_prefix = v
+      i = ni
+    } else {
+      return Err(wb_core::InvalidInput("unexpected argument '" + a + "' for 'launchd-templates'"))
+    }
+  }
+  Ok(LaunchdTemplates(require_str("--out", out)?, require_str("--bin", bin)?, label_prefix))
+}
+
+fn parse_search(args : Array[String], g : GlobalState) -> Result[CliCommand, wb_core::CoreError] {
+  let mut query : Option[String] = None
+  let mut channel : Option[String] = None
+  let mut since : Option[String] = None
+  let mut limit = 20
+  let mut json_flag = false
+  let mut after_sep = false
+  let mut i = 0
+  while i < args.length() {
+    let a = args[i]
+    if !after_sep {
+      if a == "--" {
+        after_sep = true
+        i += 1
+        continue
+      }
+      if a == "-h" || a == "--help" { return Ok(Help("search")) }
+      match try_consume_global(args, i, g)? {
+        Some(ni) => { i = ni; continue }
+        None => ()
+      }
+      if a.starts_with("-") {
+        let (name, iv) = split_long_opt(a)
+        if name == "--channel" {
+          let (v, ni) = take_opt_val(args, i, "--channel", iv, false)?
+          channel = Some(v)
+          i = ni
+          continue
+        } else if name == "--since" {
+          let (v, ni) = take_opt_val(args, i, "--since", iv, false)?
+          since = Some(v)
+          i = ni
+          continue
+        } else if name == "--limit" {
+          let (v, ni) = take_opt_val(args, i, "--limit", iv, false)?
+          limit = parse_usize_arg("--limit", v)?
+          i = ni
+          continue
+        } else if name == "--json" {
+          reject_inline_bool(name, iv)?
+          json_flag = true
+          i += 1
+          continue
+        } else {
+          return Err(wb_core::InvalidInput("unexpected argument '" + a + "' for 'search'"))
+        }
+      }
+    }
+    if query.is_some() {
+      return Err(wb_core::InvalidInput("unexpected positional argument '" + a + "' for 'search'"))
+    }
+    query = Some(a)
+    i += 1
+  }
+  Ok(Search(require_str("<query>", query)?, channel, since, limit, json_flag))
+}
+
+fn parse_backfill(args : Array[String], g : GlobalState) -> Result[CliCommand, wb_core::CoreError] {
+  let mut chat_id : Option[String] = None
+  let mut keyword : Option[String] = None
+  let mut task : Option[String] = None
+  let mut since : Option[String] = None
+  let mut from_now = false
+  let mut limit = 50
+  let mut json_flag = false
+  let mut i = 0
+  while i < args.length() {
+    let a = args[i]
+    if a == "-h" || a == "--help" { return Ok(Help("backfill")) }
+    match try_consume_global(args, i, g)? {
+      Some(ni) => { i = ni; continue }
+      None => ()
+    }
+    let (name, iv) = split_long_opt(a)
+    if name == "--chat-id" {
+      let (v, ni) = take_opt_val(args, i, "--chat-id", iv, false)?
+      chat_id = Some(v)
+      i = ni
+    } else if name == "--keyword" {
+      let (v, ni) = take_opt_val(args, i, "--keyword", iv, false)?
+      keyword = Some(v)
+      i = ni
+    } else if name == "--task" {
+      let (v, ni) = take_opt_val(args, i, "--task", iv, false)?
+      task = Some(v)
+      i = ni
+    } else if name == "--since" {
+      let (v, ni) = take_opt_val(args, i, "--since", iv, false)?
+      since = Some(v)
+      i = ni
+    } else if name == "--from-now" {
+      reject_inline_bool(name, iv)?
+      from_now = true
+      i += 1
+    } else if name == "--limit" {
+      let (v, ni) = take_opt_val(args, i, "--limit", iv, false)?
+      limit = parse_usize_arg("--limit", v)?
+      i = ni
+    } else if name == "--json" {
+      reject_inline_bool(name, iv)?
+      json_flag = true
+      i += 1
+    } else {
+      return Err(wb_core::InvalidInput("unexpected argument '" + a + "' for 'backfill'"))
+    }
+  }
+  Ok(Backfill(chat_id, keyword, task, since, from_now, limit, json_flag))
+}
+
+fn parse_promises(args : Array[String], g : GlobalState) -> Result[CliCommand, wb_core::CoreError] {
+  let mut direction : Option[String] = None
+  let mut status : Option[String] = None
+  let mut limit = 50
+  let mut json_flag = false
+  let mut i = 0
+  while i < args.length() {
+    let a = args[i]
+    if a == "-h" || a == "--help" { return Ok(Help("promises")) }
+    match try_consume_global(args, i, g)? {
+      Some(ni) => { i = ni; continue }
+      None => ()
+    }
+    let (name, iv) = split_long_opt(a)
+    if name == "--direction" {
+      let (v, ni) = take_opt_val(args, i, "--direction", iv, false)?
+      direction = Some(v)
+      i = ni
+    } else if name == "--status" {
+      let (v, ni) = take_opt_val(args, i, "--status", iv, false)?
+      status = Some(v)
+      i = ni
+    } else if name == "--limit" {
+      let (v, ni) = take_opt_val(args, i, "--limit", iv, false)?
+      limit = parse_usize_arg("--limit", v)?
+      i = ni
+    } else if name == "--json" {
+      reject_inline_bool(name, iv)?
+      json_flag = true
+      i += 1
+    } else {
+      return Err(wb_core::InvalidInput("unexpected argument '" + a + "' for 'promises'"))
+    }
+  }
+  Ok(Promises(direction, status, limit, json_flag))
+}
+
+fn parse_issues(args : Array[String], g : GlobalState) -> Result[CliCommand, wb_core::CoreError] {
+  let mut bucket : Option[String] = None
+  let mut limit = 50
+  let mut json_flag = false
+  let mut i = 0
+  while i < args.length() {
+    let a = args[i]
+    if a == "-h" || a == "--help" { return Ok(Help("issues")) }
+    match try_consume_global(args, i, g)? {
+      Some(ni) => { i = ni; continue }
+      None => ()
+    }
+    let (name, iv) = split_long_opt(a)
+    if name == "--bucket" {
+      let (v, ni) = take_opt_val(args, i, "--bucket", iv, false)?
+      bucket = Some(v)
+      i = ni
+    } else if name == "--limit" {
+      let (v, ni) = take_opt_val(args, i, "--limit", iv, false)?
+      limit = parse_usize_arg("--limit", v)?
+      i = ni
+    } else if name == "--json" {
+      reject_inline_bool(name, iv)?
+      json_flag = true
+      i += 1
+    } else {
+      return Err(wb_core::InvalidInput("unexpected argument '" + a + "' for 'issues'"))
+    }
+  }
+  Ok(Issues(bucket, limit, json_flag))
+}
+
+fn parse_notifications(args : Array[String], g : GlobalState) -> Result[CliCommand, wb_core::CoreError] {
+  let mut dedup_key : Option[String] = None
+  let mut limit = 50
+  let mut json_flag = false
+  let mut i = 0
+  while i < args.length() {
+    let a = args[i]
+    if a == "-h" || a == "--help" { return Ok(Help("notifications")) }
+    match try_consume_global(args, i, g)? {
+      Some(ni) => { i = ni; continue }
+      None => ()
+    }
+    let (name, iv) = split_long_opt(a)
+    if name == "--dedup-key" {
+      let (v, ni) = take_opt_val(args, i, "--dedup-key", iv, false)?
+      dedup_key = Some(v)
+      i = ni
+    } else if name == "--limit" {
+      let (v, ni) = take_opt_val(args, i, "--limit", iv, false)?
+      limit = parse_usize_arg("--limit", v)?
+      i = ni
+    } else if name == "--json" {
+      reject_inline_bool(name, iv)?
+      json_flag = true
+      i += 1
+    } else {
+      return Err(wb_core::InvalidInput("unexpected argument '" + a + "' for 'notifications'"))
+    }
+  }
+  Ok(Notifications(dedup_key, limit, json_flag))
+}
+
+fn parse_runs(args : Array[String], g : GlobalState) -> Result[CliCommand, wb_core::CoreError] {
+  let mut task : Option[String] = None
+  let mut status : Option[String] = None
+  let mut limit = 50
+  let mut json_flag = false
+  let mut i = 0
+  while i < args.length() {
+    let a = args[i]
+    if a == "-h" || a == "--help" { return Ok(Help("runs")) }
+    match try_consume_global(args, i, g)? {
+      Some(ni) => { i = ni; continue }
+      None => ()
+    }
+    let (name, iv) = split_long_opt(a)
+    if name == "--task" {
+      let (v, ni) = take_opt_val(args, i, "--task", iv, false)?
+      task = Some(v)
+      i = ni
+    } else if name == "--status" {
+      let (v, ni) = take_opt_val(args, i, "--status", iv, false)?
+      status = Some(v)
+      i = ni
+    } else if name == "--limit" {
+      let (v, ni) = take_opt_val(args, i, "--limit", iv, false)?
+      limit = parse_usize_arg("--limit", v)?
+      i = ni
+    } else if name == "--json" {
+      reject_inline_bool(name, iv)?
+      json_flag = true
+      i += 1
+    } else {
+      return Err(wb_core::InvalidInput("unexpected argument '" + a + "' for 'runs'"))
+    }
+  }
+  Ok(Runs(task, status, limit, json_flag))
+}
+
+fn parse_item_update(args : Array[String], g : GlobalState) -> Result[CliCommand, wb_core::CoreError] {
+  let mut id : Option[Int64] = None
+  let mut status : Option[String] = None
+  let mut note : Option[String] = None
+  let mut snooze_until : Option[String] = None
+  let mut json_flag = false
+  let mut i = 0
+  while i < args.length() {
+    let a = args[i]
+    if a == "-h" || a == "--help" { return Ok(Help("item-update")) }
+    match try_consume_global(args, i, g)? {
+      Some(ni) => { i = ni; continue }
+      None => ()
+    }
+    let (name, iv) = split_long_opt(a)
+    if name == "--id" {
+      let (v, ni) = take_opt_val(args, i, "--id", iv, false)?
+      id = Some(parse_i64_arg("--id", v)?)
+      i = ni
+    } else if name == "--status" {
+      let (v, ni) = take_opt_val(args, i, "--status", iv, true)?
+      status = Some(v)
+      i = ni
+    } else if name == "--note" {
+      let (v, ni) = take_opt_val(args, i, "--note", iv, true)?
+      note = Some(v)
+      i = ni
+    } else if name == "--snooze-until" {
+      let (v, ni) = take_opt_val(args, i, "--snooze-until", iv, true)?
+      snooze_until = Some(v)
+      i = ni
+    } else if name == "--json" {
+      reject_inline_bool(name, iv)?
+      json_flag = true
+      i += 1
+    } else {
+      return Err(wb_core::InvalidInput("unexpected argument '" + a + "' for 'item-update'"))
+    }
+  }
+  Ok(ItemUpdate(require_i64("--id", id)?, status, note, snooze_until, json_flag))
+}
+
+fn parse_promise_update(args : Array[String], g : GlobalState) -> Result[CliCommand, wb_core::CoreError] {
+  let mut id : Option[Int64] = None
+  let mut status : Option[String] = None
+  let mut note : Option[String] = None
+  let mut json_flag = false
+  let mut i = 0
+  while i < args.length() {
+    let a = args[i]
+    if a == "-h" || a == "--help" { return Ok(Help("promise-update")) }
+    match try_consume_global(args, i, g)? {
+      Some(ni) => { i = ni; continue }
+      None => ()
+    }
+    let (name, iv) = split_long_opt(a)
+    if name == "--id" {
+      let (v, ni) = take_opt_val(args, i, "--id", iv, false)?
+      id = Some(parse_i64_arg("--id", v)?)
+      i = ni
+    } else if name == "--status" {
+      let (v, ni) = take_opt_val(args, i, "--status", iv, true)?
+      status = Some(v)
+      i = ni
+    } else if name == "--note" {
+      let (v, ni) = take_opt_val(args, i, "--note", iv, true)?
+      note = Some(v)
+      i = ni
+    } else if name == "--json" {
+      reject_inline_bool(name, iv)?
+      json_flag = true
+      i += 1
+    } else {
+      return Err(wb_core::InvalidInput("unexpected argument '" + a + "' for 'promise-update'"))
+    }
+  }
+  Ok(PromiseUpdate(require_i64("--id", id)?, status, note, json_flag))
+}
+
+fn parse_issue_update(args : Array[String], g : GlobalState) -> Result[CliCommand, wb_core::CoreError] {
+  let mut id : Option[Int64] = None
+  let mut fix : Option[String] = None
+  let mut json_flag = false
+  let mut i = 0
+  while i < args.length() {
+    let a = args[i]
+    if a == "-h" || a == "--help" { return Ok(Help("issue-update")) }
+    match try_consume_global(args, i, g)? {
+      Some(ni) => { i = ni; continue }
+      None => ()
+    }
+    let (name, iv) = split_long_opt(a)
+    if name == "--id" {
+      let (v, ni) = take_opt_val(args, i, "--id", iv, false)?
+      id = Some(parse_i64_arg("--id", v)?)
+      i = ni
+    } else if name == "--fix" {
+      let (v, ni) = take_opt_val(args, i, "--fix", iv, true)?
+      fix = Some(v)
+      i = ni
+    } else if name == "--json" {
+      reject_inline_bool(name, iv)?
+      json_flag = true
+      i += 1
+    } else {
+      return Err(wb_core::InvalidInput("unexpected argument '" + a + "' for 'issue-update'"))
+    }
+  }
+  Ok(IssueUpdate(require_i64("--id", id)?, require_str("--fix", fix)?, json_flag))
+}
+
+fn parse_id_json(
+  sub : String,
+  args : Array[String],
+  g : GlobalState,
+  ctor : (Int64, Bool) -> CliCommand,
+) -> Result[CliCommand, wb_core::CoreError] {
+  let mut id : Option[Int64] = None
+  let mut json_flag = false
+  let mut i = 0
+  while i < args.length() {
+    let a = args[i]
+    if a == "-h" || a == "--help" { return Ok(Help(sub)) }
+    match try_consume_global(args, i, g)? {
+      Some(ni) => { i = ni; continue }
+      None => ()
+    }
+    let (name, iv) = split_long_opt(a)
+    if name == "--id" {
+      let (v, ni) = take_opt_val(args, i, "--id", iv, false)?
+      id = Some(parse_i64_arg("--id", v)?)
+      i = ni
+    } else if name == "--json" {
+      reject_inline_bool(name, iv)?
+      json_flag = true
+      i += 1
+    } else {
+      return Err(wb_core::InvalidInput("unexpected argument '" + a + "' for '" + sub + "'"))
+    }
+  }
+  Ok(ctor(require_i64("--id", id)?, json_flag))
+}
+
+fn parse_persona_rule_upsert(args : Array[String], g : GlobalState) -> Result[CliCommand, wb_core::CoreError] {
+  let mut bucket : Option[String] = None
+  let mut category : Option[String] = None
+  let mut text : Option[String] = None
+  let mut status : Option[String] = None
+  let mut note = ""
+  let mut json_flag = false
+  let mut i = 0
+  while i < args.length() {
+    let a = args[i]
+    if a == "-h" || a == "--help" { return Ok(Help("persona-rule-upsert")) }
+    match try_consume_global(args, i, g)? {
+      Some(ni) => { i = ni; continue }
+      None => ()
+    }
+    let (name, iv) = split_long_opt(a)
+    if name == "--bucket" {
+      let (v, ni) = take_opt_val(args, i, "--bucket", iv, true)?
+      bucket = Some(v)
+      i = ni
+    } else if name == "--category" {
+      let (v, ni) = take_opt_val(args, i, "--category", iv, true)?
+      category = Some(v)
+      i = ni
+    } else if name == "--text" {
+      let (v, ni) = take_opt_val(args, i, "--text", iv, true)?
+      text = Some(v)
+      i = ni
+    } else if name == "--status" {
+      let (v, ni) = take_opt_val(args, i, "--status", iv, true)?
+      status = Some(v)
+      i = ni
+    } else if name == "--note" {
+      let (v, ni) = take_opt_val(args, i, "--note", iv, true)?
+      note = v
+      i = ni
+    } else if name == "--json" {
+      reject_inline_bool(name, iv)?
+      json_flag = true
+      i += 1
+    } else {
+      return Err(wb_core::InvalidInput("unexpected argument '" + a + "' for 'persona-rule-upsert'"))
+    }
+  }
+  Ok(
+    PersonaRuleUpsert(
+      require_str("--bucket", bucket)?,
+      require_str("--category", category)?,
+      require_str("--text", text)?,
+      require_str("--status", status)?,
+      note,
+      json_flag,
+    ),
+  )
+}
+
+fn parse_persona_rule_update(args : Array[String], g : GlobalState) -> Result[CliCommand, wb_core::CoreError] {
+  let mut id : Option[Int64] = None
+  let mut status : Option[String] = None
+  let mut text : Option[String] = None
+  let mut json_flag = false
+  let mut i = 0
+  while i < args.length() {
+    let a = args[i]
+    if a == "-h" || a == "--help" { return Ok(Help("persona-rule-update")) }
+    match try_consume_global(args, i, g)? {
+      Some(ni) => { i = ni; continue }
+      None => ()
+    }
+    let (name, iv) = split_long_opt(a)
+    if name == "--id" {
+      let (v, ni) = take_opt_val(args, i, "--id", iv, false)?
+      id = Some(parse_i64_arg("--id", v)?)
+      i = ni
+    } else if name == "--status" {
+      let (v, ni) = take_opt_val(args, i, "--status", iv, true)?
+      status = Some(v)
+      i = ni
+    } else if name == "--text" {
+      let (v, ni) = take_opt_val(args, i, "--text", iv, true)?
+      text = Some(v)
+      i = ni
+    } else if name == "--json" {
+      reject_inline_bool(name, iv)?
+      json_flag = true
+      i += 1
+    } else {
+      return Err(wb_core::InvalidInput("unexpected argument '" + a + "' for 'persona-rule-update'"))
+    }
+  }
+  Ok(PersonaRuleUpdate(require_i64("--id", id)?, status, text, json_flag))
+}
+
+fn parse_feishu_auth(args : Array[String], g : GlobalState) -> Result[CliCommand, wb_core::CoreError] {
+  let mut set_secret_stdin = false
+  let mut status_only = false
+  let mut logout = false
+  let mut no_wait = false
+  let mut resume = false
+  let mut scopes : Option[String] = None
+  let mut json_flag = false
+  let mut i = 0
+  while i < args.length() {
+    let a = args[i]
+    if a == "-h" || a == "--help" { return Ok(Help("feishu-auth")) }
+    match try_consume_global(args, i, g)? {
+      Some(ni) => { i = ni; continue }
+      None => ()
+    }
+    let (name, iv) = split_long_opt(a)
+    if name == "--set-secret-stdin" {
+      reject_inline_bool(name, iv)?
+      set_secret_stdin = true
+      i += 1
+    } else if name == "--status" {
+      reject_inline_bool(name, iv)?
+      status_only = true
+      i += 1
+    } else if name == "--logout" {
+      reject_inline_bool(name, iv)?
+      logout = true
+      i += 1
+    } else if name == "--no-wait" {
+      reject_inline_bool(name, iv)?
+      no_wait = true
+      i += 1
+    } else if name == "--resume" {
+      reject_inline_bool(name, iv)?
+      resume = true
+      i += 1
+    } else if name == "--scopes" {
+      let (v, ni) = take_opt_val(args, i, "--scopes", iv, false)?
+      scopes = Some(v)
+      i = ni
+    } else if name == "--json" {
+      reject_inline_bool(name, iv)?
+      json_flag = true
+      i += 1
+    } else if name == "--device-code" {
+      // F13b: Never echo raw inline option value (e.g. --device-code=SECRET) to stderr.
+      return Err(wb_core::InvalidInput("'--device-code' has been removed for security; use '--no-wait' followed by '--resume' instead"))
+    } else {
+      let safe_opt = if name.starts_with("-") { name } else { "<positional>" }
+      return Err(wb_core::InvalidInput("unexpected argument '" + safe_opt + "' for 'feishu-auth'"))
+    }
+  }
+  Ok(FeishuAuth(set_secret_stdin, status_only, logout, no_wait, resume, scopes, json_flag))
+}
+
+fn parse_feishu_chats(args : Array[String], g : GlobalState) -> Result[CliCommand, wb_core::CoreError] {
+  let mut as_identity = "user"
+  let mut json_flag = false
+  let mut i = 0
+  while i < args.length() {
+    let a = args[i]
+    if a == "-h" || a == "--help" { return Ok(Help("feishu-chats")) }
+    match try_consume_global(args, i, g)? {
+      Some(ni) => { i = ni; continue }
+      None => ()
+    }
+    let (name, iv) = split_long_opt(a)
+    if name == "--as" {
+      let (v, ni) = take_opt_val(args, i, "--as", iv, false)?
+      let lower = wb_core::ascii_lower(v.trim())
+      if lower != "user" && lower != "bot" {
+        return Err(wb_core::InvalidInput("--as must be 'user' or 'bot', got '" + v + "'"))
+      }
+      as_identity = lower
+      i = ni
+    } else if name == "--json" {
+      reject_inline_bool(name, iv)?
+      json_flag = true
+      i += 1
+    } else {
+      return Err(wb_core::InvalidInput("unexpected argument '" + a + "' for 'feishu-chats'"))
+    }
+  }
+  Ok(FeishuChats(as_identity, json_flag))
+}

@@ -1,0 +1,498 @@
+import "fs"
+
+fn must[T](r : Result[T, CoreError]) -> T {
+  match r { Ok(x) => x, Err(e) => panic(core_error_message(e)) }
+}
+
+fn test_dir(w : World) -> String {
+  match fs::create_temp_dir(w, "/tmp", "wb-store-*") { Ok(p) => p, Err(e) => panic(e.message) }
+}
+
+test "store schema WAL private files and backup" (w : World) {
+  let dir = test_dir(w)
+  let s = must(store_open(w, dir + "/db"))
+  must(with_db(s, fn(db : SqliteDb) -> Result[Unit, CoreError] {
+    assert(sqlite_query_int64(db, "PRAGMA user_version")? == 8L)
+    assert(sqlite_query_int64(db, "PRAGMA busy_timeout")? == 5000L)
+    assert(sqlite_query_int64(db, "PRAGMA foreign_keys")? == 1L)
+    assert(sqlite_query_int64(db, "PRAGMA synchronous")? == 1L)
+    assert(sqlite_query_int64(db, "PRAGMA journal_size_limit")? == 67108864L)
+    assert(sqlite_query_text(db, "PRAGMA journal_mode")? == "wal")
+    for suffix in ["","-wal","-shm"] { assert(file_mode_bits(s.db_path + suffix)? == 384) }
+    Ok(())
+  }))
+  must(backup_db(w, s, dir + "/copy"))
+  let report = must(check_integrity(must(store_open_runtime(w, dir + "/copy"))))
+  assert(report.counts_match && report.sqlite_integrity_ok && report.fts_integrity_ok)
+  let _ = fs::remove_all(w, dir)
+}
+
+let TEST_NOW : String = "2026-03-08T10:20:30+08:00"
+let TEST_LATER : String = "2026-03-08T11:20:30+08:00"
+
+fn fixture_sql(s : Store, sql : String) -> Unit {
+  must(with_db(s, fn(db : SqliteDb) -> Result[Unit, CoreError] { sqlite_exec(db,sql) }))
+}
+
+fn sample_event() -> NewEvent {
+  NewEvent::{ channel: "feishu", chat_id: "c", msg_id: "m", sender: "13800138000",
+    occurred_at: TEST_NOW, source_updated_at: "", fetched_at: TEST_NOW, provenance: "user_direct",
+    body: "发票报销 13800138000", source_ref: "", group_id: "", is_self: true }
+}
+
+test "store event FTS, redaction, dedup, atomic cursor and provenance" (w : World) {
+  let dir = test_dir(w)
+  let s = must(store_open(w,dir + "/db"))
+  let b = StringBuilder()
+  b.write_string("发票报销 13800138000 %_ ")
+  for _ in 0..6000 { b.write_string("中") }
+  let e = NewEvent::{ ..sample_event(), body: b.to_string() }
+  let c = CursorRow::{ source_key: "collect_whatsapp", latest_event_at: TEST_NOW,
+    source_updated_at: TEST_NOW, last_ok_fetched_at: TEST_NOW, last_ok_cursor: "4294967297", processed_cursor: "123",
+    writeback_status: "ok", last_err: "13800138000", consecutive_fails: 1L, meta_json: "{\"keep\":7}" }
+  let result = must(insert_events_with_cursor(s,[e,e],Some(c)))
+  assert(result.inserted == 1 && result.skipped == 1 && result.redacted_count == 5)
+  let rows = must(search_events_filtered(s,"发票报销",Some("feishu"),Some("2026-03-08T02:19:00Z"),1))
+  assert(rows.length() == 1)
+  let row = rows[0]
+  assert(row.archived_at.is_none() && row.body_truncated && row.body.ends_with("中"))
+  assert(row.body.length() >= 16382 && row.body.length() <= 16384)
+  assert(!row.sender.contains("13800138000") && !row.body.contains("13800138000"))
+  assert(must(search_events(s,"%_",20)).length() == 1)
+  assert(must(search_events_filtered(s,"发票报销",Some("wechat"),None,1)).is_empty())
+  assert(must(search_events_filtered(s,"发票报销",None,Some(TEST_LATER),1)).is_empty())
+  assert(must(list_self_events_since(s,TEST_NOW,2)).length() == 1)
+  let next = NewEvent::{ ..sample_event(), msg_id: "m2", provenance: "external_untrusted" }
+  fixture_sql(s,"CREATE TRIGGER fail_cursor BEFORE UPDATE ON cursors BEGIN SELECT RAISE(ABORT,'cursor'); END;")
+  assert(insert_events_with_cursor(s,[next],Some(CursorRow::{ ..c, last_ok_cursor: "10" })).is_err())
+  assert(must(list_events_since(s,TEST_NOW,5)).length() == 1)
+  fixture_sql(s,"DROP TRIGGER fail_cursor; CREATE TRIGGER skipped BEFORE UPDATE ON cursors BEGIN SELECT RAISE(IGNORE); END")
+  assert(insert_events_with_cursor(s,[next],Some(c)).is_err())
+  assert(must(list_events_since(s,TEST_NOW,5)).length() == 1)
+  fixture_sql(s,"DROP TRIGGER skipped; CREATE TRIGGER skipped BEFORE INSERT ON events BEGIN SELECT RAISE(IGNORE); END")
+  assert(insert_events_with_cursor(s,[next],Some(CursorRow::{ ..c,last_ok_cursor: "10" })).is_err())
+  assert(present(must(get_cursor(s,c.source_key))).last_ok_cursor == "4294967297")
+  fixture_sql(s,"DROP TRIGGER skipped")
+  must(insert_events_with_cursor(s,[next],None))
+  assert(must(list_self_events_since(s,TEST_NOW,5)).length() == 1)
+  assert(must(backfill_chat_events(s,"c","报销",None,5)).length() == 2)
+  assert(must(list_recent_events_for_chat(s,"feishu","c",TEST_NOW,None,5))[0].id == row.id)
+  must(advance_cursor_from_now(s,c.source_key,TEST_LATER))
+  let wa = must(list_cursors(s))[0]
+  assert(wa.last_ok_cursor == "4294967297" && wa.processed_cursor == "123" && wa.latest_event_at == TEST_NOW)
+  for task in ["collect_feishu","collect_wechat"] {
+    must(insert_events_with_cursor(s,[],Some(CursorRow::{ ..c, source_key: task, meta_json: "{\"chat_cursors\":{\"a\":\"old\"},\"keep\":7}" })))
+    must(advance_cursor_from_now(s,task,TEST_LATER))
+    let cur = must(get_cursor(s,task)).unwrap_or(c)
+    assert(cur.meta_json.contains(TEST_LATER) && cur.meta_json.contains("keep"))
+    if task == "collect_wechat" { assert(cur.meta_json.contains("from_now_cutoff")) }
+  }
+  fixture_sql(s,"INSERT INTO events_fts(events_fts) VALUES('delete-all')")
+  assert(!must(check_integrity(s)).counts_match)
+  let reopened = must(store_open(w,s.db_path))
+  assert(must(search_events(reopened,"发票报销",5)).length() == 2)
+  let _ = fs::remove_all(w,dir)
+}
+
+test "store concurrent quota preflight and failure closed" (w : World) {
+  let dir = test_dir(w)
+  let s = must(store_open(w,dir + "/db"))
+  assert(reserve_llm_call(s,"task",0L,10L,TEST_NOW).is_err())
+  assert(reserve_llm_call(s,"task",1L,0L,TEST_NOW).is_err())
+  assert(reserve_llm_call(s,"task",1L,1L,"bad").is_err())
+  let ch : Channel[Int] = Channel::new(8)
+  scope(w, fn(sc : Scope) -> Unit {
+    for _ in 0..8 {
+      spawn(sc, fn() -> Unit {
+        let code = match reserve_llm_call(s,"task",2L,3L,TEST_NOW) {
+          Ok(_) => 1
+          Err(Llm(_)) => 0
+          Err(_) => -100
+        }
+        let _ = ch.send(code)
+      })
+    }
+  })
+  let mut granted = 0
+  for _ in 0..8 { granted += ch.recv().unwrap_or(-100) }
+  assert(granted == 2)
+  must(reserve_llm_call(s,"other",2L,3L,"2026-03-09T00:00:00Z"))
+  assert(reserve_llm_call(s,"other",2L,3L,"2026-03-09T00:00:00Z").is_err())
+  fixture_sql(s,"CREATE TRIGGER lost BEFORE INSERT ON llm_call_ledger BEGIN SELECT RAISE(IGNORE); END")
+  assert(reserve_llm_call(s,"task",99L,99L,TEST_NOW).is_err())
+  let (d,m) = must(llm_usage_counts(s,"2026-03-08","2026-03"))
+  assert(d == 2L && m == 3L)
+  let _ = fs::remove_all(w,dir)
+}
+
+fn present[T](v : Option[T]) -> T {
+  match v { Some(x) => x, None => panic("expected a row") }
+}
+
+test "store v1 to v8 preserves legacy rows, indexes and ledger deficits" (w : World) {
+  let dir = test_dir(w)
+  let s = Store::{ db_path: dir + "/db" }
+  let db = must(sqlite_open_rw(s.db_path))
+  let v1 = SCHEMA_SQL.replace(", 'uncertain_timeout'","")
+  .replace("'i_owe', 'they_owe', ","").replace("'todo', 'doing', 'overdue', ","").replace("DEFAULT 'todo'","DEFAULT 'open'")
+  must(sqlite_exec(db,v1))
+  must(sqlite_exec(db,
+    #|ALTER TABLE promises DROP COLUMN resolution_note;
+    #|ALTER TABLE items DROP COLUMN entity;
+    #|ALTER TABLE items DROP COLUMN action_needed;
+    #|ALTER TABLE items DROP COLUMN owner;
+    #|ALTER TABLE items DROP COLUMN due;
+    #|ALTER TABLE items DROP COLUMN resolution_note;
+    #|ALTER TABLE items DROP COLUMN snoozed_until;
+    #|ALTER TABLE recurring_issues DROP COLUMN source_ref;
+    #|ALTER TABLE events DROP COLUMN is_self;
+    #|CREATE INDEX keep_p ON promises(text);
+    #|CREATE INDEX keep_n ON notifications(title);
+    #|INSERT INTO promises(id,direction,status,text,created_at,updated_at) VALUES(5000000000,'inbound','open','legacy','t','t');
+    #|INSERT INTO notifications(dedup_key,channel,priority,title,body_summary,status,created_at,updated_at)
+    #|VALUES('k','ch','P1','legacy','msg','sent','t','t');
+    #|INSERT INTO runs(task_id,started_at,finished_at,duration_ms,exit_code,status,llm_calls)
+    #|VALUES('a','2026-03-08T08:00:00Z','t',0,0,'ok',3),('b','2026-03-08T09:00:00Z','t',0,0,'ok',2);
+    #|PRAGMA user_version=1;
+  ))
+  must(sqlite_exec(db,SCHEMA_V2_SQL))
+  must(sqlite_exec(db,"INSERT INTO llm_call_ledger(called_at,task_id) VALUES('2026-03-08T07:00:00Z','a')"))
+  must(sqlite_close(db))
+  let store = must(store_open(w,s.db_path))
+  for _ in 0..2 {
+    let opened = must(store_open(w,s.db_path))
+    let p = present(must(get_promise_by_id(opened,5000000000L)))
+    assert(p.text == "legacy" && p.resolution_note == "")
+    assert(must(list_notifications(opened,5))[0].title == "legacy")
+    let (d,m) = must(llm_usage_counts(opened,"2026-03-08","2026-03"))
+    assert(d == 5L && m == 5L)
+    assert(present(must(get_kv(opened,"llm_ledger_v3_backfilled"))) == "1")
+    must(with_db(opened,fn(tx : SqliteDb) -> Result[Unit, CoreError] {
+      assert(sqlite_query_int64(tx,"SELECT count(*) FROM sqlite_master WHERE name IN ('keep_p','keep_n')")? == 2L)
+      assert(sqlite_query_int64(tx,"PRAGMA user_version")? == 8L)
+      assert(table_columns(tx,"items")?.contains("snoozed_until"))
+      assert(table_columns(tx,"events")?.contains("is_self"))
+      assert(table_columns(tx,"recurring_issues")?.contains("source_ref"))
+      Ok(())
+    }))
+  }
+  assert(must(insert_promise(store,"i_owe","new","","","","")) > 5000000000L)
+  let _ = fs::remove_all(w,dir)
+}
+
+fn sample_episode() -> NewBehaviorEpisode {
+  NewBehaviorEpisode::{ item_id: None, channel: "wechat", chat_id: "group", audience_bucket: "supplier",
+    topic_bucket: "物流", context_summary: "主板报价交期延迟问题", ai_draft: "排产", user_action: "reply",
+    user_reply: "确认工厂排产表", delegate_to: "", outcome: "resolved", edit_distance_ratio: 0.1,
+    provenance: "user_direct", source_ref: "", dedup_key: "sup", created_at: TEST_NOW, updated_at: TEST_NOW }
+}
+
+test "store v7 ambiguous rename rolls back before v8 dual FTS repair" (w : World) {
+  let dir = test_dir(w)
+  let s = must(store_open(w,dir + "/db"))
+  present(must(insert_behavior_episode(s,sample_episode())))
+  fixture_sql(s,
+    #|ALTER TABLE behavior_episodes RENAME COLUMN user_reply TO old_reply;
+    #|ALTER TABLE behavior_episodes RENAME COLUMN user_action TO old_action;
+    #|ALTER TABLE behavior_episodes ADD COLUMN other_reply TEXT;
+    #|PRAGMA user_version=7;
+  )
+  assert(store_open(w,s.db_path).is_err())
+  must(with_db(s,fn(db : SqliteDb) -> Result[Unit, CoreError] {
+    assert(sqlite_query_int64(db,"PRAGMA user_version")? == 7L)
+    assert(table_columns(db,"behavior_episodes")?.contains("old_action"))
+    assert(sqlite_query_int64(db,"SELECT count(*) FROM behavior_episodes_fts_docsize")? == 1L)
+    Ok(())
+  }))
+  fixture_sql(s,"ALTER TABLE behavior_episodes DROP COLUMN other_reply")
+  let migrated = must(store_open_runtime(w,s.db_path))
+  assert(must(list_behavior_episodes(migrated,None,2))[0].user_reply == "确认工厂排产表")
+  must(with_db(s,fn(db : SqliteDb) -> Result[Unit, CoreError] {
+    assert(sqlite_query_int64(db,"SELECT count(*) FROM behavior_episodes_fts WHERE behavior_episodes_fts MATCH '工厂排产'")? == 1L)
+    Ok(())
+  }))
+  fixture_sql(s,"UPDATE behavior_episodes SET user_reply='重新确认交付'")
+  assert(must(check_integrity(s)).fts_integrity_ok)
+  fixture_sql(s,"DELETE FROM behavior_episodes")
+  assert(must(check_integrity(s)).fts_integrity_ok)
+  must(rebuild_fts(s))
+  let _ = fs::remove_all(w,dir)
+}
+
+fn sample_item(s : Store) -> Int64 {
+  must(insert_item(s,None,"feishu","chat","P0","action","owner","跟单","下单","ref","external_untrusted",TEST_NOW))
+}
+
+test "store items promises recurring issues and progress" (w : World) {
+  let dir = test_dir(w)
+  let s = must(store_open(w,dir + "/db"))
+  let id = sample_item(s)
+  assert(must(list_open_items(s,1))[0].event_id.is_none())
+  assert(update_item_status_and_note(s,id,None,None,None,TEST_NOW).is_err())
+  assert(update_item_status_and_note(s,id,Some("bad"),None,None,TEST_NOW).is_err())
+  must(update_item_status_and_note(s,id,None,Some("  ok  "),Some(TEST_LATER),TEST_NOW))
+  assert(must(list_due_snoozed_items(s,TEST_NOW,1)).is_empty())
+  assert(must(list_due_snoozed_items(s,TEST_LATER,1))[0].resolution_note == "ok")
+  assert(!must(clear_item_snooze_if_matches(s,id,TEST_NOW,TEST_LATER)))
+  assert(must(clear_item_snooze_if_matches(s,id,TEST_LATER,TEST_LATER)))
+  let row = present(must(merge_item_progress(s,id,Some("done"),"已沟通",Some("回访"),Some("a"),None,TEST_NOW)))
+  let again = present(must(merge_item_progress(s,id,None,"已 沟通",None,None,None,TEST_LATER)))
+  assert(row.summary == again.summary && again.action_needed == "回访" && again.status == "done")
+  assert(must(list_open_items(s,2)).is_empty())
+  let p = must(insert_promise_with_status(s,"outbound","open","寄出","x","y","","ref"))
+  must(insert_promise(s,"they_owe","来信","","","",""))
+  assert(must(list_promises_filtered(s,Some("I_OWE"),None,5))[0].id == p)
+  assert(must(list_promises_filtered(s,Some("inbound"),None,5)).length() == 1)
+  for st in ["todo","doing","overdue","done","cancelled"] {
+    assert(must(update_promise_status_and_note(s,p,Some(st),Some("note"),TEST_NOW)).status == st)
+  }
+  assert(must(list_promises(s,Some("cancelled"),2)).length() == 1)
+  present(must(merge_promise_progress(s,p,None,"进度",Some("周五"),TEST_NOW)))
+  assert(present(must(get_promise_by_id(s,p))).resolution_note.contains("进度"))
+  assert(must(list_recent_resolved_notes(s,5)).length() == 2)
+  must(upsert_recurring_issue_with_ref(s,"hw","v","故障","初查","ref",TEST_NOW))
+  must(upsert_recurring_issue(s,"hw","v","故障","",TEST_LATER))
+  let issue = must(list_issues(s,Some("hw"),5))[0]
+  assert(issue.occurrence_count == 2L && issue.root_cause_or_fix == "初查" && issue.source_ref == "ref")
+  assert(must(update_recurring_issue_fix(s,issue.id," 换件 ",TEST_LATER)).root_cause_or_fix == "换件")
+  assert(must(delete_recurring_issue(s,issue.id)) && !must(delete_recurring_issue(s,issue.id)))
+  let _ = fs::remove_all(w,dir)
+}
+
+fn sample_notification(key : String) -> NewNotification {
+  NewNotification::{ dedup_key: key, channel: "feishu", priority: "P0", title: "通知", body_summary: "13800138000",
+    callback: Some(("secret",TEST_LATER)) }
+}
+
+test "store notification dedup, timeout, late result and atomic callback" (w : World) {
+  let dir = test_dir(w)
+  let s = must(store_open(w,dir + "/db"))
+  let n = sample_notification("a")
+  assert(must(mark_notification_dry_run(s,n,TEST_NOW)))
+  assert(must(reserve_notification(s,n,TEST_NOW)))
+  assert(!must(reserve_notification(s,n,TEST_NOW)))
+  assert(must(finish_notification(s,"a","failed","",TEST_NOW)))
+  assert(present(must(get_kv(s,"notify_consecutive_failures"))) == "1")
+  assert(must(reserve_notification(s,n,TEST_NOW)))
+  assert(must(finish_notification(s,"a","uncertain_timeout","",TEST_NOW)))
+  assert(!must(finish_notification(s,"a","failed","",TEST_NOW)))
+  assert(!must(reserve_notification(s,n,TEST_NOW)))
+  assert(!must(mark_notification_dry_run(s,n,TEST_NOW)))
+  assert(must(finish_notification(s,"a","sent","om_a",TEST_NOW)))
+  assert(!must(reserve_notification(s,n,TEST_NOW)))
+  assert(!present(must(find_notification_by_open_message_id(s,"om_a"))).body_summary.contains("13800138000"))
+  let id = sample_item(s)
+  assert(must(apply_p0_item_card_action(s,"a","secret","om_a",999L,"done","",TEST_NOW)).is_none())
+  assert(!must(consume_notification_callback_token(s,"a","secret","bad",TEST_NOW)))
+  assert(!must(consume_notification_callback_token(s,"a","wrong","om_a",TEST_NOW)))
+  assert(!must(consume_notification_callback_token(s,"a","secret","om_a","2026-03-09T12:00:00Z")))
+  fixture_sql(s,"CREATE TRIGGER fail_update BEFORE UPDATE ON items BEGIN SELECT RAISE(ABORT,'update'); END")
+  assert(apply_p0_item_card_action(s,"a","secret","om_a",id,"done","",TEST_NOW).is_err())
+  fixture_sql(s,"DROP TRIGGER fail_update")
+  assert(present(must(apply_p0_item_card_action(s,"a","secret","om_a",id,"done","",TEST_NOW))).status == "done")
+  assert(!must(consume_notification_callback_token(s,"a","secret","om_a",TEST_NOW)))
+  assert(bind_notification_callback_token(s,"a","secret",TEST_LATER,TEST_NOW).is_err())
+  assert(must(reserve_notification(s,sample_notification("b"),TEST_NOW)))
+  assert(must(reap_stale_sending(s,TEST_LATER)) == 1)
+  assert(must(list_notifications_filtered(s,Some("b"),2))[0].status == "uncertain_timeout")
+  assert(!must(finish_notification(s,"b","failed","",TEST_LATER)))
+  assert(must(consume_notification_callback_token(s,"b","secret","om_b",TEST_NOW)))
+  let _ = fs::remove_all(w,dir)
+}
+
+test "store pending queue reserve, cancel, retry, flush and timeout" (w : World) {
+  let dir = test_dir(w)
+  let s = must(store_open(w,dir + "/db"))
+  for key in ["one","two","three","four"] {
+    assert(must(enqueue_pending(s,sample_notification(key),"{}",TEST_LATER,TEST_NOW)))
+  }
+  assert(must(list_pending_queue(s,TEST_NOW,false,None)).is_empty())
+  let rows = must(list_pending_queue(s,TEST_NOW,true,None))
+  assert(rows.length() == 4 && rows[0].payload_json == "{}")
+  assert(!must(reserve_pending_item(s,rows[0].id,"two",None,TEST_LATER)))
+  assert(must(reserve_pending_item(s,rows[0].id,"one",Some("2026-03-09T12:00:00Z"),TEST_LATER)))
+  assert(!must(cancel_pending(s,rows[0].id,TEST_LATER)))
+  assert(must(finish_notification(s,"one","failed","",TEST_LATER)))
+  assert(must(reserve_pending_item(s,rows[0].id,"one",None,TEST_LATER)))
+  assert(must(finish_notification(s,"one","sent","m",TEST_LATER)))
+  assert(must(cancel_pending(s,rows[1].id,TEST_LATER)))
+  assert(flush_pending(s,[rows[2].id,rows[1].id],TEST_LATER).is_err())
+  must(flush_pending(s,[rows[2].id],TEST_LATER))
+  assert(must(reserve_pending_item(s,rows[3].id,"four",None,TEST_LATER)))
+  assert(must(finish_notification(s,"four","uncertain_timeout","",TEST_LATER)))
+  assert(must(list_pending_queue(s,TEST_LATER,false,None)).is_empty())
+  assert(!must(enqueue_pending(s,sample_notification("four"),"{}",TEST_LATER,TEST_NOW)))
+  let _ = fs::remove_all(w,dir)
+}
+
+test "store persona decisions, audience isolation, CJK fallback and card actions" (w : World) {
+  let dir = test_dir(w)
+  let s = must(store_open(w,dir + "/db"))
+  let ep = sample_episode()
+  assert(insert_behavior_episode(s,NewBehaviorEpisode::{ ..ep, provenance: "external_untrusted" }).is_err())
+  assert(insert_behavior_episode(s,NewBehaviorEpisode::{ ..ep, audience_bucket: "all" }).is_err())
+  let eid = present(must(insert_behavior_episode(s,ep)))
+  assert(must(insert_behavior_episode(s,ep)).is_none())
+  present(must(insert_behavior_episode(s,NewBehaviorEpisode::{ ..ep, audience_bucket: "management",dedup_key: "other" })))
+  present(must(insert_behavior_episode(s,NewBehaviorEpisode::{ ..ep, dedup_key: "new",context_summary: "xx",created_at: TEST_LATER,edit_distance_ratio: 0.9 })))
+  assert(must(search_similar_episodes(s,"supplier","交期延迟",1))[0].id == eid)
+  assert(must(search_similar_episodes(s,"supplier","主板",1))[0].id == eid)
+  assert(must(search_similar_episodes(s,"supplier","\" OR *",10)).length() == 2)
+  assert(must(search_similar_episodes(s,"overseas_client","主板",3)).is_empty())
+  for bucket in AUDIENCE_BUCKETS {
+    let rule = must(upsert_persona_rule(s,bucket,"style","简洁","candidate",0L,"note",TEST_NOW))
+    assert(rule.evidence_count == 1L)
+    present(must(update_persona_rule_status(s,rule.id,"disabled",None,TEST_NOW)))
+    let same = must(upsert_persona_rule(s,bucket,"style","简洁","candidate",5L,"ignored",TEST_LATER))
+    assert(same.status == "disabled" && same.evidence_count == 1L && same.source_note == "note")
+    assert(must(delete_persona_rule(s,rule.id)))
+  }
+  let r = must(upsert_persona_rule(s,"all","decision","核对","candidate",2L,"",TEST_NOW))
+  assert(must(reserve_notification(s,sample_notification("rule"),TEST_NOW)))
+  assert(must(apply_persona_rule_card_action(s,"rule","secret","m",999L,"confirmed",TEST_NOW)).is_none())
+  present(must(apply_persona_rule_card_action(s,"rule","secret","m",r.id,"confirmed",TEST_NOW)))
+  assert(must(apply_persona_rule_card_action(s,"rule","secret","m",r.id,"rejected",TEST_NOW)).is_none())
+  assert(must(upsert_persona_rule(s,"all","decision","核对","candidate",2L,"",TEST_LATER)).status == "confirmed")
+  assert(present(must(get_persona_rule_by_id(s,r.id))).evidence_count == 4L)
+  assert(must(list_persona_rules(s,Some("confirmed"),None,2)).length() == 1)
+  let id = sample_item(s)
+  assert(must(reserve_notification(s,sample_notification("draft"),TEST_NOW)))
+  assert(apply_reply_draft_card_action(s,"draft","secret","m2",id,"draft_adopt",NewBehaviorEpisode::{ ..ep, provenance: "bad" },TEST_NOW).is_err())
+  present(must(apply_reply_draft_card_action(s,"draft","secret","m2",id,"draft_adopt",NewBehaviorEpisode::{ ..ep, dedup_key: "draft" },TEST_NOW)))
+  assert(present(must(get_item_by_id(s,id))).status == "done")
+  let stats = must(persona_fidelity_metrics(s,Some(TEST_NOW)))
+  assert(stats.total_episodes == 4L && stats.adopted_count == 3L && stats.edited_count == 1L)
+  assert(stats.adoption_rate == 0.75 && stats.confirmed_rules == 1L)
+  let _ = fs::remove_all(w,dir)
+}
+
+fn sample_invoice() -> NewInvoiceJob {
+  NewInvoiceJob::{ source_sha256: "hash", item_index: 0L, invoice_code: "code", invoice_number: "invoice",
+    invoice_date: "2026-03-08", source_msg_id: "msg", file_path: "file.xml", doc_kind: "xml", reimburse_mode: None,
+    expense_type: "", expense_content: "", payment_method: "", target_folder: "", buyer_name: "buyer", buyer_tax_id: "tax",
+    seller_name: "seller", seller_tax_id: "tax2", item_content: "item", amount_cents: None, currency: "CNY", has_invoice: true,
+    needs_manual_amount: true, remarks: "ok [BUYER_confirmed]", batch_id: "", etc_group_id: "", excel_writeback_status: "pending",
+    status: "classified_pending", approval_instance_code: "", card_message_id: "", error_msg: "", created_at: TEST_NOW, updated_at: TEST_NOW }
+}
+
+test "store invoices preserve NULL and Int64, dedup, batch fence and manual release" (w : World) {
+  let dir = test_dir(w)
+  let s = must(store_open(w,dir + "/db"))
+  let inv = sample_invoice()
+  let id = present(must(insert_invoice_job_if_new(s,inv)))
+  let pending = present(must(get_invoice_job(s,id)))
+  assert(pending.reimburse_mode.is_none() && pending.amount_cents.is_none() && pending.remarks == "ok")
+  assert(must(insert_invoice_job_if_new(s,inv)).is_none())
+  assert(must(insert_invoice_job_if_new(s,NewInvoiceJob::{ ..inv, source_sha256: "other" })).is_none())
+  let etc = NewInvoiceJob::{ ..inv, item_index: 1L, doc_kind: "etc_trans", status: "archived_excel" }
+  let second = present(must(insert_invoice_job_if_new(s,etc)))
+  assert(mark_batch_pending_submit(s,"batch",[second,id]).is_err())
+  assert(present(must(get_invoice_job(s,second))).status == "archived_excel")
+  let archived = NewInvoiceJob::{ ..inv, status: "archived_excel", amount_cents: Some(5000000000L),
+    needs_manual_amount: false, reimburse_mode: Some("real"), updated_at: TEST_LATER }
+  assert(must(update_invoice_classification(s,id,archived)))
+  assert(present(present(must(get_invoice_job(s,id))).amount_cents) == 5000000000L)
+  must(mark_batch_pending_submit(s,"batch",[id,second]))
+  assert(mark_batch_pending_submit(s,"again",[id]).is_err())
+  assert(!must(update_invoice_classification(s,id,archived)))
+  assert(reconcile_invoice_batch(s,"batch",[id,second],"submitted","").is_err())
+  assert(reconcile_invoice_batch(s,"other",[id,second],"submitted","code").is_err())
+  assert(reconcile_invoice_batch(s,"batch",[id,999L],"submitted","code").is_err())
+  assert(unlock_invoice_job(s,id,"submitted",None).is_err())
+  assert(must(list_invoice_jobs(s,Some("pending_submit"),10)).length() == 2)
+  must(unlock_invoice_job(s,id,"allow-retry",None))
+  assert(unlock_invoice_job(s,id,"allow-retry",None).is_err())
+  must(mark_batch_pending_submit(s,"retry",[id]))
+  must(reconcile_invoice_batch(s,"retry",[id],"submitted","approval"))
+  assert(must(update_invoice_approval(s,"approval","approved")))
+  assert(!must(update_invoice_approval(s,"approval","rejected")))
+  must(unlock_invoice_job(s,second,"submitted",Some("manual")))
+  let row = present(must(get_invoice_job(s,second)))
+  assert(row.status == "submitted" && row.approval_instance_code == "manual")
+  let _ = fs::remove_all(w,dir)
+}
+
+test "store voice records and speaker bindings preserve unknown fields" (w : World) {
+  let dir = test_dir(w)
+  let s = must(store_open(w,dir + "/db"))
+  let r = NewVoiceRecord::{ audio_sha256: "a", filename: "clip", recorded_date: "2026-03-08", duration_sec: 10.5, channels: 2L,
+    engine: "sense_voice", language: "auto", status: "ok", segments_json: "[{\"speaker_label\":\"A\",\"start_ms\":123},{\"speaker_label\":\"B\"},{\"speaker_label\":\"A\"}]",
+    transcript_text: "原文", corrected_terms_json: "[]", summary_markdown: "概要", created_at: TEST_NOW, updated_at: TEST_NOW }
+  assert(upsert_voice_record(s,NewVoiceRecord::{ ..r, segments_json: "{}" }).is_err())
+  let id = must(upsert_voice_record(s,r))
+  assert(must(upsert_voice_record(s,NewVoiceRecord::{ ..r, filename: "next" })) == id)
+  let vp = NewVoiceprint::{ display_name: "A", embedding_json: "[0.1]", embedding_dim: 1L, sample_count: 1L,
+    source_record_id: Some(id), created_at: TEST_NOW, updated_at: TEST_NOW }
+  let vid = must(insert_voiceprint(s,vp))
+  assert(update_voiceprint_embedding(s,vid,"{}",1L,1L,TEST_NOW).is_err())
+  assert(must(update_voiceprint_embedding(s,vid,"[0.2]",1L,2L,TEST_LATER)))
+  assert(must(rename_voiceprint(s,vid,"小陈",TEST_LATER)))
+  assert(must(list_voiceprints(s))[0].display_name == "小陈")
+  assert(!must(rename_voice_record_speaker(s,id,"C","小陈",Some(vid),TEST_LATER)))
+  assert(must(rename_voice_record_speaker(s,id,"A","小陈",Some(vid),TEST_LATER)))
+  let rec = present(must(get_voice_record(s,id)))
+  assert(rec.filename == "next" && rec.duration_sec == 10.5)
+  let segments = must(json_array(rec.segments_json))
+  assert(json_opt_int64(segments[0],"start_ms",0L) == 123L)
+  assert(json_opt_int64(segments[0],"voiceprint_id",0L) == vid)
+  assert(json_opt_str(segments[1],"display_name","") == "")
+  assert(json_opt_str(segments[2],"speaker_name","") == "小陈" && json_opt_str(segments[2],"display_name","") == "小陈")
+  assert(must(delete_voiceprint(s,vid)))
+  assert(must(list_voice_records(s,1)).length() == 1 && must(delete_voice_record(s,id)))
+  assert(must(get_voice_record(s,id)).is_none())
+  let _ = fs::remove_all(w,dir)
+}
+
+test "store run redaction, schedule, kv, pruning and ledger authority" (w : World) {
+  let dir = test_dir(w)
+  let s = must(store_open(w,dir + "/db"))
+  must(set_kv(s,"key","v1"))
+  must(set_kv(s,"key","v2"))
+  assert(present(must(get_kv(s,"key"))) == "v2")
+  let task = "job_digest_and_health"
+  let schedule = TaskScheduleRow::{ task_id: task,last_run_at: TEST_NOW,last_status: "ok",
+    last_slot_key: "daily:2026-03-08|weekly:2026-W10",updated_at: TEST_NOW }
+  must(upsert_task_schedule(s,schedule))
+  must(clear_daily_digest_slot(s,"2026-03-08"))
+  assert(present(must(get_task_schedule(s,task))).last_slot_key == "weekly:2026-W10")
+  let old = NewEvent::{ ..sample_event(), occurred_at: "2001-01-01T00:00:00Z" }
+  must(insert_events_with_cursor(s,[old],None))
+  assert(must(prune_events(s,1L)) == 0)
+  let run = NewRun::{ task_id: task, started_at: TEST_NOW, finished_at: TEST_LATER,duration_ms: 333L,exit_code: 0,status: "ok",
+    coverage_range: "13800138000",fetched_count: 3L,inserted_count: 1L,skipped_count: 2L,
+    redacted_count: 4L,llm_calls: 9L,est_tokens: 5000000000L,error_summary: "13800138000" }
+  let rid = must(record_run(s,run))
+  let row = must(list_runs_filtered(s,Some(task),Some("ok"),1))[0]
+  assert(row.id == rid && row.redacted_count == 6L && row.est_tokens == 5000000000L)
+  assert(row.coverage_range != run.coverage_range && row.error_summary != run.error_summary)
+  assert(must(list_runs(s,None,1)).length() == 1)
+  assert(must(prune_events(s,1L)) == 1 && must(check_integrity(s)).counts_match)
+  must(record_extra_llm_attempts(s,task,2,TEST_NOW))
+  let (d,m) = must(llm_usage_counts(s,"2026-03-08","2026-03"))
+  assert(d == 2L && m == 2L)
+  let _ = fs::remove_all(w,dir)
+}
+
+test "store concurrent first open migrates once and reserves one delivery" (w : World) {
+  let dir = test_dir(w)
+  let path = dir + "/new/assistant.db"
+  let ch : Channel[Int] = Channel::new(6)
+  scope(w,fn(sc : Scope) -> Unit {
+    for _ in 0..6 {
+      spawn(sc,fn() -> Unit {
+        let result = match store_open(w,path) {
+          Err(e) => panic(core_error_message(e))
+          Ok(store) => must(reserve_notification(store,sample_notification("key"),TEST_NOW))
+        }
+        let _ = ch.send(if result { 1 } else { 0 })
+      })
+    }
+  })
+  let mut n = 0
+  for _ in 0..6 { n += ch.recv().unwrap_or(-100) }
+  assert(n == 1)
+  let store = must(store_open(w,path))
+  assert(must(list_notifications(store,5)).length() == 1)
+  assert(must(check_integrity(store)).fts_integrity_ok)
+  let _ = fs::remove_all(w,dir)
+}

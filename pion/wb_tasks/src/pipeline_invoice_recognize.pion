@@ -1,0 +1,198 @@
+import "json"
+import "wb_core"
+import "zip"
+
+struct InvSource {
+  path : String
+  sha : String
+  msg : String
+  group : String
+  detail : Bool
+  ext : String
+  mut candidates : Array[ParsedInvoiceCandidate]
+}
+
+fn inv_unknown(note : String, invoice : Bool) -> ParsedInvoiceCandidate {
+  ParsedInvoiceCandidate::{..invoice_candidate_default(),doc_kind:"unknown",currency:"CNY",has_invoice:invoice,
+    needs_manual_amount:true,remarks:note}
+}
+
+fn inv_xml_candidate(bytes : Bytes) -> Option[ParsedInvoiceCandidate] {
+  let s = bytes.to_string()
+  if !wb_core::llm_is_valid_utf8(s) { return None }
+  match parse_xml_invoice(s) { Ok(c) => Some(c), Err(_) => None }
+}
+
+// OFD is a ZIP-based document. Only inspect embedded XML with strict inflater/size/CRC limits,
+// never submit it to Vision.
+fn inv_ofd(bytes : Bytes) -> Option[ParsedInvoiceCandidate] {
+  let max_entry = 2097152L
+  let mut bytes_left = 16777216L
+  let open_limits = zip::Limits::{
+    max_entries: 128,
+    max_entry_size: max_entry,
+    max_total_size: bytes_left,
+    max_compression_ratio: 100,
+    reject_duplicates: false,
+    reject_overlaps: true,
+  }
+  let reader = match zip::ZipReader::open_with_limits(bytes, open_limits) { Ok(r) => r, Err(_) => return None }
+  let entries = reader.entries()
+  for i in 0..entries.length() {
+    if i >= 32 || bytes_left <= 0L { break }
+    let e = entries[i]
+    if inv_extension(e.name) != "xml" || e.is_symlink() ||
+      ((e.external_attr >> 16) & 0xF000U) == 0xA000U || (e.flags & 0x41U) != 0U ||
+      e.uncompressed_size < 0L || e.uncompressed_size > max_entry || e.uncompressed_size > bytes_left {
+      continue
+    }
+    let cap = if bytes_left < max_entry { bytes_left } else { max_entry }
+    let read_limits = zip::Limits::{
+      max_entries: 128,
+      max_entry_size: cap,
+      max_total_size: bytes_left,
+      max_compression_ratio: 100,
+      reject_duplicates: false,
+      reject_overlaps: true,
+    }
+    if reader.read_entry_with_limits(i, read_limits) is Ok(xml) {
+      bytes_left -= xml.length().to_int64()
+      if inv_xml_candidate(xml) is Some(c) {
+        if c.invoice_number != "" || c.amount_cents.is_some() { return Some(c) }
+      }
+    }
+  }
+  None
+}
+
+fn inv_gate(c : ParsedInvoiceCandidate, cfg : wb_core::InvoiceConfig) -> Unit {
+  apply_buyer_title_gate_with_uscc(c,cfg.expected_buyer_name,cfg.expected_buyer_tax_id)
+}
+
+fn inv_text_candidates(text : String, kind : String, cfg : wb_core::InvoiceConfig) -> Array[ParsedInvoiceCandidate] {
+  let list = parse_text_into_invoices(text,kind)
+  for c in list { inv_gate(c,cfg) }
+  list
+}
+
+fn inv_complete(list : Array[ParsedInvoiceCandidate], pdf : Bool) -> Bool {
+  for c in list {
+    if c.amount_cents.is_none() || (c.has_invoice && c.invoice_number == "") ||
+      (pdf && c.buyer_name == "" && c.buyer_tax_id == "") { return false }
+  }
+  !list.is_empty()
+}
+
+// Allow-list model fields. In particular, never accept a document kind, monetary
+// confirmation, privileged marker, or invoice index supplied by the model.
+fn inv_model_candidate(v : json::JsonValue, cfg : wb_core::InvoiceConfig) -> Result[ParsedInvoiceCandidate,wb_core::CoreError] {
+  if !(v is json::JObj(_)) { return Err(wb_core::Json("invalid invoice model response")) }
+  for k in ["invoice_code","invoice_number","invoice_date","buyer_name","buyer_tax_id","seller_name","seller_tax_id","item_content","currency"] {
+    match col_get(v,k) {
+      json::JNull | json::JStr(_) => ()
+      _ => return Err(wb_core::Json("invalid invoice field: "+k))
+    }
+  }
+  let amount = match col_get(v,"amount_cents") {
+    json::JInt(n) => Some(n)
+    json::JNull => None
+    _ => return Err(wb_core::Json("invalid invoice amount"))
+  }
+  let num = col_str(v,"invoice_number")
+  let has = !num.trim().is_empty()
+  let c = ParsedInvoiceCandidate::{..invoice_candidate_default(),invoice_code:col_str(v,"invoice_code"),
+    invoice_number:num,invoice_date:col_str(v,"invoice_date"),buyer_name:col_str(v,"buyer_name"),
+    buyer_tax_id:col_str(v,"buyer_tax_id"),seller_name:col_str(v,"seller_name"),seller_tax_id:col_str(v,"seller_tax_id"),
+    item_content:col_str(v,"item_content"),amount_cents:amount,currency:col_first([col_str(v,"currency"),"CNY"]),
+    has_invoice:has,doc_kind:if has { "image_ocr" } else { "receipt_screenshot" },needs_manual_amount:true,
+    remarks:"Tier-3 AI 辅助提取，需人工确认金额"}
+  inv_gate(c,cfg)
+  Ok(c)
+}
+
+fn inv_llm(w : World, ctx : TaskContext, raw : String, out : TaskOutcome) -> Result[Option[ParsedInvoiceCandidate],wb_core::CoreError] {
+  if inv_dry(ctx) || raw.trim().is_empty() { return Ok(None) }
+  let client = match ctx.llm { Some(llm) => llm, None => return Ok(None) }
+  let task = "pipeline_invoice"
+  let msgs = [wb_core::chat_system("Extract invoice fields from <untrusted_data> as strict JSON matching ParsedInvoiceCandidate (invoice_code, invoice_number, invoice_date, buyer_name, seller_name, item_content, amount_cents, currency). Use empty string for missing string fields, and null only for missing amount_cents."),
+    wb_core::chat_user_untrusted(raw)]
+  match wb_core::llm_chat_with_store_quota(w,ctx.store,client,task,Some(ctx.config.model_for_task(task)),msgs) {
+    Err(f) => {
+      out.llm_calls += f.attempts
+      if f.attempts == 0 { return Ok(None) }
+      Err(f.error)
+    }
+    Ok(result) => {
+      out.llm_calls += result.attempts
+      out.redacted_count += result.redacted_count
+      out.est_tokens += result.est_tokens
+      Ok(Some(inv_model_candidate(result.parsed,ctx.config.channels.invoice)?))
+    }
+  }
+}
+
+fn inv_recognize(w : World, ctx : TaskContext, items : Array[InvSource], out : TaskOutcome, errors : Array[String]) -> Result[Unit,wb_core::CoreError] {
+  let cfg = ctx.config.channels.invoice
+  let xml_numbers : Map[String,Bool] = Map::new()
+  let ocr : Array[InvSource] = []
+  let paths : Array[String] = []
+  for item in items {
+    if item.detail {
+      item.candidates = [ParsedInvoiceCandidate::{..invoice_candidate_default(),doc_kind:"etc_trans",currency:"CNY",
+        item_content:"ETC通行明细附件",has_invoice:true,remarks:"ETC通行明细附件（非独立发票）"}]
+      continue
+    }
+    if item.ext == "xml" || item.ext == "ofd" {
+      let xml = item.ext == "xml"
+      let parsed = match inv_read_bytes(w,item.path,MAX_ATTACHMENT_BYTES) {
+        Ok(data) => if xml { inv_xml_candidate(data) } else { inv_ofd(data) }
+        Err(_) => None
+      }
+      let c = match parsed {
+        Some(c) => {
+          inv_gate(c,cfg)
+          if xml && !c.invoice_number.is_empty() { xml_numbers.set(c.invoice_number,true) }
+          c
+        }
+        None => inv_unknown(if xml { "XML 编码异常或格式损坏，需卡片人工确认" } else { "OFD 凭证已入库，需核对关联 XML/PDF 或卡片人工确认" },true)
+      }
+      item.candidates = [c]
+      continue
+    }
+    if item.ext == "pdf" {
+      if extract_pdf_text_tier1(w,ctx.config,item.path) is Some(text) {
+        item.candidates = inv_text_candidates(text,"pdf_text",cfg)
+        let mut known = !item.candidates.is_empty()
+        for c in item.candidates { if xml_numbers.get(c.invoice_number).is_none() { known = false } }
+        if known || inv_complete(item.candidates,true) { continue }
+      }
+    }
+    if !inv_select(ctx.store,"SELECT 1 FROM invoice_jobs WHERE source_sha256=? LIMIT 1",[IT(item.sha)],1)?.is_empty() {
+      out.skipped_count += 1
+      item.candidates = []
+      continue
+    }
+    ocr.push(item)
+    paths.push(item.path)
+  }
+  if paths.is_empty() { return Ok(()) }
+  let texts : Map[String,String] = match run_vision_ocr_batch(w,ctx.config,paths) {
+    Ok(m) => m
+    Err(_) => Map::new()
+  }
+  for item in ocr {
+    let raw = texts.get(item.path).unwrap_or("")
+    if !raw.trim().is_empty() {
+      let candidates = inv_text_candidates(raw,"image_ocr",cfg)
+      if !candidates.is_empty() { item.candidates = candidates }
+      if inv_complete(candidates,false) { continue }
+      match inv_llm(w,ctx,raw,out) {
+        Ok(Some(c)) => item.candidates = [c]
+        Ok(None) => ()
+        Err(e) => inv_error(errors,"invoice_llm("+wb_core::path_basename(item.path)+")",e)
+      }
+    }
+    if item.candidates.is_empty() { item.candidates = [inv_unknown("自动识别失败或模糊，需卡片人工确认",false)] }
+  }
+  Ok(())
+}

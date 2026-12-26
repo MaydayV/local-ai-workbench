@@ -1,0 +1,251 @@
+fn valid_rule_status(v : String) -> Bool {
+  ["candidate","confirmed","rejected","disabled"].contains(v)
+}
+
+fn valid_rule_bucket(v : String) -> Bool { v == "all" || AUDIENCE_BUCKETS.contains(v) }
+
+let RULE_UPSERT : String =
+#|INSERT INTO persona_rules(audience_bucket,category,rule_text,evidence_count,status,source_note,created_at,updated_at)
+#|VALUES(?1,?2,?3,max(1,?4),?5,?6,?7,?7)
+#|ON CONFLICT(audience_bucket,category,rule_text) DO UPDATE SET
+#| evidence_count=CASE WHEN ?5='candidate' AND status IN ('rejected','disabled') THEN evidence_count
+#|   WHEN evidence_count>9223372036854775807-?4 THEN 9223372036854775807 ELSE evidence_count+?4 END,
+#| source_note=CASE WHEN ?6='' OR (?5='candidate' AND status IN ('rejected','disabled')) THEN source_note ELSE ?6 END,
+#| status=CASE WHEN ?5='candidate' THEN status ELSE ?5 END, updated_at=?7
+
+pub fn upsert_persona_rule(store : Store, audience : String, category : String, text : String, status : String, delta : Int64, note : String, now : String) -> Result[PersonaRuleRow, CoreError] {
+  if !valid_rule_bucket(audience.trim()) || !["decision","style"].contains(category.trim()) ||
+  text.trim().is_empty() || !valid_rule_status(status.trim()) || delta < 0L {
+    return Err(InvalidInput("invalid persona rule"))
+  }
+  valid_time(now)?
+  write_store(store, fn(db : SqliteDb) -> Result[PersonaRuleRow, CoreError] {
+    required_row(query(db,RULE_UPSERT + " RETURNING " + PERSONA_RULES_COLS,
+      [Txt(audience.trim()), Txt(category.trim()), scrub(text.trim()), Num(delta), Txt(status.trim()),
+        scrub(note.trim()), Txt(now)],read_persona_rules)?)
+  })
+}
+
+pub fn list_persona_rules(store : Store, status : Option[String], audience : Option[String], limit : Int) -> Result[Array[PersonaRuleRow], CoreError] {
+  let st = status.unwrap_or("").trim()
+  let bucket = audience.unwrap_or("").trim()
+  if (!st.is_empty() && !valid_rule_status(st)) || (!bucket.is_empty() && !valid_rule_bucket(bucket)) {
+    return Err(InvalidInput("invalid persona rule filter"))
+  }
+  select_store(store,"SELECT " + PERSONA_RULES_COLS + " FROM persona_rules WHERE (?1 IS NULL OR status = ?1) AND (?2 IS NULL OR audience_bucket = ?2) " +
+    "ORDER BY evidence_count DESC, COALESCE(unixepoch(updated_at), 0) DESC, id DESC LIMIT ?3",
+    [filter_text(status), filter_text(audience), row_limit(limit)],read_persona_rules)
+}
+
+pub fn get_persona_rule_by_id(store : Store, id : Int64) -> Result[Option[PersonaRuleRow], CoreError] {
+  Ok(first_row(select_store(store,"SELECT " + PERSONA_RULES_COLS + " FROM persona_rules WHERE id=?",[Num(id)],read_persona_rules)?))
+}
+
+pub fn update_persona_rule_status(store : Store, id : Int64, status : String, text : Option[String], now : String) -> Result[Option[PersonaRuleRow], CoreError] {
+  if id <= 0L { return Ok(None) }
+  if !valid_rule_status(status.trim()) { return Err(InvalidInput("invalid rule update")) }
+  if text is Some(t) { if t.trim().is_empty() { return Err(InvalidInput("empty rule")) } }
+  valid_time(now)?
+  write_store(store, fn(db : SqliteDb) -> Result[Option[PersonaRuleRow], CoreError] {
+    Ok(first_row(query(db,"UPDATE persona_rules SET status=?,rule_text=coalesce(?,rule_text),updated_at=? WHERE id=? RETURNING " + PERSONA_RULES_COLS,
+      [Txt(status.trim()),scrub_optional(text), Txt(now), Num(id)],read_persona_rules)?))
+  })
+}
+
+pub fn delete_persona_rule(store : Store, id : Int64) -> Result[Bool, CoreError] {
+  change(store,"DELETE FROM persona_rules WHERE id=?",[Num(id)])
+}
+
+pub fn apply_persona_rule_card_action(store : Store, key : String, token : String, mid : String, id : Int64, status : String, now : String) -> Result[Option[PersonaRuleRow], CoreError] {
+  if id <= 0L { return Ok(None) }
+  if !valid_rule_status(status.trim()) { return Err(InvalidInput("invalid rule action")) }
+  write_store(store, fn(db : SqliteDb) -> Result[Option[PersonaRuleRow], CoreError] {
+    if query(db,"SELECT id FROM persona_rules WHERE id=?",[Num(id)],read_id)?.is_empty() { return Ok(None) }
+    if !consume_callback(db,key,token,mid,now)? { return Ok(None) }
+    Ok(Some(required_row(query(db,"UPDATE persona_rules SET status=?,updated_at=? WHERE id=? RETURNING " + PERSONA_RULES_COLS,
+      [Txt(status.trim()), Txt(now), Num(id)],read_persona_rules)?)?))
+  })
+}
+
+fn episode_tx(db : SqliteDb, ep : NewBehaviorEpisode) -> Result[Option[Int64], CoreError] {
+  if ep.item_id.unwrap_or(1L) <= 0L || ep.channel.trim().is_empty() || ep.dedup_key.trim().is_empty() ||
+  !AUDIENCE_BUCKETS.contains(ep.audience_bucket.trim()) || ep.provenance.trim() != "user_direct" ||
+  !["reply","delegate","defer","reject","ignore"].contains(ep.user_action.trim()) ||
+  !["unknown","resolved","follow_up"].contains(ep.outcome.trim()) || !ep.edit_distance_ratio.is_finite() {
+    return Err(InvalidInput("invalid behavior episode or provenance"))
+  }
+  valid_time(ep.created_at)?
+  valid_time(ep.updated_at)?
+  Ok(first_row(query(db,"INSERT INTO behavior_episodes ( item_id, channel, chat_id, audience_bucket, topic_bucket, " +
+    "context_summary, ai_draft, user_action, user_reply, delegate_to, outcome, edit_distance_ratio, " +
+    "provenance, source_ref, dedup_key, created_at, updated_at ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, " +
+    "?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17) ON CONFLICT(dedup_key) DO NOTHING RETURNING id",
+    [OptNum(ep.item_id), Txt(ep.channel.trim()), Txt(ep.chat_id.trim()), Txt(ep.audience_bucket.trim()), scrub(ep.topic_bucket.trim()),
+      scrub(ep.context_summary.trim()), scrub(ep.ai_draft.trim()), Txt(ep.user_action.trim()), scrub(ep.user_reply.trim()), scrub(ep.delegate_to.trim()),
+      Txt(ep.outcome.trim()),RealNum(ep.edit_distance_ratio.clamp(0.0,1.0)), Txt("user_direct"), scrub(ep.source_ref.trim()), Txt(ep.dedup_key.trim()),
+      Txt(ep.created_at), Txt(ep.updated_at)],read_id)?))
+}
+
+pub fn insert_behavior_episode(store : Store, ep : NewBehaviorEpisode) -> Result[Option[Int64], CoreError] {
+  write_store(store, fn(db : SqliteDb) -> Result[Option[Int64], CoreError] { episode_tx(db,ep) })
+}
+
+/// Inserts a passive behavior episode, or updates an existing passive row with the same `dedup_key`
+/// when a multi-turn session extends across runs. Returns `Ok(Some(id))` only on a fresh insert
+/// and `Ok(None)` when an existing passive episode was updated or unchanged.
+pub fn upsert_passive_behavior_episode(store : Store, ep : NewBehaviorEpisode) -> Result[Option[Int64], CoreError] {
+  write_store(store, fn(db : SqliteDb) -> Result[Option[Int64], CoreError] {
+    match episode_tx(db, ep)? {
+      Some(id) => Ok(Some(id))
+      None => {
+        if ep.dedup_key.trim().starts_with("passive:") && ep.ai_draft.trim().is_empty() {
+          let _ = execute(
+            db,
+            "UPDATE behavior_episodes SET audience_bucket=?1, context_summary=?2, user_reply=?3, updated_at=?4 " +
+            "WHERE dedup_key=?5 AND TRIM(ai_draft)='' AND (audience_bucket!=?1 OR context_summary!=?2 OR user_reply!=?3)",
+            [
+              Txt(ep.audience_bucket.trim()),
+              scrub(ep.context_summary.trim()),
+              scrub(ep.user_reply.trim()),
+              Txt(ep.updated_at),
+              Txt(ep.dedup_key.trim()),
+            ],
+          )?
+        }
+        Ok(None)
+      }
+    }
+  })
+}
+
+pub fn delete_behavior_episode(store : Store, id : Int64) -> Result[Bool, CoreError] {
+  if id <= 0L { return Ok(false) }
+  change(store,"DELETE FROM behavior_episodes WHERE id=?",[Num(id)])
+}
+
+pub fn apply_reply_draft_card_action(store : Store, key : String, token : String, mid : String, id : Int64, action : String, ep : NewBehaviorEpisode, now : String) -> Result[Option[Int64], CoreError] {
+  if id <= 0L { return Ok(None) }
+  if !["draft_adopt","draft_delegate","draft_ignore"].contains(action.trim()) {
+    return Err(InvalidInput("unknown draft action"))
+  }
+  write_store(store, fn(db : SqliteDb) -> Result[Option[Int64], CoreError] {
+    if query(db,"SELECT id FROM items WHERE id=?",[Num(id)],read_id)?.is_empty() { return Ok(None) }
+    if !consume_callback(db,key,token,mid,now)? { return Ok(None) }
+    let episode = match episode_tx(db,NewBehaviorEpisode::{ ..ep, item_id: Some(id) })? {
+      Some(n) => n
+      None => required_row(query(db,"SELECT id FROM behavior_episodes WHERE dedup_key=? AND item_id=?",
+        [Txt(ep.dedup_key.trim()), Num(id)],read_id)?)?
+    }
+    let st = match action.trim() { "draft_adopt" => "done", "draft_ignore" => "ignored", _ => "" }
+    if !st.is_empty() {
+      if execute(db,"UPDATE items SET status=?,snoozed_until='',updated_at=? WHERE id=?",[Txt(st), Txt(now), Num(id)])? != 1 {
+        return Err(Db("item update failed"))
+      }
+    }
+    Ok(Some(episode))
+  })
+}
+
+pub fn list_behavior_episodes(store : Store, audience : Option[String], limit : Int) -> Result[Array[BehaviorEpisodeRow], CoreError] {
+  let bucket = audience.unwrap_or("").trim()
+  if !bucket.is_empty() && !AUDIENCE_BUCKETS.contains(bucket) { return Err(InvalidInput("invalid audience")) }
+  select_store(store,"SELECT " + BEHAVIOR_EPISODES_COLS + " FROM behavior_episodes WHERE (?1 IS NULL OR audience_bucket = ?1) " +
+    "ORDER BY COALESCE(unixepoch(created_at), 0) DESC, id DESC LIMIT ?2",
+    [filter_text(audience), row_limit(limit)],read_behavior_episodes)
+}
+
+// Bound both the FTS expression and the CJK two-character fallback.
+fn episode_terms(raw : String) -> (Array[String],Array[String]) {
+  let words : Array[String] = []
+  let pairs : Array[String] = []
+  let mut i = 0
+  let mut start = 0
+  let mut prev = ""
+  while i < raw.length() {
+    let p = i
+    i += 1
+    while i < raw.length() && raw[i] >= 128 && raw[i] < 192 { i += 1 }
+    let ch = raw.slice(p,i)
+    let han = ch >= "一" && ch <= "鿿"
+    if han && !prev.is_empty() && pairs.length() < 8 && !pairs.contains(prev + ch) { pairs.push(prev + ch) }
+    prev = if han { ch } else { "" }
+    if !is_word_byte(raw[p]) && !han && (raw[p] < 128 || "，。！？、：；“”（）　".contains(ch)) {
+      if p > start && words.length() < 24 {
+        let term = fts_phrase(raw.slice(start,p))
+        if !words.contains(term) { words.push(term) }
+      }
+      start = i
+    }
+  }
+  if start < i && words.length() < 24 {
+    let term = fts_phrase(raw.slice(start,i))
+    if !words.contains(term) { words.push(term) }
+  }
+  (words,pairs)
+}
+
+pub fn search_similar_episodes(store : Store, audience : String, raw : String, limit : Int) -> Result[Array[BehaviorEpisodeRow], CoreError] {
+  let bucket = audience.trim()
+  if !AUDIENCE_BUCKETS.contains(bucket) { return Err(InvalidInput("invalid audience")) }
+  if limit <= 0 { return Ok([]) }
+  let (terms,pairs) = episode_terms(raw)
+  with_db(store, fn(db : SqliteDb) -> Result[Array[BehaviorEpisodeRow], CoreError] {
+    let rows : Array[BehaviorEpisodeRow] = []
+    if !terms.is_empty() {
+      rows.extend(query(db,"SELECT e.id, e.item_id, e.channel, e.chat_id, e.audience_bucket, e.topic_bucket, e.context_summary, " +
+        "e.ai_draft, e.user_action, e.user_reply, e.delegate_to, e.outcome, e.edit_distance_ratio, e.provenance, " +
+        "e.source_ref, e.dedup_key, e.created_at, e.updated_at " +
+        "FROM behavior_episodes_fts f JOIN behavior_episodes e ON e.id = f.rowid " +
+        "WHERE behavior_episodes_fts MATCH ?1 AND e.audience_bucket = ?2 ORDER BY bm25(behavior_episodes_fts) ASC," +
+        " COALESCE(unixepoch(e.created_at), 0) DESC, e.id DESC LIMIT ?3",
+        [Txt(terms.join(" OR ")), Txt(bucket), row_limit(limit)],read_behavior_episodes)?)
+    }
+    let base = "SELECT " + BEHAVIOR_EPISODES_COLS + " FROM behavior_episodes WHERE audience_bucket=?1"
+    let tail = " ORDER BY coalesce(unixepoch(created_at),0) DESC,id DESC LIMIT ?"
+    if rows.is_empty() && !pairs.is_empty() {
+      let filters : Array[String] = []
+      let args : Array[SqlArg] = [Txt(bucket)]
+      for term in pairs {
+        args.push(Txt(term))
+        let p = "?" + args.length().to_string()
+        filters.push("instr(context_summary," + p + ") OR instr(user_reply," + p + ") OR instr(topic_bucket," + p + ")")
+      }
+      args.push(row_limit(limit))
+      rows.extend(query(db,base + " AND (" + filters.join(" OR ") + ")" + tail,args,read_behavior_episodes)?)
+    }
+    let cap = if limit > 500 { 500 } else { limit }
+    if rows.length() < cap {
+      let seen : Map[Int64,Bool] = Map::new()
+      for r in rows { seen.set(r.id,true) }
+      for r in query(db,base + tail,[Txt(bucket), row_limit(limit)],read_behavior_episodes)? {
+        if !seen.contains(r.id) { rows.push(r) }
+        if rows.length() >= cap { break }
+      }
+    }
+    Ok(rows)
+  })
+}
+
+pub fn persona_fidelity_metrics(store : Store, since : Option[String]) -> Result[PersonaMetrics, CoreError] {
+  let date = since.unwrap_or("").trim()
+  if !date.is_empty() { valid_time(date)? }
+  let sql = "SELECT COUNT(*), COALESCE(SUM(CASE WHEN TRIM(ai_draft) != '' AND user_action = 'reply' " +
+  "AND edit_distance_ratio <= 0.15 THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN TRIM(ai_draft) != '' " +
+  "AND user_action = 'reply' AND edit_distance_ratio > 0.15 THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN " +
+  "user_action = 'delegate' THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN user_action IN ('ignore', " +
+  "'reject') THEN 1 ELSE 0 END), 0), COALESCE(AVG(CASE WHEN TRIM(ai_draft) != '' " +
+  "AND user_action = 'reply' THEN edit_distance_ratio END), 0.0), (SELECT count(*) FROM persona_rules " +
+  "WHERE status='confirmed'), (SELECT count(*) FROM persona_rules " +
+  "WHERE status='candidate') FROM behavior_episodes WHERE ?1 IS NULL OR (unixepoch(created_at) IS NOT NULL " +
+  "AND unixepoch(?1) IS NOT NULL AND unixepoch(created_at) >= unixepoch(?1)) " +
+  "OR ((unixepoch(created_at) IS NULL OR unixepoch(?1) IS NULL) AND created_at >= ?1)"
+  required_row(select_store(store,sql,[filter_text(since)],fn(s : SqliteStmt) -> PersonaMetrics {
+    let adopted = stmt_col_int64(s,1)
+    let edited = stmt_col_int64(s,2)
+    PersonaMetrics::{
+      total_episodes: stmt_col_int64(s,0), adopted_count: adopted, edited_count: edited, delegated_count: stmt_col_int64(s,3),
+      ignored_count: stmt_col_int64(s,4), avg_edit_distance: stmt_col_double(s,5), confirmed_rules: stmt_col_int64(s,6),
+      candidate_rules: stmt_col_int64(s,7), adoption_rate: if adopted+edited > 0L { adopted.to_double()/(adopted+edited).to_double() } else { 0.0 },
+    }
+  })?)
+}

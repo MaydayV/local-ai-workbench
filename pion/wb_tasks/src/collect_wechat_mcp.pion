@@ -1,0 +1,971 @@
+///| collect_wechat MCP client: loopback-only Streamable-HTTP JSON-RPC session, response envelope
+///| parsing (JSON / SSE), tool-result extraction and the four fail-closed paginated fetchers.
+///| Port of the `McpSession` section of tasks/src/collect_wechat.rs.
+
+import "fetch"
+import "json"
+import "url"
+import "wb_core"
+
+pub let CW_MCP_PROTOCOL_VERSION : String = "2025-11-25"
+let CW_MAX_CONVERSATION_PAGES : Int = 100
+let CW_CONVERSATION_PAGE_SIZE : Int64 = 200L
+let CW_MAX_MESSAGE_PAGES : Int = 20
+let CW_MESSAGE_PAGE_SIZE : Int64 = 50L
+let CW_INITIAL_RECENT_COUNT : Int64 = 50L
+let CW_MAX_TAG_PAGES : Int = 100
+let CW_TAG_PAGE_SIZE : Int64 = 200L
+pub let CW_MAX_MCP_RESPONSE_BYTES : Int = 8388608
+let CW_HTTP_TIMEOUT_MS : Int = 20000
+
+pub fn cw_read_only_tools() -> Array[String] {
+  [
+    "accounts.list",
+    "tags.list",
+    "tags.members",
+    "conversations.list",
+    "messages.count",
+    "messages.query",
+    "messages.read_file",
+  ]
+}
+
+fn cw_proc(msg : String) -> wb_core::CoreError {
+  wb_core::Proc(msg)
+}
+
+fn cw_err_text(e : wb_core::CoreError) -> String {
+  wb_core::core_error_message(e)
+}
+
+/// `validate_loopback_mcp_url`: http(s) only, host must be exactly localhost / 127.0.0.1 / ::1.
+pub fn validate_loopback_mcp_url(raw : String) -> Result[url::Url, wb_core::CoreError] {
+  let u = match url::Url::parse(raw) {
+    Ok(u) => u
+    Err(e) => return Err(wb_core::SsrfBlocked("invalid wechat mcp_url '" + raw + "': " + e.to_string()))
+  }
+  let scheme = u.scheme()
+  if scheme != "http" && scheme != "https" {
+    return Err(wb_core::SsrfBlocked("wechat mcp_url scheme '" + scheme + "' rejected"))
+  }
+  let host = match u.host_str() {
+    Some(h) => h
+    None => return Err(wb_core::SsrfBlocked("wechat mcp_url missing host"))
+  }
+  if !wb_core::is_loopback_host(host) {
+    return Err(wb_core::SsrfBlocked("wechat mcp_url host '" + host + "' must be loopback (127.0.0.1/::1/localhost)"))
+  }
+  Ok(u)
+}
+
+pub struct CwMcp {
+  pub url : String
+  pub mut session_id : Option[String]
+  pub mut next_id : Int
+}
+
+pub fn cw_mcp_new(u : url::Url) -> CwMcp {
+  CwMcp::{ url: u.as_str(), session_id: None, next_id: 1 }
+}
+
+fn cw_alloc_id(m : CwMcp) -> Int {
+  let id = m.next_id
+  m.next_id += 1
+  id
+}
+
+// ---------------------------------------------------------------------------
+// UTF-8 lossy decoding (`String::from_utf8_lossy`)
+// ---------------------------------------------------------------------------
+
+fn cw_utf8_seq_len(s : String, i : Int) -> Int {
+  let n = s.length()
+  let c = s[i]
+  if c < 128 {
+    return 1
+  }
+  let mut need = 0
+  let mut lo = 128
+  let mut hi = 191
+  if c >= 194 && c <= 223 {
+    need = 1
+  } else if c == 224 {
+    need = 2
+    lo = 160
+  } else if (c >= 225 && c <= 236) || c == 238 || c == 239 {
+    need = 2
+  } else if c == 237 {
+    need = 2
+    hi = 159
+  } else if c == 240 {
+    need = 3
+    lo = 144
+  } else if c >= 241 && c <= 243 {
+    need = 3
+  } else if c == 244 {
+    need = 3
+    hi = 143
+  } else {
+    return 0
+  }
+  if i + need >= n {
+    return 0
+  }
+  let b1 = s[i + 1]
+  if b1 < lo || b1 > hi {
+    return 0
+  }
+  for k in 2..(need + 1) {
+    let bk = s[i + k]
+    if bk < 128 || bk > 191 {
+      return 0
+    }
+  }
+  need + 1
+}
+
+pub fn cw_lossy_utf8(s : String) -> String {
+  if wb_core::llm_is_valid_utf8(s) {
+    return s
+  }
+  let sb = StringBuilder::with_capacity(s.length())
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    let l = cw_utf8_seq_len(s, i)
+    if l == 0 {
+      sb.write_string("\u{FFFD}")
+      i += 1
+    } else {
+      sb.write_string(s.slice(i, i + l))
+      i += l
+    }
+  }
+  sb.to_string()
+}
+
+// ---------------------------------------------------------------------------
+// HTTP exchange (fetch: no proxy, no redirects, bounded body, 20 s total timeout)
+// ---------------------------------------------------------------------------
+
+pub struct CwHttp {
+  pub status : Int
+  pub session_id : Option[String]
+  pub content_type : String
+  pub body : String
+}
+
+struct CwAcc {
+  mut status : Int
+  mut session_id : Option[String]
+  mut content_type : String
+  sb : StringBuilder
+  mut total : Int
+  mut abort_msg : String
+  mut head_seen : Bool
+  mut non_success : Bool
+}
+
+fn cw_status_text(code : Int) -> String {
+  if code == 200 { return "OK" }
+  if code == 201 { return "Created" }
+  if code == 202 { return "Accepted" }
+  if code == 204 { return "No Content" }
+  if code == 301 { return "Moved Permanently" }
+  if code == 302 { return "Found" }
+  if code == 303 { return "See Other" }
+  if code == 307 { return "Temporary Redirect" }
+  if code == 308 { return "Permanent Redirect" }
+  if code == 400 { return "Bad Request" }
+  if code == 401 { return "Unauthorized" }
+  if code == 403 { return "Forbidden" }
+  if code == 404 { return "Not Found" }
+  if code == 405 { return "Method Not Allowed" }
+  if code == 406 { return "Not Acceptable" }
+  if code == 408 { return "Request Timeout" }
+  if code == 409 { return "Conflict" }
+  if code == 413 { return "Payload Too Large" }
+  if code == 415 { return "Unsupported Media Type" }
+  if code == 429 { return "Too Many Requests" }
+  if code == 500 { return "Internal Server Error" }
+  if code == 501 { return "Not Implemented" }
+  if code == 502 { return "Bad Gateway" }
+  if code == 503 { return "Service Unavailable" }
+  if code == 504 { return "Gateway Timeout" }
+  ""
+}
+
+pub fn cw_status_display(code : Int) -> String {
+  let t = cw_status_text(code)
+  if t.length() == 0 { code.to_string() } else { code.to_string() + " " + t }
+}
+
+/// One JSON-RPC POST. `send_prefix` prefixes transport failures before the response head,
+/// `label` names the body in size-cap / read failures. A non-2xx response returns its status
+/// with an EMPTY body (the body is never read, like the Rust code).
+fn cw_http_post(
+  w : World,
+  mcp : CwMcp,
+  body : String,
+  send_prefix : String,
+  label : String,
+) -> Result[CwHttp, wb_core::CoreError] {
+  let req = fetch::minimal("POST", mcp.url)
+  fetch::allow_http(req)
+  fetch::no_proxy(req)
+  fetch::no_redirects(req)
+  req.timeout_ms = CW_HTTP_TIMEOUT_MS
+  let headers : Array[(String, String)] = [
+    ("Accept", "application/json, text/event-stream"),
+    ("Mcp-Protocol-Version", CW_MCP_PROTOCOL_VERSION),
+    ("Content-Type", "application/json"),
+  ]
+  for h in headers {
+    let (k, v) = h
+    match fetch::set_header(req, k, v) {
+      Ok(_) => ()
+      Err(e) => return Err(cw_proc(send_prefix + e.to_string()))
+    }
+  }
+  match mcp.session_id {
+    Some(sid) => {
+      match fetch::set_header(req, "Mcp-Session-Id", sid) {
+        Ok(_) => ()
+        Err(e) => return Err(cw_proc(send_prefix + e.to_string()))
+      }
+    }
+    None => ()
+  }
+  fetch::set_body_string(req, body)
+
+  let acc = CwAcc::{
+    status: 0,
+    session_id: None,
+    content_type: "",
+    sb: StringBuilder::with_capacity(4096),
+    total: 0,
+    abort_msg: "",
+    head_seen: false,
+    non_success: false,
+  }
+  let max = CW_MAX_MCP_RESPONSE_BYTES
+  let res = fetch::send_stream_head(
+    w,
+    req,
+    fn(head : fetch::ResponseHead) -> Result[Unit, String] {
+      acc.head_seen = true
+      acc.status = head.status
+      match fetch::headers_get(head.headers, "mcp-session-id") {
+        Some(v) => {
+          let t = v.trim()
+          if t.length() > 0 {
+            acc.session_id = Some(t)
+          }
+        }
+        None => ()
+      }
+      acc.content_type = fetch::headers_get(head.headers, "content-type").unwrap_or("")
+      if head.status < 200 || head.status >= 300 {
+        acc.non_success = true
+        return Err("non-success status")
+      }
+      if head.content_length > max.to_int64() {
+        acc.abort_msg = "wechat MCP " + label + " Content-Length " + head.content_length.to_string() + " exceeds " + max.to_string() + "-byte cap"
+        return Err("content-length exceeds cap")
+      }
+      Ok(())
+    },
+    fn(data : Bytes) -> Result[Unit, String] {
+      if acc.total + data.length() > max {
+        acc.abort_msg = "wechat MCP " + label + " exceeded " + max.to_string() + "-byte cap"
+        return Err("body exceeds cap")
+      }
+      acc.total += data.length()
+      acc.sb.write_bytes(data)
+      Ok(())
+    },
+  )
+  match res {
+    Ok(_) => ()
+    Err(e) => {
+      if acc.non_success {
+        return Ok(CwHttp::{ status: acc.status, session_id: acc.session_id, content_type: acc.content_type, body: "" })
+      }
+      if acc.abort_msg.length() > 0 {
+        return Err(cw_proc(acc.abort_msg))
+      }
+      if acc.head_seen {
+        return Err(cw_proc("wechat MCP " + label + " read failed: " + e.to_string()))
+      }
+      return Err(cw_proc(send_prefix + e.to_string()))
+    }
+  }
+  Ok(CwHttp::{
+    status: acc.status,
+    session_id: acc.session_id,
+    content_type: acc.content_type,
+    body: cw_lossy_utf8(acc.sb.to_string()),
+  })
+}
+
+/// `parse_rpc_envelope`: plain JSON, or the LAST `data:` JSON-RPC frame of an SSE stream.
+pub fn cw_parse_rpc_envelope(content_type : String, text : String) -> Result[CwRpc, wb_core::CoreError] {
+  let head = text.trim()
+  if content_type.contains("text/event-stream") || head.starts_with("event:") || head.starts_with("data:") {
+    let mut last : Option[CwRpc] = None
+    for line in text.split("\n") {
+      let trimmed = line.trim()
+      if !trimmed.starts_with("data:") {
+        continue
+      }
+      let payload = trimmed.slice(5, trimmed.length()).trim()
+      if payload.length() == 0 || payload == "[DONE]" {
+        continue
+      }
+      match json::parse(payload) {
+        Ok(v) => {
+          match cw_decode_rpc(v) {
+            Ok(rpc) => {
+              if rpc.result is Some(_) || rpc.error is Some(_) {
+                last = Some(rpc)
+              }
+            }
+            Err(_) => ()
+          }
+        }
+        Err(_) => ()
+      }
+    }
+    match last {
+      Some(r) => return Ok(r)
+      None => return Err(cw_proc("wechat MCP SSE stream contained no JSON-RPC response"))
+    }
+  }
+  match json::parse(text) {
+    Ok(v) => {
+      match cw_decode_rpc(v) {
+        Ok(rpc) => Ok(rpc)
+        Err(e) => Err(cw_proc("invalid wechat MCP JSON: " + e))
+      }
+    }
+    Err(e) => Err(cw_proc("invalid wechat MCP JSON: " + e))
+  }
+}
+
+fn cw_first_present(v : json::JsonValue, keys : Array[String]) -> Option[json::JsonValue] {
+  for k in keys {
+    match json::obj_get(v, k) {
+      Some(x) => return Some(x)
+      None => ()
+    }
+  }
+  None
+}
+
+fn cw_non_null(o : Option[json::JsonValue]) -> Option[json::JsonValue] {
+  match o {
+    Some(json::JNull) => None
+    other => other
+  }
+}
+
+fn cw_content_array(result : json::JsonValue) -> Option[Array[json::JsonValue]] {
+  match json::obj_get(result, "content") {
+    Some(json::JArr(items)) => Some(items)
+    _ => None
+  }
+}
+
+fn cw_obj_str(v : json::JsonValue, key : String) -> Option[String] {
+  match json::obj_get(v, key) {
+    Some(json::JStr(s)) => Some(s)
+    _ => None
+  }
+}
+
+/// `extract_tool_result`: isError -> Err; structuredContent > JSON text content > raw result,
+/// with an out-of-band `resource` content item attached when no inline blob exists.
+pub fn cw_extract_tool_result(result : json::JsonValue) -> Result[json::JsonValue, wb_core::CoreError] {
+  let is_err = match json::obj_get(result, "isError") {
+    Some(json::JBool(b)) => b
+    _ => false
+  }
+  if is_err {
+    let mut msg = "wechat MCP tool returned isError=true"
+    match cw_content_array(result) {
+      Some(items) => {
+        for item in items {
+          match cw_obj_str(item, "text") {
+            Some(t) => {
+              msg = t
+              break
+            }
+            None => ()
+          }
+        }
+      }
+      None => ()
+    }
+    return Err(cw_proc("wechat MCP tool error: " + msg))
+  }
+
+  let mut content_resource : Option[json::JsonValue] = None
+  match cw_content_array(result) {
+    Some(items) => {
+      for item in items {
+        match cw_non_null(json::obj_get(item, "resource")) {
+          Some(r) => {
+            content_resource = Some(r)
+            break
+          }
+          None => ()
+        }
+      }
+    }
+    None => ()
+  }
+
+  let mut extracted : json::JsonValue = result
+  match cw_non_null(json::obj_get(result, "structuredContent")) {
+    Some(sc) => extracted = sc
+    None => {
+      let mut parsed : Option[json::JsonValue] = None
+      match cw_content_array(result) {
+        Some(items) => {
+          for item in items {
+            match cw_obj_str(item, "text") {
+              Some(t) => {
+                match json::parse(t) {
+                  Ok(pv) => {
+                    parsed = Some(pv)
+                    break
+                  }
+                  Err(_) => ()
+                }
+              }
+              None => ()
+            }
+          }
+        }
+        None => ()
+      }
+      match parsed {
+        Some(pv) => extracted = pv
+        None => ()
+      }
+    }
+  }
+
+  match content_resource {
+    Some(res) => {
+      match extracted {
+        json::JObj(fs) => {
+          let has_inline_blob = cw_obj_str(extracted, "data") is Some(_) ||
+            cw_obj_str(extracted, "content_base64") is Some(_) ||
+            cw_obj_str(extracted, "blob") is Some(_) ||
+            (match json::obj_get(extracted, "resource") {
+              Some(r) => cw_obj_str(r, "blob") is Some(_)
+              None => false
+            })
+          if !has_inline_blob {
+            let out : Array[json::JsonField] = []
+            for f in fs {
+              if f.key != "resource" {
+                out.push(f)
+              }
+            }
+            out.push(json::field("resource", res))
+            extracted = json::JObj(out)
+          }
+        }
+        _ => ()
+      }
+    }
+    None => ()
+  }
+  Ok(extracted)
+}
+
+// ---------------------------------------------------------------------------
+// session
+// ---------------------------------------------------------------------------
+
+pub fn cw_mcp_initialize(w : World, mcp : CwMcp) -> Result[Unit, wb_core::CoreError] {
+  let id = cw_alloc_id(mcp)
+  let init_body = json::JObj([
+    json::field("jsonrpc", json::JStr("2.0")),
+    json::field("id", json::JInt(id.to_int64())),
+    json::field("method", json::JStr("initialize")),
+    json::field("params", json::JObj([
+      json::field("protocolVersion", json::JStr(CW_MCP_PROTOCOL_VERSION)),
+      json::field("capabilities", json::JObj([])),
+      json::field("clientInfo", json::JObj([
+        json::field("name", json::JStr("local-ai-workbench")),
+        json::field("version", json::JStr("0.1.0")),
+      ])),
+    ])),
+  ])
+  let resp = cw_http_post(w, mcp, cw_json_to_string(init_body), "wechat MCP initialize failed: ", "init response")?
+  match resp.session_id {
+    Some(sid) => mcp.session_id = Some(sid)
+    None => ()
+  }
+  if resp.status < 200 || resp.status >= 300 {
+    return Ok(())
+  }
+  match cw_parse_rpc_envelope(resp.content_type, resp.body) {
+    Ok(rpc) => {
+      if rpc.error is Some(_) {
+        return Ok(())
+      }
+    }
+    Err(_) => ()
+  }
+  let notif_body = json::JObj([
+    json::field("jsonrpc", json::JStr("2.0")),
+    json::field("method", json::JStr("notifications/initialized")),
+  ])
+  // The notification outcome is deliberately ignored (`let _ = notif_req.send().await`).
+  let _ = cw_http_post(w, mcp, cw_json_to_string(notif_body), "wechat MCP initialize failed: ", "notification response")
+  Ok(())
+}
+
+/// Calls one whitelisted READ-ONLY tool; any other tool name is rejected before any I/O.
+pub fn cw_mcp_call_readonly(
+  w : World,
+  mcp : CwMcp,
+  tool : String,
+  arguments : json::JsonValue,
+) -> Result[json::JsonValue, wb_core::CoreError] {
+  if !cw_read_only_tools().contains(tool) {
+    return Err(wb_core::InvalidInput("wechat MCP write/unknown tool '" + tool + "' blocked by read-only policy"))
+  }
+  let id = cw_alloc_id(mcp)
+  let body = json::JObj([
+    json::field("jsonrpc", json::JStr("2.0")),
+    json::field("id", json::JInt(id.to_int64())),
+    json::field("method", json::JStr("tools/call")),
+    json::field("params", json::JObj([
+      json::field("name", json::JStr(tool)),
+      json::field("arguments", arguments),
+    ])),
+  ])
+  let resp = cw_http_post(w, mcp, cw_json_to_string(body), "wechat MCP request failed: ", "body")?
+  if resp.status < 200 || resp.status >= 300 {
+    return Err(cw_proc("wechat MCP returned status " + cw_status_display(resp.status)))
+  }
+  match resp.session_id {
+    Some(sid) => mcp.session_id = Some(sid)
+    None => ()
+  }
+  let rpc = cw_parse_rpc_envelope(resp.content_type, resp.body)?
+  match rpc.error {
+    Some(err) => return Err(cw_proc("wechat MCP error: " + cw_json_to_string(err)))
+    None => ()
+  }
+  let result = match rpc.result {
+    Some(r) => r
+    None => return Err(cw_proc("wechat MCP response missing result"))
+  }
+  cw_extract_tool_result(result)
+}
+
+// ---------------------------------------------------------------------------
+// request argument helpers
+// ---------------------------------------------------------------------------
+
+fn cw_obj_insert(args : json::JsonValue, key : String, value : json::JsonValue) -> json::JsonValue {
+  match args {
+    json::JObj(fs) => {
+      let out : Array[json::JsonField] = []
+      for f in fs {
+        if f.key != key {
+          out.push(f)
+        }
+      }
+      out.push(json::field(key, value))
+      json::JObj(out)
+    }
+    other => other
+  }
+}
+
+fn cw_parse_u64(s : String) -> Option[Int64] {
+  let mut start = 0
+  if s.length() > 0 && s[0] == 43 {
+    start = 1
+  }
+  let digits = s.length() - start
+  if digits <= 0 || digits > 18 {
+    return None
+  }
+  let mut v = 0L
+  for i in start..s.length() {
+    let c = s[i]
+    if c < 48 || c > 57 {
+      return None
+    }
+    v = v * 10L + (c - 48).to_int64()
+  }
+  Some(v)
+}
+
+/// `attach_session_ctx`: adds `instance_id` / `login_generation` (numeric when it parses as u64).
+pub fn cw_attach_session_ctx(args : json::JsonValue, instance_id : String, login_generation : String) -> json::JsonValue {
+  let mut out = args
+  match args {
+    json::JObj(_) => ()
+    _ => return args
+  }
+  if instance_id.trim().length() > 0 {
+    out = cw_obj_insert(out, "instance_id", json::JStr(instance_id))
+  }
+  let gen_trimmed = login_generation.trim()
+  if gen_trimmed.length() > 0 {
+    match cw_parse_u64(gen_trimmed) {
+      Some(n) => out = cw_obj_insert(out, "login_generation", json::JInt(n))
+      None => out = cw_obj_insert(out, "login_generation", json::JStr(gen_trimmed))
+    }
+  }
+  out
+}
+
+/// `next_page_cursor`: `has_more` wins; absent -> a non-empty trimmed cursor means "more".
+pub fn cw_next_page_cursor(has_more : Option[Bool], next_cursor : Option[String]) -> (Bool, Option[String]) {
+  let clean : Option[String] = match next_cursor {
+    Some(c) => {
+      let t = c.trim()
+      if t.length() == 0 { None } else { Some(t) }
+    }
+    None => None
+  }
+  let wants = match has_more {
+    Some(b) => b
+    None => clean is Some(_)
+  }
+  (wants, clean)
+}
+
+fn cw_seen_insert(seen : Map[String, Bool], k : String) -> Bool {
+  match seen.get(k) {
+    Some(_) => false
+    None => {
+      seen.set(k, true)
+      true
+    }
+  }
+}
+
+fn cw_pause(w : World, effective_dry : Bool, ms : Int) -> Unit {
+  if !effective_dry {
+    sleep_ms(w, ms)
+  }
+}
+
+fn cw_decode_err(what : String, e : String) -> wb_core::CoreError {
+  cw_proc("failed to decode wechat " + what + ": " + e)
+}
+
+fn cw_base_args(account_id : String, page_size : Int64, cursor : Option[String]) -> json::JsonValue {
+  let mut args = json::JObj([
+    json::field("account_id", json::JStr(account_id)),
+    json::field("page_size", json::JInt(page_size)),
+  ])
+  match cursor {
+    Some(c) => args = cw_obj_insert(args, "cursor", json::JStr(c))
+    None => ()
+  }
+  args
+}
+
+// ---------------------------------------------------------------------------
+// paginated fetchers (all fail closed)
+// ---------------------------------------------------------------------------
+
+pub struct CwConversations {
+  pub conversations : Array[CwConversation]
+  pub live_instance : String
+  pub live_gen : String
+}
+
+pub fn cw_fetch_all_conversations(
+  w : World,
+  mcp : CwMcp,
+  account_id : String,
+  acct_instance : String,
+  acct_gen : String,
+  effective_dry : Bool,
+) -> Result[CwConversations, wb_core::CoreError] {
+  let conversations : Array[CwConversation] = []
+  let seen_ids : Map[String, Bool] = Map::new()
+  let seen_cursors : Map[String, Bool] = Map::new()
+  let mut cursor : Option[String] = None
+  let mut live_instance = ""
+  let mut live_gen = ""
+  let mut completed = false
+
+  for page_idx in 0..CW_MAX_CONVERSATION_PAGES {
+    if page_idx > 0 {
+      cw_pause(w, effective_dry, 25)
+    }
+    let args = cw_attach_session_ctx(cw_base_args(account_id, CW_CONVERSATION_PAGE_SIZE, cursor), acct_instance, acct_gen)
+    let conv_val = cw_mcp_call_readonly(w, mcp, "conversations.list", args)?
+    let page = match cw_decode_conversations_page(conv_val) {
+      Ok(p) => p
+      Err(e) => return Err(cw_decode_err("conversations.list response", e))
+    }
+    if live_instance.length() == 0 && page.instance_id.length() > 0 {
+      live_instance = page.instance_id
+    }
+    if live_gen.length() == 0 && page.login_generation.length() > 0 {
+      live_gen = page.login_generation
+    }
+    for conv in page.conversations {
+      if cw_seen_insert(seen_ids, conv.conversation_id) {
+        conversations.push(conv)
+      }
+    }
+    let (wants_more, next) = cw_next_page_cursor(page.has_more, page.next_cursor)
+    if !wants_more {
+      completed = true
+      break
+    }
+    let next_c = match next {
+      Some(c) => c
+      None => return Err(cw_proc("wechat conversations.list reported has_more=true without next_cursor (fail-closed)"))
+    }
+    if !cw_seen_insert(seen_cursors, next_c) {
+      return Err(cw_proc("wechat conversations.list repeating cursor detected (fail-closed)"))
+    }
+    cursor = Some(next_c)
+  }
+  if !completed {
+    return Err(cw_proc("wechat conversations.list truncated at page limit (fail-closed)"))
+  }
+  if live_instance.length() == 0 {
+    live_instance = acct_instance
+  }
+  if live_gen.length() == 0 {
+    live_gen = acct_gen
+  }
+  Ok(CwConversations::{ conversations: conversations, live_instance: live_instance, live_gen: live_gen })
+}
+
+fn cw_add_trimmed(out : Array[String], s : String) -> Unit {
+  let t = s.trim()
+  if t.length() > 0 && !out.contains(t) {
+    out.push(t)
+  }
+}
+
+/// `collect_member_ids`: contact ids from a tag-member entry (string, or object id fields).
+pub fn cw_collect_member_ids(member : json::JsonValue, out : Array[String]) -> Unit {
+  match member {
+    json::JStr(s) => cw_add_trimmed(out, s)
+    json::JObj(_) => {
+      for key in ["contact_id", "conversation_id", "wxid", "id", "username", "user_name"] {
+        match json::obj_get(member, key) {
+          Some(json::JStr(s)) => cw_add_trimmed(out, s)
+          Some(json::JInt(n)) => {
+            let t = n.to_string()
+            if !out.contains(t) {
+              out.push(t)
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+}
+
+/// Resolves every contact id belonging to an excluded tag. Strictly fail-closed: any MCP error,
+/// malformed payload or truncated pagination is an `Err` so DMs are never scanned unfiltered.
+pub fn cw_fetch_excluded_tag_members(
+  w : World,
+  mcp : CwMcp,
+  account_id : String,
+  instance_id : String,
+  login_generation : String,
+  excluded_tags : Array[String],
+  effective_dry : Bool,
+) -> Result[Array[String], wb_core::CoreError] {
+  let matched : Array[(String, String)] = []
+  let seen_tag_cursors : Map[String, Bool] = Map::new()
+  let mut cursor : Option[String] = None
+  let mut tags_completed = false
+
+  for page_idx in 0..CW_MAX_TAG_PAGES {
+    if page_idx > 0 {
+      cw_pause(w, effective_dry, 20)
+    }
+    let args = cw_attach_session_ctx(cw_base_args(account_id, CW_TAG_PAGE_SIZE, cursor), instance_id, login_generation)
+    let raw_val = cw_mcp_call_readonly(w, mcp, "tags.list", args)?
+    let page = match cw_decode_tags_page(raw_val) {
+      Ok(p) => p
+      Err(e) => return Err(cw_decode_err("tags.list", e))
+    }
+    let tags = match page.tags {
+      Some(t) => t
+      None => return Err(cw_proc("wechat tags.list response missing 'tags' array (fail-closed)"))
+    }
+    for tag in tags {
+      let tag_name = tag.name.trim()
+      if tag_name.length() == 0 {
+        continue
+      }
+      let mut is_excluded = false
+      for ex in excluded_tags {
+        let ext = ex.trim()
+        if ext.length() > 0 && wb_core::ascii_lower(tag_name) == wb_core::ascii_lower(ext) {
+          is_excluded = true
+        }
+      }
+      if is_excluded {
+        if tag.tag_id.trim().length() == 0 {
+          return Err(cw_proc("wechat excluded tag '" + tag_name + "' missing tag_id (fail-closed)"))
+        }
+        matched.push((tag.tag_id.trim(), tag_name))
+      }
+    }
+    let (wants_more, next) = cw_next_page_cursor(page.has_more, page.next_cursor)
+    if !wants_more {
+      tags_completed = true
+      break
+    }
+    let next_c = match next {
+      Some(c) => c
+      None => return Err(cw_proc("wechat tags.list reported has_more=true without next_cursor (fail-closed)"))
+    }
+    if !cw_seen_insert(seen_tag_cursors, next_c) {
+      return Err(cw_proc("wechat tags.list cursor loop detected (fail-closed)"))
+    }
+    cursor = Some(next_c)
+  }
+  if !tags_completed {
+    return Err(cw_proc("wechat tags.list exceeded pagination cap before completion (fail-closed)"))
+  }
+
+  let excluded_contact_ids : Array[String] = []
+  for entry in matched {
+    let (tag_id, tag_name) = entry
+    let seen_member_cursors : Map[String, Bool] = Map::new()
+    let mut member_cursor : Option[String] = None
+    let mut members_completed = false
+    for page_idx in 0..CW_MAX_TAG_PAGES {
+      if page_idx > 0 {
+        cw_pause(w, effective_dry, 20)
+      }
+      let base = cw_base_args(account_id, CW_TAG_PAGE_SIZE, member_cursor)
+      let args = cw_attach_session_ctx(cw_obj_insert(base, "tag_id", json::JStr(tag_id)), instance_id, login_generation)
+      let raw_val = cw_mcp_call_readonly(w, mcp, "tags.members", args)?
+      let page = match cw_decode_tag_members_page(raw_val) {
+        Ok(p) => p
+        Err(e) => return Err(cw_decode_err("tags.members for '" + tag_name + "'", e))
+      }
+      let members = match page.members {
+        Some(m) => m
+        None => return Err(cw_proc("wechat tags.members for '" + tag_name + "' missing 'members' array (fail-closed)"))
+      }
+      for m in members {
+        cw_collect_member_ids(m, excluded_contact_ids)
+      }
+      let (wants_more, next) = cw_next_page_cursor(page.has_more, page.next_cursor)
+      if !wants_more {
+        members_completed = true
+        break
+      }
+      let next_c = match next {
+        Some(c) => c
+        None => return Err(cw_proc("wechat tags.members for '" + tag_name + "' reported has_more=true without next_cursor (fail-closed)"))
+      }
+      if !cw_seen_insert(seen_member_cursors, next_c) {
+        return Err(cw_proc("wechat tags.members for '" + tag_name + "' cursor loop detected (fail-closed)"))
+      }
+      member_cursor = Some(next_c)
+    }
+    if !members_completed {
+      return Err(cw_proc("wechat tags.members for '" + tag_name + "' exceeded pagination cap (fail-closed)"))
+    }
+  }
+  Ok(excluded_contact_ids)
+}
+
+pub fn cw_fetch_message_count(
+  w : World,
+  mcp : CwMcp,
+  account_id : String,
+  conversation_id : String,
+  instance_id : String,
+  login_generation : String,
+) -> Result[Option[Int64], wb_core::CoreError] {
+  let args = cw_attach_session_ctx(json::JObj([
+    json::field("account_id", json::JStr(account_id)),
+    json::field("conversation_id", json::JStr(conversation_id)),
+  ]), instance_id, login_generation)
+  let cnt_val = cw_mcp_call_readonly(w, mcp, "messages.count", args)?
+  match cw_decode_count(cnt_val) {
+    Ok(c) => Ok(c)
+    Err(e) => Err(cw_decode_err("messages.count response", e))
+  }
+}
+
+pub fn cw_fetch_chat_messages(
+  w : World,
+  mcp : CwMcp,
+  account_id : String,
+  conversation_id : String,
+  instance_id : String,
+  login_generation : String,
+  effective_dry : Bool,
+) -> Result[Array[CwMessage], wb_core::CoreError] {
+  let all_messages : Array[CwMessage] = []
+  let seen_cursors : Map[String, Bool] = Map::new()
+  let mut cursor : Option[String] = None
+  let mut completed = false
+
+  for page_idx in 0..CW_MAX_MESSAGE_PAGES {
+    if page_idx > 0 {
+      cw_pause(w, effective_dry, 20)
+    }
+    // `cursor` and `recent_count` are mutually exclusive in live WeChat MCP.
+    let fields : Array[json::JsonField] = [
+      json::field("account_id", json::JStr(account_id)),
+      json::field("conversation_id", json::JStr(conversation_id)),
+    ]
+    match cursor {
+      Some(c) => fields.push(json::field("cursor", json::JStr(c)))
+      None => fields.push(json::field("recent_count", json::JInt(CW_INITIAL_RECENT_COUNT)))
+    }
+    fields.push(json::field("page_size", json::JInt(CW_MESSAGE_PAGE_SIZE)))
+    fields.push(json::field("order", json::JStr("desc")))
+    let args = cw_attach_session_ctx(json::JObj(fields), instance_id, login_generation)
+    let msg_val = cw_mcp_call_readonly(w, mcp, "messages.query", args)?
+    let msg_page = match cw_decode_messages_page(msg_val) {
+      Ok(p) => p
+      Err(e) => return Err(cw_decode_err("messages.query response", e))
+    }
+    for m in msg_page.messages {
+      all_messages.push(m)
+    }
+    // Continue even when an intermediate page returns `messages: []` with `has_more: true`.
+    let (wants_more, next) = cw_next_page_cursor(msg_page.has_more, msg_page.next_cursor)
+    if !wants_more {
+      completed = true
+      break
+    }
+    let next_c = match next {
+      Some(c) => c
+      None => return Err(cw_proc("wechat messages.query for '" + conversation_id + "' reported has_more=true without next_cursor (fail-closed)"))
+    }
+    if !cw_seen_insert(seen_cursors, next_c) {
+      return Err(cw_proc("wechat messages.query for '" + conversation_id + "' repeating cursor detected (fail-closed)"))
+    }
+    cursor = Some(next_c)
+  }
+  if !completed {
+    return Err(cw_proc("wechat messages.query for '" + conversation_id + "' truncated at page limit (fail-closed)"))
+  }
+  Ok(all_messages)
+}

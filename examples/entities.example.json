@@ -1,0 +1,21 @@
+{
+  "company": "Acme Corp",
+  "products": [
+    { "model": "CourseA", "aliases": ["Course-A", "CourseA Pro"] },
+    { "model": "DeskFlow", "aliases": ["ServiceDesk"] }
+  ],
+  "contacts": [
+    {
+      "name": "Demo User",
+      "role": "owner",
+      "feishu_open_id": "ou_demo_user",
+      "email": "demo@example.com"
+    },
+    {
+      "name": "Vendor Partner",
+      "role": "supplier",
+      "wechat_id": "wxid_demo_partner",
+      "whatsapp_jid": "120363000000000001@g.us"
+    }
+  ]
+}

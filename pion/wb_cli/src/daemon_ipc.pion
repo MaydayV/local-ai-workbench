@@ -1,0 +1,1541 @@
+///| Unix Socket NDJSON IPC server, bounded framing (64 KiB request / 4 MiB response),
+///| getpeereid peer UID verification, and all 22 IPC commands matching cli/src/daemon.rs
+///| and macos-console/Sources/WorkbenchBridge/IPCClient.swift.
+
+import "fs"
+import "json"
+import "os"
+import "proc"
+import "thread"
+import "wb_core"
+import "wb_tasks"
+
+pub let MAX_IPC_LINE_BYTES : Int = 65536 // 64 KiB
+pub let MAX_IPC_DRAIN_BYTES : Int = 1048576 // 1 MiB
+pub let MAX_IPC_RESPONSE_BYTES : Int = 4194304 // 4 MiB
+pub let IPC_READ_TIMEOUT_MS : Int = 10000 // 10s
+let MAX_IPC_BLANK_LINES : Int = 8
+let IPC_IO_AGAIN : Int = -2
+let IPC_POLLIN : Int = 1
+let IPC_POLLOUT : Int = 4
+
+extern "C" fn c_daemon_poll(fds : Ptr, nfds : Int, timeout_ms : Int) -> Int = "poll"
+
+fn daemon_poll_fd(fd : Int, events : Int, timeout_ms : Int) -> Int {
+  let p = unsafe { ptr_alloc(8L) }
+  unsafe {
+    ptr_write_i32(p, 0L, fd)
+    ptr_write_u8(p, 4L, events & 255)
+    ptr_write_u8(p, 5L, (events >> 8) & 255)
+    ptr_write_u8(p, 6L, 0)
+    ptr_write_u8(p, 7L, 0)
+  }
+  let rc = unsafe { c_daemon_poll(p, 1, timeout_ms) }
+  unsafe { ptr_free(p) }
+  rc
+}
+
+pub struct IpcRequest {
+  pub id : String
+  pub cmd : String
+  pub args : json::JsonValue
+}
+
+pub struct IpcResponse {
+  pub id : String
+  pub ok : Bool
+  pub data : json::JsonValue
+  pub error : Option[String]
+}
+
+pub fn ipc_response_ok(id : String, data : json::JsonValue) -> IpcResponse {
+  IpcResponse::{ id: id, ok: true, data: data, error: None }
+}
+
+pub fn ipc_response_err(id : String, msg : String) -> IpcResponse {
+  IpcResponse::{ id: id, ok: false, data: json::JNull, error: Some(msg) }
+}
+
+pub fn ipc_response_to_json(resp : IpcResponse) -> json::JsonValue {
+  let err_v = match resp.error {
+    Some(s) => json::JStr(s)
+    None => json::JNull
+  }
+  json::JObj([
+    json::field("id", json::JStr(resp.id)),
+    json::field("ok", json::JBool(resp.ok)),
+    json::field("data", resp.data),
+    json::field("error", err_v),
+  ])
+}
+
+pub fn parse_ipc_request_line(line : String) -> Result[IpcRequest, String] {
+  let v = match json::parse(line) {
+    Ok(parsed) => parsed
+    Err(e) => return Err("invalid request JSON: " + e)
+  }
+  match v {
+    json::JObj(_) => ()
+    _ => return Err("invalid request JSON: root must be object")
+  }
+  let id = match json::obj_get(v, "id") {
+    Some(json::JStr(s)) => s
+    _ => return Err("invalid request JSON: missing string field 'id'")
+  }
+  let cmd = match json::obj_get(v, "cmd") {
+    Some(json::JStr(s)) => s
+    _ => return Err("invalid request JSON: missing string field 'cmd'")
+  }
+  let args = match json::obj_get(v, "args") {
+    Some(a) => a
+    None => json::JNull
+  }
+  Ok(IpcRequest::{ id: id, cmd: cmd, args: args })
+}
+
+/// Strict RFC 3629 UTF-8 byte validation on raw byte-backed Pion Strings.
+pub fn is_valid_utf8_bytes(s : String) -> Bool {
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    let b0 = s[i]
+    if b0 <= 127 {
+      i += 1
+    } else if b0 >= 194 && b0 <= 223 {
+      if i + 1 >= n { return false }
+      let b1 = s[i + 1]
+      if (b1 & 192) != 128 { return false }
+      i += 2
+    } else if b0 >= 224 && b0 <= 239 {
+      if i + 2 >= n { return false }
+      let b1 = s[i + 1]
+      let b2 = s[i + 2]
+      if (b1 & 192) != 128 || (b2 & 192) != 128 { return false }
+      if b0 == 224 && b1 < 160 { return false }
+      if b0 == 237 && b1 >= 160 { return false }
+      i += 3
+    } else if b0 >= 240 && b0 <= 244 {
+      if i + 3 >= n { return false }
+      let b1 = s[i + 1]
+      let b2 = s[i + 2]
+      let b3 = s[i + 3]
+      if (b1 & 192) != 128 || (b2 & 192) != 128 || (b3 & 192) != 128 { return false }
+      if b0 == 240 && b1 < 144 { return false }
+      if b0 == 244 && b1 >= 144 { return false }
+      i += 4
+    } else {
+      return false
+    }
+  }
+  true
+}
+
+pub enum BoundedLine {
+  Line(String)
+  Oversize(Bool)
+  InvalidUtf8
+  Eof
+  IoFailed
+}
+
+struct IpcConnReader {
+  fd : Int
+  mut pending : String
+  mut pos : Int
+}
+
+fn ipc_find_newline(s : String, start : Int) -> Int {
+  let n = s.length()
+  let mut i = start
+  while i < n {
+    if s[i] == 10 {
+      return i
+    }
+    i += 1
+  }
+  -1
+}
+
+fn ipc_read_bounded_line(
+  w : World,
+  r : IpcConnReader,
+  max_bytes : Int,
+  timeout_ms : Int,
+  shutdown_flag : AtomicInt,
+) -> BoundedLine {
+  let deadline = clock_now_ms(w) + timeout_ms.to_int64()
+  let acc = StringBuilder::new()
+  let mut acc_len = 0
+  let mut oversize = false
+  let mut drained = 0
+
+  while true {
+    if shutdown_flag.load() != 0 {
+      return BoundedLine::Eof
+    }
+    if r.pos < r.pending.length() {
+      let nl = ipc_find_newline(r.pending, r.pos)
+      if nl >= 0 {
+        let seg_len = nl - r.pos
+        if !oversize && acc_len + seg_len <= max_bytes {
+          let seg = r.pending.slice(r.pos, nl)
+          r.pos = nl + 1
+          if r.pos >= r.pending.length() {
+            r.pending = ""
+            r.pos = 0
+          }
+          acc.write_string(seg)
+          let mut line = acc.to_string()
+          if line.length() > 0 && line[line.length() - 1] == 13 {
+            line = line.slice(0, line.length() - 1)
+          }
+          if is_valid_utf8_bytes(line) {
+            return BoundedLine::Line(line)
+          } else {
+            return BoundedLine::InvalidUtf8
+          }
+        }
+        r.pos = nl + 1
+        if r.pos >= r.pending.length() {
+          r.pending = ""
+          r.pos = 0
+        }
+        return BoundedLine::Oversize(true)
+      }
+
+      let rem_len = r.pending.length() - r.pos
+      if !oversize {
+        if acc_len + rem_len > max_bytes {
+          oversize = true
+          drained = acc_len + rem_len
+        } else {
+          acc.write_string(r.pending.slice(r.pos, r.pending.length()))
+          acc_len += rem_len
+        }
+      } else {
+        drained += rem_len
+      }
+      r.pending = ""
+      r.pos = 0
+
+      if oversize && drained >= MAX_IPC_DRAIN_BYTES {
+        return BoundedLine::Oversize(false)
+      }
+    }
+
+    let rem_ms = (deadline - clock_now_ms(w)).to_int()
+    if rem_ms <= 0 {
+      return BoundedLine::IoFailed
+    }
+    let slice = if rem_ms > 200 { 200 } else { rem_ms }
+    let prc = daemon_poll_fd(r.fd, IPC_POLLIN, slice)
+    if prc < 0 {
+      return BoundedLine::IoFailed
+    }
+    if prc == 0 {
+      continue
+    }
+    let chunk_sb = StringBuilder::with_capacity(4096)
+    let n = tcp_read_nb(w, r.fd, chunk_sb, 4096)
+    if n == IPC_IO_AGAIN {
+      continue
+    }
+    if n < 0 {
+      return BoundedLine::IoFailed
+    }
+    if n == 0 {
+      if oversize {
+        return BoundedLine::Oversize(true)
+      }
+      if acc_len == 0 {
+        return BoundedLine::Eof
+      }
+      let mut line = acc.to_string()
+      if line.length() > 0 && line[line.length() - 1] == 13 {
+        line = line.slice(0, line.length() - 1)
+      }
+      if is_valid_utf8_bytes(line) {
+        return BoundedLine::Line(line)
+      } else {
+        return BoundedLine::InvalidUtf8
+      }
+    }
+    r.pending = chunk_sb.to_string()
+    r.pos = 0
+  }
+  BoundedLine::Eof
+}
+
+fn ipc_write_all_timeout(w : World, fd : Int, data : String, timeout_ms : Int) -> Bool {
+  let deadline = clock_now_ms(w) + timeout_ms.to_int64()
+  let total = data.length()
+  let mut off = 0
+  while off < total {
+    let n = tcp_write_nb(w, fd, data, off)
+    if n > 0 {
+      off += n
+      continue
+    }
+    if n == IPC_IO_AGAIN {
+      let rem_ms = (deadline - clock_now_ms(w)).to_int()
+      if rem_ms <= 0 {
+        return false
+      }
+      let slice = if rem_ms > 200 { 200 } else { rem_ms }
+      let prc = daemon_poll_fd(fd, IPC_POLLOUT, slice)
+      if prc < 0 {
+        return false
+      }
+      continue
+    }
+    return false
+  }
+  true
+}
+
+fn write_ipc_response(w : World, fd : Int, resp : IpcResponse) -> Bool {
+  let mut out = json::stringify(ipc_response_to_json(resp)) + "\n"
+  if out.length() > MAX_IPC_RESPONSE_BYTES {
+    let fallback = ipc_response_err(resp.id, "IPC response exceeded 4 MiB limit")
+    out = json::stringify(ipc_response_to_json(fallback)) + "\n"
+  }
+  ipc_write_all_timeout(w, fd, out, IPC_READ_TIMEOUT_MS)
+}
+
+pub fn handle_ipc_client(w : World, fd : Int, ctx : DaemonContext) -> Result[Unit, wb_core::CoreError] {
+  // Reject cross-user IPC connections fail-closed via getpeereid.
+  wb_core::verify_peer_euid(w, fd)?
+  tcp_set_nonblock(w, fd, true)
+  let reader = IpcConnReader::{ fd: fd, pending: "", pos: 0 }
+  let mut blank_lines = 0
+
+  while ctx.shutdown_flag.load() == 0 {
+    match ipc_read_bounded_line(w, reader, MAX_IPC_LINE_BYTES, IPC_READ_TIMEOUT_MS, ctx.shutdown_flag) {
+      BoundedLine::Eof | BoundedLine::IoFailed => break
+      BoundedLine::Oversize(drained_to_newline) => {
+        let resp = ipc_response_err("0", "IPC request line exceeds " + MAX_IPC_LINE_BYTES.to_string() + " byte limit")
+        if !write_ipc_response(w, fd, resp) || !drained_to_newline {
+          break
+        }
+      }
+      BoundedLine::InvalidUtf8 => {
+        let resp = ipc_response_err("0", "IPC request line is not valid UTF-8")
+        if !write_ipc_response(w, fd, resp) {
+          break
+        }
+      }
+      BoundedLine::Line(line) => {
+        if line.trim().length() == 0 {
+          blank_lines += 1
+          if blank_lines >= MAX_IPC_BLANK_LINES {
+            break
+          }
+          continue
+        }
+        blank_lines = 0
+        let resp = match parse_ipc_request_line(line) {
+          Ok(req) => process_ipc_command(w, req, ctx)
+          Err(msg) => ipc_response_err("0", msg)
+        }
+        if !write_ipc_response(w, fd, resp) {
+          break
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
+fn ipc_arg_str(args : json::JsonValue, key : String) -> Option[String] {
+  match json::obj_get(args, key) {
+    Some(json::JStr(s)) => Some(s)
+    _ => None
+  }
+}
+
+fn ipc_arg_bool(args : json::JsonValue, key : String, def : Bool) -> Bool {
+  match json::obj_get(args, key) {
+    Some(json::JBool(b)) => b
+    _ => def
+  }
+}
+
+fn ipc_arg_i64(args : json::JsonValue, key : String) -> Option[Int64] {
+  match json::obj_get(args, key) {
+    Some(json::JInt(n)) => Some(n)
+    _ => None
+  }
+}
+
+fn parse_ipc_optional_string(args : json::JsonValue, key : String) -> Result[Option[String], String] {
+  match json::obj_get(args, key) {
+    None | Some(json::JNull) => Ok(None)
+    Some(json::JStr(s)) => Ok(Some(s))
+    Some(_) => Err("invalid args." + key + ": expected string")
+  }
+}
+
+fn persist_paused_flag(w : World, assistant_home : String, target_paused : Bool) -> Result[wb_core::Config, wb_core::CoreError] {
+  // Global lock order: ALWAYS locks/monitor_config.lock BEFORE locks/config_snapshots.lock.
+  let lock_path = wb_core::resolve_lock_path(w, assistant_home, "monitor_config.lock")
+  let lk = wb_core::flock_acquire(w, lock_path, false)?
+  let cfg_path = wb_core::path_join(assistant_home, "monitor_config.json")
+  if !fs_exists(w, cfg_path) {
+    wb_core::flock_release(lk)
+    return Err(wb_core::NotFound("missing state file: " + cfg_path))
+  }
+  let existing_raw = match fs::read_file(w, cfg_path) {
+    Ok(b) => b
+    Err(e) => {
+      wb_core::flock_release(lk)
+      return Err(wb_core::Io("read(" + cfg_path + "): " + e.message))
+    }
+  }
+  let existing_val = match json::parse(existing_raw.to_string()) {
+    Ok(v) => v
+    Err(e) => {
+      wb_core::flock_release(lk)
+      return Err(wb_core::Json("parse monitor_config.json: " + e))
+    }
+  }
+  match existing_val {
+    json::JObj(_) => ()
+    _ => {
+      wb_core::flock_release(lk)
+      return Err(wb_core::ConfigInvalid("monitor_config.json root must be a JSON object"))
+    }
+  }
+  let existing_valid = match wb_core::Config::from_json(existing_val) {
+    Ok(c) => c.validate(w).is_ok()
+    Err(_) => false
+  }
+  let global_val = match json::obj_get(existing_val, "global") {
+    Some(json::JObj(fs)) => json::JObj(fs)
+    None => json::JObj([])
+    _ => {
+      wb_core::flock_release(lk)
+      return Err(wb_core::ConfigInvalid("monitor_config.json global must be a JSON object"))
+    }
+  }
+  let next_global = wb_core::cfg_obj_set(global_val, "paused", json::JBool(target_paused))
+  let next_root = wb_core::cfg_obj_set(existing_val, "global", next_global)
+  let cfg = match wb_core::Config::from_json(next_root) {
+    Ok(c) => c
+    Err(e) => {
+      wb_core::flock_release(lk)
+      return Err(wb_core::ConfigInvalid(e))
+    }
+  }
+  match cfg.validate(w) {
+    Ok(_) => ()
+    Err(e) => {
+      wb_core::flock_release(lk)
+      return Err(e)
+    }
+  }
+  let next_str = wb_core::cfg_json_pretty(next_root) + "\n"
+  let next_bytes = next_str.to_bytes()
+  if existing_valid {
+    match wb_core::record_config_snapshot(w, assistant_home, existing_raw) {
+      Ok(_) => ()
+      Err(e) => {
+        wb_core::flock_release(lk)
+        return Err(e)
+      }
+    }
+  }
+  match wb_core::atomic_write_private_bytes(w, cfg_path, next_bytes, 384) {
+    Ok(_) => ()
+    Err(e) => {
+      wb_core::flock_release(lk)
+      return Err(e)
+    }
+  }
+  let snap_res = wb_core::record_config_snapshot(w, assistant_home, next_bytes)
+  wb_core::flock_release(lk)
+  snap_res?
+  Ok(cfg)
+}
+
+fn apply_paused_command(w : World, req_id : String, target_paused : Bool, ctx : DaemonContext) -> IpcResponse {
+  ctx.config_io_lock.with_lock(fn(_ : Int) -> IpcResponse {
+    let home = ctx.state.with_lock(fn(st : DaemonState) -> String { st.assistant_home })
+    let new_cfg = match persist_paused_flag(w, home, target_paused) {
+      Ok(c) => c
+      Err(e) => return ipc_response_err(req_id, wb_core::core_error_message(e))
+    }
+    let snap = daemon_config_snap(new_cfg)
+    match apply_config_snap_and_reconcile(w, ctx, snap, Some(target_paused)) {
+      Ok(_) => ()
+      Err(e) => return ipc_response_err(req_id, e)
+    }
+    match sync_daemon_health(w, ctx) {
+      Ok(_) => ()
+      Err(e) => return ipc_response_err(req_id, "failed to update health.json: " + wb_core::core_error_message(e))
+    }
+    ipc_response_ok(req_id, json::JObj([json::field("paused", json::JBool(target_paused))]))
+  })
+}
+
+fn ipc_queue_cancel_tx(
+  store : wb_core::Store,
+  parsed_id : Option[Int64],
+  parsed_dedup : Option[String],
+  now_rfc : String,
+) -> Result[(Bool, Option[Int64], Option[String]), wb_core::CoreError] {
+  let flags = wb_core::SQLITE_OPEN_READWRITE | wb_core::SQLITE_OPEN_FULLMUTEX | 16777216
+  let db = wb_core::sqlite_open_flags(store.db_path, flags)?
+  let res : Result[(Bool, Option[Int64], Option[String]), wb_core::CoreError] = match wb_core::sqlite_busy_timeout(db, 5000) {
+    Err(e) => Err(e)
+    Ok(_) => match wb_core::sqlite_exec(db, "BEGIN IMMEDIATE") {
+      Err(e) => Err(e)
+      Ok(_) => {
+        let mut matched : Option[(Int64, String)] = None
+        let sel_res : Result[Unit, wb_core::CoreError] = match (parsed_id, parsed_dedup) {
+          (Some(id), Some(dk)) => {
+            match wb_core::sqlite_prepare(db, "SELECT id, dedup_key FROM pending_queue WHERE id = ?1 AND dedup_key = ?2 AND status = 'queued'") {
+              Err(e) => Err(e)
+              Ok(st) => {
+                let r = match wb_core::stmt_bind_int64(st, 1, id) {
+                  Err(e) => Err(e)
+                  Ok(_) => match wb_core::stmt_bind_text(st, 2, dk) {
+                    Err(e) => Err(e)
+                    Ok(_) => match wb_core::stmt_step(st) {
+                      Err(e) => Err(e)
+                      Ok(true) => { matched = Some((wb_core::stmt_col_int64(st, 0), wb_core::stmt_col_text(st, 1))); Ok(()) }
+                      Ok(false) => Ok(())
+                    }
+                  }
+                }
+                wb_core::stmt_finalize(st)
+                r
+              }
+            }
+          }
+          (Some(id), None) => {
+            match wb_core::sqlite_prepare(db, "SELECT id, dedup_key FROM pending_queue WHERE id = ?1 AND status = 'queued'") {
+              Err(e) => Err(e)
+              Ok(st) => {
+                let r = match wb_core::stmt_bind_int64(st, 1, id) {
+                  Err(e) => Err(e)
+                  Ok(_) => match wb_core::stmt_step(st) {
+                    Err(e) => Err(e)
+                    Ok(true) => { matched = Some((wb_core::stmt_col_int64(st, 0), wb_core::stmt_col_text(st, 1))); Ok(()) }
+                    Ok(false) => Ok(())
+                  }
+                }
+                wb_core::stmt_finalize(st)
+                r
+              }
+            }
+          }
+          (None, Some(dk)) => {
+            match wb_core::sqlite_prepare(db, "SELECT id, dedup_key FROM pending_queue WHERE dedup_key = ?1 AND status = 'queued'") {
+              Err(e) => Err(e)
+              Ok(st) => {
+                let r = match wb_core::stmt_bind_text(st, 1, dk) {
+                  Err(e) => Err(e)
+                  Ok(_) => match wb_core::stmt_step(st) {
+                    Err(e) => Err(e)
+                    Ok(true) => { matched = Some((wb_core::stmt_col_int64(st, 0), wb_core::stmt_col_text(st, 1))); Ok(()) }
+                    Ok(false) => Ok(())
+                  }
+                }
+                wb_core::stmt_finalize(st)
+                r
+              }
+            }
+          }
+          (None, None) => Ok(())
+        }
+
+        let op_res : Result[(Bool, Option[Int64], Option[String]), wb_core::CoreError] = match sel_res {
+          Err(e) => Err(e)
+          Ok(_) => match matched {
+            None => Ok((false, parsed_id, parsed_dedup))
+            Some((row_id, row_dk)) => {
+              let upd_q = wb_core::sqlite_prepare(db, "UPDATE pending_queue SET status = 'cancelled', updated_at = ?1 WHERE id = ?2 AND status = 'queued'")
+              match upd_q {
+                Err(e) => Err(e)
+                Ok(st) => {
+                  let r1 = match wb_core::stmt_bind_text(st, 1, now_rfc) {
+                    Err(e) => Err(e)
+                    Ok(_) => match wb_core::stmt_bind_int64(st, 2, row_id) {
+                      Err(e) => Err(e)
+                      Ok(_) => match wb_core::stmt_step(st) {
+                        Err(e) => Err(e)
+                        Ok(_) => Ok(())
+                      }
+                    }
+                  }
+                  wb_core::stmt_finalize(st)
+                  match r1 {
+                    Err(e) => Err(e)
+                    Ok(_) => {
+                      let changed = wb_core::sqlite_changes(db)
+                      if changed > 0 {
+                        match wb_core::sqlite_prepare(db, "UPDATE notifications SET status = 'failed', updated_at = ?1 WHERE dedup_key = ?2 AND status = 'queued'") {
+                          Err(e) => Err(e)
+                          Ok(st2) => {
+                            let r2 = match wb_core::stmt_bind_text(st2, 1, now_rfc) {
+                              Err(e) => Err(e)
+                              Ok(_) => match wb_core::stmt_bind_text(st2, 2, row_dk) {
+                                Err(e) => Err(e)
+                                Ok(_) => match wb_core::stmt_step(st2) {
+                                  Err(e) => Err(e)
+                                  Ok(_) => Ok(())
+                                }
+                              }
+                            }
+                            wb_core::stmt_finalize(st2)
+                            match r2 {
+                              Err(e) => Err(e)
+                              Ok(_) => Ok((true, Some(row_id), Some(row_dk)))
+                            }
+                          }
+                        }
+                      } else {
+                        Ok((false, Some(row_id), Some(row_dk)))
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+        match op_res {
+          Ok(tuple) => match wb_core::sqlite_exec(db, "COMMIT") {
+            Ok(_) => Ok(tuple)
+            Err(e) => Err(e)
+          }
+          Err(e) => {
+            let _ = wb_core::sqlite_exec(db, "ROLLBACK")
+            Err(e)
+          }
+        }
+      }
+    }
+  }
+  let _ = wb_core::sqlite_close(db)
+  res
+}
+
+pub fn process_ipc_command(w : World, req : IpcRequest, ctx : DaemonContext) -> IpcResponse {
+  match req.cmd {
+    "status" => {
+      let my_pid = os::pid(w)
+      let data = ctx.state.with_lock(fn(st : DaemonState) -> json::JsonValue {
+        let running : Array[json::JsonValue] = []
+        for k in st.running_tasks.keys() {
+          running.push(json::JStr(k))
+        }
+        json::JObj([
+          json::field("pid", json::JInt(my_pid.to_int64())),
+          json::field("paused", json::JBool(st.paused)),
+          json::field("network_online", json::JBool(st.network_online)),
+          json::field("offline_since", json::JStr(st.offline_since)),
+          json::field("dry_run", json::JBool(st.dry_run)),
+          json::field("started_at", json::JStr(st.started_at)),
+          json::field("voice_cache_len", json::JInt(bounded_ttl_cache_len(st.voice_cache).to_int64())),
+          json::field("running_tasks", json::JArr(running)),
+        ])
+      })
+      let _ = sync_daemon_health(w, ctx)
+      ipc_response_ok(req.id, data)
+    }
+
+    "pause" => apply_paused_command(w, req.id, true, ctx)
+
+    "resume" => apply_paused_command(w, req.id, false, ctx)
+
+    "run" => {
+      let tid_str = match ipc_arg_str(req.args, "task_id") {
+        Some(s) => s
+        None => return ipc_response_err(req.id, "missing args.task_id")
+      }
+      let tid = match wb_tasks::task_id_from_str(tid_str) {
+        Ok(t) => t
+        Err(_) => return ipc_response_err(req.id, "unknown task_id: " + tid_str)
+      }
+      let dry_arg = ipc_arg_bool(req.args, "dry_run", false)
+      let force_digest = ipc_arg_bool(req.args, "force_digest", false)
+      let tid_key = wb_tasks::task_id_as_str(tid)
+
+      let prep = ctx.state.with_lock(fn(st : DaemonState) -> Result[(Int64, String, String, Bool, Int), String] {
+        if st.paused {
+          return Err("daemon is paused")
+        }
+        if !st.network_online && tid != wb_tasks::PipelineVoice {
+          return Err("offline: no network connectivity (auto-resumes when online)")
+        }
+        if st.running_tasks.contains(tid_key) {
+          return Err("task already running: " + tid_key)
+        }
+        let cfg = match daemon_decode_config(st.config_json) {
+          Ok(c) => c
+          Err(e) => return Err(wb_core::core_error_message(e))
+        }
+        let task_dry = match cfg.tasks.get(tid_key) {
+          Some(tc) => tc.dry_run
+          None => false
+        }
+        let effective_dry = st.dry_run || dry_arg || task_dry
+        let timeout_sec = match cfg.tasks.get(tid_key) {
+          Some(tc) => if tc.timeout_sec < 1 { 1 } else { tc.timeout_sec }
+          None => 120
+        }
+        let run_id = st.next_run_id
+        st.next_run_id += 1L
+        st.running_tasks.set(tid_key, RunningTaskEntry::{ run_id: run_id, cancelled: false, child_pid: 0 })
+        Ok((run_id, st.assistant_home, st.config_json, effective_dry, timeout_sec))
+      })
+
+      let (run_id, home, cfg_json, effective_dry, timeout_sec) = match prep {
+        Ok(t) => t
+        Err(msg) => return ipc_response_err(req.id, msg)
+      }
+
+      match daemon_spawn_task_worker(w, ctx, tid, run_id, home, cfg_json, effective_dry, force_digest, timeout_sec) {
+        Ok(_) => ipc_response_ok(
+          req.id,
+          json::JObj([
+            json::field("started", json::JStr(tid_key)),
+            json::field("dry_run", json::JBool(effective_dry)),
+          ]),
+        )
+        Err(err) => {
+          ctx.state.with_lock(fn(st : DaemonState) -> Unit {
+            match st.running_tasks.get(tid_key) {
+              Some(entry) => if entry.run_id == run_id { st.running_tasks.remove(tid_key) }
+              None => ()
+            }
+          })
+          match err {
+            wb_core::LockBusy(_) => ipc_response_err(req.id, "task already running (flock busy)")
+            _ => ipc_response_err(req.id, "failed to acquire task lock: " + wb_core::core_error_message(err))
+          }
+        }
+      }
+    }
+
+    "kill" => {
+      let tid_str = match ipc_arg_str(req.args, "task_id") {
+        Some(s) => s
+        None => return ipc_response_err(req.id, "missing args.task_id")
+      }
+      let target_pid : Int = ctx.state.with_lock(fn(st : DaemonState) -> Int {
+        match st.running_tasks.get(tid_str) {
+          Some(entry) => {
+            entry.cancelled = true
+            entry.child_pid
+          }
+          None => 0
+        }
+      })
+      if target_pid > 0 {
+        match proc::pgid_signal(w, target_pid, 15) {
+          Ok(_) => ipc_response_ok(req.id, json::JObj([json::field("killed", json::JStr(tid_str))]))
+          Err(_) => ipc_response_ok(req.id, json::JObj([json::field("killed", json::JBool(false))]))
+        }
+      } else {
+        ipc_response_ok(req.id, json::JObj([json::field("killed", json::JBool(false))]))
+      }
+    }
+
+    "lark-event-status" => {
+      let now_ms = clock_now_ms(w)
+      let data = ctx.state.with_lock(fn(st : DaemonState) -> json::JsonValue {
+        let approval_req = daemon_state_approval_required()
+        json::JObj([
+          json::field("transport_mode", json::JStr(st.feishu_transport_mode)),
+          json::field("pid", json::JInt(lark_event_primary_pid(st.lark_event).to_int64())),
+          json::field("connected", json::JBool(lark_event_required_connected(st.lark_event, approval_req))),
+          json::field("approval_required", json::JBool(approval_req)),
+          json::field("uptime_sec", json::JInt(lark_event_uptime_sec(st.lark_event, now_ms))),
+          json::field("last_reconnect_at", json::JStr(st.lark_event.last_reconnect_at)),
+          json::field(
+            "subscribers",
+            json::JObj([
+              json::field(
+                "card.action.trigger",
+                json::JObj([
+                  json::field("pid", json::JInt(st.lark_event.card.pid.to_int64())),
+                  json::field("connected", json::JBool(st.lark_event.card.connected)),
+                ]),
+              ),
+              json::field(
+                "im.message.receive_v1",
+                json::JObj([
+                  json::field("pid", json::JInt(st.lark_event.im.pid.to_int64())),
+                  json::field("connected", json::JBool(st.lark_event.im.connected)),
+                ]),
+              ),
+              json::field(
+                "approval.instance.status_changed_v4",
+                json::JObj([
+                  json::field("pid", json::JInt(st.lark_event.approval.pid.to_int64())),
+                  json::field("connected", json::JBool(st.lark_event.approval.connected)),
+                ]),
+              ),
+            ]),
+          ),
+        ])
+      })
+      ipc_response_ok(req.id, data)
+    }
+
+    "lark-event-restart" => {
+      match restart_lark_event_supervisor(w, ctx) {
+        RestartSupervisorResult::Paused => ipc_response_err(req.id, "daemon is paused")
+        RestartSupervisorResult::Offline => ipc_response_err(req.id, "offline: no network connectivity (auto-resumes when online)")
+        RestartSupervisorResult::DryRun => ipc_response_ok(
+          req.id,
+          json::JObj([
+            json::field("restarted", json::JBool(false)),
+            json::field("dry_run", json::JBool(true)),
+            json::field("pid", json::JInt(0L)),
+          ]),
+        )
+        RestartSupervisorResult::Started(pid) => ipc_response_ok(
+          req.id,
+          json::JObj([
+            json::field("restarted", json::JBool(true)),
+            json::field("pid", json::JInt(pid.to_int64())),
+          ]),
+        )
+        RestartSupervisorResult::FailedToSpawn => ipc_response_ok(
+          req.id,
+          json::JObj([
+            json::field("restarted", json::JBool(false)),
+            json::field("pid", json::JInt(0L)),
+          ]),
+        )
+      }
+    }
+
+    "config-rollback" => {
+      let snap_name = match ipc_arg_str(req.args, "snapshot") {
+        Some(s) => s
+        None => return ipc_response_err(req.id, "missing args.snapshot")
+      }
+      ctx.config_io_lock.with_lock(fn(_ : Int) -> IpcResponse {
+        let home = ctx.state.with_lock(fn(st : DaemonState) -> String { st.assistant_home })
+        let new_cfg = match wb_core::Config::rollback_snapshot(w, home, snap_name) {
+          Ok(c) => c
+          Err(e) => return ipc_response_err(req.id, wb_core::core_error_message(e))
+        }
+        let snap = daemon_config_snap(new_cfg)
+        let (paused, dry_run) = match apply_config_snap_and_reconcile(w, ctx, snap, None) {
+          Ok(pair) => pair
+          Err(e) => return ipc_response_err(req.id, e)
+        }
+        match sync_daemon_health(w, ctx) {
+          Ok(_) => ()
+          Err(e) => return ipc_response_err(req.id, "failed to update health.json: " + wb_core::core_error_message(e))
+        }
+        ipc_response_ok(
+          req.id,
+          json::JObj([
+            json::field("rolled_back_to", json::JStr(snap_name)),
+            json::field("paused", json::JBool(paused)),
+            json::field("dry_run", json::JBool(dry_run)),
+          ]),
+        )
+      })
+    }
+
+    "reload" => {
+      ctx.config_io_lock.with_lock(fn(_ : Int) -> IpcResponse {
+        let home = ctx.state.with_lock(fn(st : DaemonState) -> String { st.assistant_home })
+        let new_cfg = match wb_core::Config::load_snapshot(w, home) {
+          Ok(c) => c
+          Err(e) => return ipc_response_err(req.id, wb_core::core_error_message(e))
+        }
+        let snap = daemon_config_snap(new_cfg)
+        let (paused, dry_run) = match apply_config_snap_and_reconcile(w, ctx, snap, None) {
+          Ok(pair) => pair
+          Err(e) => return ipc_response_err(req.id, e)
+        }
+        match sync_daemon_health(w, ctx) {
+          Ok(_) => ()
+          Err(e) => return ipc_response_err(req.id, "failed to update health.json: " + wb_core::core_error_message(e))
+        }
+        ipc_response_ok(
+          req.id,
+          json::JObj([
+            json::field("reloaded", json::JBool(true)),
+            json::field("paused", json::JBool(paused)),
+            json::field("dry_run", json::JBool(dry_run)),
+          ]),
+        )
+      })
+    }
+
+    "from-now" => {
+      let tid_str = match ipc_arg_str(req.args, "task_id") {
+        Some(s) => s
+        None => return ipc_response_err(req.id, "missing args.task_id")
+      }
+      let tid = match wb_tasks::task_id_from_str(tid_str) {
+        Ok(t) => t
+        Err(_) => return ipc_response_err(req.id, "unknown task_id: " + tid_str)
+      }
+      let tid_key = wb_tasks::task_id_as_str(tid)
+      let home_res = ctx.state.with_lock(fn(st : DaemonState) -> Result[String, String] {
+        if st.running_tasks.contains(tid_key) {
+          return Err("task already running: " + tid_key)
+        }
+        Ok(st.assistant_home)
+      })
+      let home = match home_res {
+        Ok(h) => h
+        Err(msg) => return ipc_response_err(req.id, msg)
+      }
+      let lock_path = wb_core::resolve_lock_path(w, home, "task_" + tid_key + ".lock")
+      let lk = match wb_core::flock_acquire(w, lock_path, true) {
+        Ok(g) => g
+        Err(wb_core::LockBusy(_)) => return ipc_response_err(req.id, "task already running (flock busy)")
+        Err(e) => return ipc_response_err(req.id, wb_core::core_error_message(e))
+      }
+      let store = match daemon_open_store_for_home(w, home) {
+        Ok(s) => s
+        Err(e) => {
+          wb_core::flock_release(lk)
+          return ipc_response_err(req.id, wb_core::core_error_message(e))
+        }
+      }
+      let res = wb_core::advance_cursor_from_now(store, tid_key, wb_core::now_rfc3339_local(w))
+      wb_core::flock_release(lk)
+      match res {
+        Ok(_) => ipc_response_ok(
+          req.id,
+          json::JObj([
+            json::field("advanced", json::JStr(tid_key)),
+            json::field("mode", json::JStr("from_now")),
+          ]),
+        )
+        Err(e) => ipc_response_err(req.id, wb_core::core_error_message(e))
+      }
+    }
+
+    "queue-cancel" => {
+      let parsed_id : Option[Int64] = match json::obj_get(req.args, "id") {
+        None | Some(json::JNull) => None
+        Some(json::JInt(id)) => {
+          if id > 0L { Some(id) } else { return ipc_response_err(req.id, "invalid args.id: expected positive integer") }
+        }
+        _ => return ipc_response_err(req.id, "invalid args.id: expected positive integer")
+      }
+      let parsed_dedup : Option[String] = match json::obj_get(req.args, "dedup_key") {
+        None | Some(json::JNull) => None
+        Some(json::JStr(s)) => {
+          let t = s.trim()
+          if t.length() > 0 { Some(t) } else { return ipc_response_err(req.id, "invalid args.dedup_key: expected non-empty string") }
+        }
+        _ => return ipc_response_err(req.id, "invalid args.dedup_key: expected non-empty string")
+      }
+      if parsed_id.is_none() && parsed_dedup.is_none() {
+        return ipc_response_err(req.id, "missing args.id or args.dedup_key")
+      }
+      let home = ctx.state.with_lock(fn(st : DaemonState) -> String { st.assistant_home })
+      let store = match daemon_open_store_for_home(w, home) {
+        Ok(s) => s
+        Err(e) => return ipc_response_err(req.id, wb_core::core_error_message(e))
+      }
+      match ipc_queue_cancel_tx(store, parsed_id, parsed_dedup, wb_core::now_rfc3339_local(w)) {
+        Ok((cancelled, out_id, out_dk)) => {
+          let fields : Array[json::JsonField] = [
+            json::field("cancelled", json::JBool(cancelled)),
+            json::field("id", match out_id { Some(v) => json::JInt(v); None => json::JNull }),
+          ]
+          match out_dk {
+            Some(dk) => fields.push(json::field("dedup_key", json::JStr(dk)))
+            None => ()
+          }
+          ipc_response_ok(req.id, json::JObj(fields))
+        }
+        Err(e) => ipc_response_err(req.id, wb_core::core_error_message(e))
+      }
+    }
+
+    "queue-flush" => {
+      let dry_arg = ipc_arg_bool(req.args, "dry_run", false)
+      let force = ipc_arg_bool(req.args, "force", false)
+      let item_id : Option[Int64] = match json::obj_get(req.args, "id") {
+        None | Some(json::JNull) => None
+        Some(json::JInt(id)) => {
+          if id > 0L { Some(id) } else { return ipc_response_err(req.id, "invalid args.id (expected positive integer)") }
+        }
+        _ => return ipc_response_err(req.id, "invalid args.id (expected positive integer)")
+      }
+      let snap = ctx.state.with_lock(fn(st : DaemonState) -> Result[(String, String, Bool), String] {
+        if st.paused {
+          return Err("daemon is paused")
+        }
+        if !st.network_online {
+          return Err("offline: no network connectivity (auto-resumes when online)")
+        }
+        Ok((st.assistant_home, st.config_json, st.dry_run))
+      })
+      let (home, cfg_json, daemon_dry) = match snap {
+        Ok(t) => t
+        Err(msg) => return ipc_response_err(req.id, msg)
+      }
+      let cfg = match daemon_decode_config(cfg_json) {
+        Ok(c) => c
+        Err(e) => return ipc_response_err(req.id, wb_core::core_error_message(e))
+      }
+      let effective_dry = daemon_dry || dry_arg || daemon_task_dry_run_enabled(cfg, wb_tasks::JobDigestAndHealth)
+      let store = match daemon_open_store_for_home(w, home) {
+        Ok(s) => s
+        Err(e) => return ipc_response_err(req.id, wb_core::core_error_message(e))
+      }
+      let settings = wb_core::notify_settings_from_config(cfg)
+      let res = match wb_core::flush_pending_queue_with_options_at(
+        w,
+        wb_core::notify_dispatcher_new(),
+        store,
+        settings,
+        home,
+        wb_core::notify_time_now(w),
+        effective_dry,
+        force,
+        item_id,
+      ) {
+        Ok(r) => r
+        Err(err) => {
+          match err {
+            wb_core::Db(_) => mark_db_integrity_failed(w, home)
+            _ => ()
+          }
+          return ipc_response_err(req.id, wb_core::core_error_message(err))
+        }
+      }
+      if !effective_dry && res.sent_deliveries.length() > 0 {
+        bind_flushed_interactive_cards(
+          w,
+          home,
+          store,
+          res.sent_deliveries,
+          wb_core::now_rfc3339_local(w),
+        )
+      }
+      ipc_response_ok(
+        req.id,
+        json::JObj([
+          json::field("flushed_count", json::JInt(res.flushed_count.to_int64())),
+          json::field("flood_collapsed", json::JBool(res.collapsed)),
+          json::field("skipped_outside_window", json::JBool(res.skipped_outside_window)),
+          json::field("dry_run", json::JBool(effective_dry)),
+        ]),
+      )
+    }
+
+    "item_update" => {
+      let id = match ipc_arg_i64(req.args, "id") {
+        Some(v) => if v > 0L { v } else { return ipc_response_err(req.id, "invalid or missing args.id") }
+        None => return ipc_response_err(req.id, "invalid or missing args.id")
+      }
+      let status = match parse_ipc_optional_string(req.args, "status") {
+        Ok(v) => v
+        Err(msg) => return ipc_response_err(req.id, msg)
+      }
+      let resolution_note = match parse_ipc_optional_string(req.args, "resolution_note") {
+        Ok(v) => v
+        Err(msg) => return ipc_response_err(req.id, msg)
+      }
+      let snoozed_until = match parse_ipc_optional_string(req.args, "snoozed_until") {
+        Ok(v) => v
+        Err(msg) => return ipc_response_err(req.id, msg)
+      }
+      let home = ctx.state.with_lock(fn(st : DaemonState) -> String { st.assistant_home })
+      let store = match daemon_open_store_for_home(w, home) {
+        Ok(s) => s
+        Err(e) => return ipc_response_err(req.id, wb_core::core_error_message(e))
+      }
+      match wb_core::update_item_status_and_note(store, id, status, resolution_note, snoozed_until, wb_core::now_rfc3339_local(w)) {
+        Ok(row) => ipc_response_ok(req.id, item_row_to_json(row))
+        Err(e) => ipc_response_err(req.id, wb_core::core_error_message(e))
+      }
+    }
+
+    "promise_update" => {
+      let id = match ipc_arg_i64(req.args, "id") {
+        Some(v) => if v > 0L { v } else { return ipc_response_err(req.id, "invalid or missing args.id") }
+        None => return ipc_response_err(req.id, "invalid or missing args.id")
+      }
+      let status = match parse_ipc_optional_string(req.args, "status") {
+        Ok(v) => v
+        Err(msg) => return ipc_response_err(req.id, msg)
+      }
+      let resolution_note = match parse_ipc_optional_string(req.args, "resolution_note") {
+        Ok(v) => v
+        Err(msg) => return ipc_response_err(req.id, msg)
+      }
+      let home = ctx.state.with_lock(fn(st : DaemonState) -> String { st.assistant_home })
+      let store = match daemon_open_store_for_home(w, home) {
+        Ok(s) => s
+        Err(e) => return ipc_response_err(req.id, wb_core::core_error_message(e))
+      }
+      match wb_core::update_promise_status_and_note(store, id, status, resolution_note, wb_core::now_rfc3339_local(w)) {
+        Ok(row) => ipc_response_ok(req.id, promise_row_to_json(row))
+        Err(e) => ipc_response_err(req.id, wb_core::core_error_message(e))
+      }
+    }
+
+    "issue_update" => {
+      let id = match ipc_arg_i64(req.args, "id") {
+        Some(v) => if v > 0L { v } else { return ipc_response_err(req.id, "invalid or missing args.id") }
+        None => return ipc_response_err(req.id, "invalid or missing args.id")
+      }
+      let fix = match ipc_arg_str(req.args, "root_cause_or_fix") {
+        Some(s) => s
+        None => return ipc_response_err(req.id, "missing or invalid args.root_cause_or_fix")
+      }
+      let home = ctx.state.with_lock(fn(st : DaemonState) -> String { st.assistant_home })
+      let store = match daemon_open_store_for_home(w, home) {
+        Ok(s) => s
+        Err(e) => return ipc_response_err(req.id, wb_core::core_error_message(e))
+      }
+      match wb_core::update_recurring_issue_fix(store, id, fix, wb_core::now_rfc3339_local(w)) {
+        Ok(row) => ipc_response_ok(req.id, recurring_issue_row_to_json(row))
+        Err(e) => ipc_response_err(req.id, wb_core::core_error_message(e))
+      }
+    }
+
+    "issue_delete" => {
+      let id = match ipc_arg_i64(req.args, "id") {
+        Some(v) => if v > 0L { v } else { return ipc_response_err(req.id, "invalid or missing args.id") }
+        None => return ipc_response_err(req.id, "invalid or missing args.id")
+      }
+      let home = ctx.state.with_lock(fn(st : DaemonState) -> String { st.assistant_home })
+      let store = match daemon_open_store_for_home(w, home) {
+        Ok(s) => s
+        Err(e) => return ipc_response_err(req.id, wb_core::core_error_message(e))
+      }
+      match wb_core::delete_recurring_issue(store, id) {
+        Ok(true) => ipc_response_ok(
+          req.id,
+          json::JObj([json::field("id", json::JInt(id)), json::field("deleted", json::JBool(true))]),
+        )
+        Ok(false) => ipc_response_err(req.id, "recurring issue #" + id.to_string() + " not found")
+        Err(e) => ipc_response_err(req.id, wb_core::core_error_message(e))
+      }
+    }
+
+    "persona_rule_upsert" => {
+      let bucket = match ipc_arg_str(req.args, "audience_bucket") {
+        Some(s) => s
+        None => return ipc_response_err(req.id, "missing or invalid args.audience_bucket")
+      }
+      let category = match ipc_arg_str(req.args, "category") {
+        Some(s) => s
+        None => return ipc_response_err(req.id, "missing or invalid args.category")
+      }
+      let rule_text = match ipc_arg_str(req.args, "rule_text") {
+        Some(s) => s
+        None => return ipc_response_err(req.id, "missing or invalid args.rule_text")
+      }
+      let status = match ipc_arg_str(req.args, "status") {
+        Some(s) => s
+        None => return ipc_response_err(req.id, "missing or invalid args.status")
+      }
+      let source_note = match parse_ipc_optional_string(req.args, "source_note") {
+        Ok(v) => v.unwrap_or("")
+        Err(msg) => return ipc_response_err(req.id, msg)
+      }
+      let home = ctx.state.with_lock(fn(st : DaemonState) -> String { st.assistant_home })
+      let store = match daemon_open_store_for_home(w, home) {
+        Ok(s) => s
+        Err(e) => return ipc_response_err(req.id, wb_core::core_error_message(e))
+      }
+      let now_rfc = wb_core::now_rfc3339_local(w)
+      match wb_core::upsert_persona_rule(store, bucket, category, rule_text, status, 1L, source_note, now_rfc) {
+        Ok(row) => {
+          let _ = wb_tasks::export_local_persona_files(w, home, store, now_rfc)
+          ipc_response_ok(
+            req.id,
+            json::JObj([
+              json::field("ok", json::JBool(true)),
+              json::field("rule", persona_rule_row_to_json(row)),
+            ]),
+          )
+        }
+        Err(e) => ipc_response_err(req.id, wb_core::core_error_message(e))
+      }
+    }
+
+    "persona_rule_update" => {
+      let id = match ipc_arg_i64(req.args, "id") {
+        Some(v) => if v > 0L { v } else { return ipc_response_err(req.id, "invalid or missing args.id") }
+        None => return ipc_response_err(req.id, "invalid or missing args.id")
+      }
+      let status_opt = match parse_ipc_optional_string(req.args, "status") {
+        Ok(v) => v
+        Err(msg) => return ipc_response_err(req.id, msg)
+      }
+      let rule_text_opt = match parse_ipc_optional_string(req.args, "rule_text") {
+        Ok(v) => v
+        Err(msg) => return ipc_response_err(req.id, msg)
+      }
+      if status_opt.is_none() && rule_text_opt.is_none() {
+        return ipc_response_err(req.id, "at least one of args.status or args.rule_text must be provided")
+      }
+      let home = ctx.state.with_lock(fn(st : DaemonState) -> String { st.assistant_home })
+      let store = match daemon_open_store_for_home(w, home) {
+        Ok(s) => s
+        Err(e) => return ipc_response_err(req.id, wb_core::core_error_message(e))
+      }
+      let eff_status = match status_opt {
+        Some(s) => s
+        None => match wb_core::get_persona_rule_by_id(store, id) {
+          Ok(Some(r)) => r.status
+          Ok(None) => return ipc_response_err(req.id, "persona rule #" + id.to_string() + " not found")
+          Err(e) => return ipc_response_err(req.id, wb_core::core_error_message(e))
+        }
+      }
+      let now_rfc = wb_core::now_rfc3339_local(w)
+      match wb_core::update_persona_rule_status(store, id, eff_status, rule_text_opt, now_rfc) {
+        Ok(Some(row)) => {
+          let _ = wb_tasks::export_local_persona_files(w, home, store, now_rfc)
+          ipc_response_ok(
+            req.id,
+            json::JObj([
+              json::field("ok", json::JBool(true)),
+              json::field("rule", persona_rule_row_to_json(row)),
+            ]),
+          )
+        }
+        Ok(None) => ipc_response_err(req.id, "persona rule #" + id.to_string() + " not found")
+        Err(e) => ipc_response_err(req.id, wb_core::core_error_message(e))
+      }
+    }
+
+    "persona_rule_delete" => {
+      let id = match ipc_arg_i64(req.args, "id") {
+        Some(v) => if v > 0L { v } else { return ipc_response_err(req.id, "invalid or missing args.id") }
+        None => return ipc_response_err(req.id, "invalid or missing args.id")
+      }
+      let home = ctx.state.with_lock(fn(st : DaemonState) -> String { st.assistant_home })
+      let store = match daemon_open_store_for_home(w, home) {
+        Ok(s) => s
+        Err(e) => return ipc_response_err(req.id, wb_core::core_error_message(e))
+      }
+      match wb_core::delete_persona_rule(store, id) {
+        Ok(true) => {
+          let _ = wb_tasks::export_local_persona_files(w, home, store, wb_core::now_rfc3339_local(w))
+          ipc_response_ok(
+            req.id,
+            json::JObj([json::field("id", json::JInt(id)), json::field("deleted", json::JBool(true))]),
+          )
+        }
+        Ok(false) => ipc_response_err(req.id, "persona rule #" + id.to_string() + " not found")
+        Err(e) => ipc_response_err(req.id, wb_core::core_error_message(e))
+      }
+    }
+
+    "persona_episode_delete" => {
+      let id = match ipc_arg_i64(req.args, "id") {
+        Some(v) => if v > 0L { v } else { return ipc_response_err(req.id, "invalid or missing args.id") }
+        None => return ipc_response_err(req.id, "invalid or missing args.id")
+      }
+      let home = ctx.state.with_lock(fn(st : DaemonState) -> String { st.assistant_home })
+      let store = match daemon_open_store_for_home(w, home) {
+        Ok(s) => s
+        Err(e) => return ipc_response_err(req.id, wb_core::core_error_message(e))
+      }
+      match wb_core::delete_behavior_episode(store, id) {
+        Ok(true) => ipc_response_ok(
+          req.id,
+          json::JObj([json::field("id", json::JInt(id)), json::field("deleted", json::JBool(true))]),
+        )
+        Ok(false) => ipc_response_err(req.id, "behavior episode #" + id.to_string() + " not found")
+        Err(e) => ipc_response_err(req.id, wb_core::core_error_message(e))
+      }
+    }
+
+    "rename_voiceprint" => {
+      let id = match ipc_arg_i64(req.args, "id") {
+        Some(v) => if v > 0L { v } else { return ipc_response_err(req.id, "invalid or missing args.id") }
+        None => return ipc_response_err(req.id, "invalid or missing args.id")
+      }
+      let display_name = match ipc_arg_str(req.args, "display_name") {
+        Some(s) => {
+          let t = s.trim()
+          if t.length() > 0 { t } else { return ipc_response_err(req.id, "invalid or missing args.display_name") }
+        }
+        None => return ipc_response_err(req.id, "invalid or missing args.display_name")
+      }
+      let home = ctx.state.with_lock(fn(st : DaemonState) -> String { st.assistant_home })
+      let store = match daemon_open_store_for_home(w, home) {
+        Ok(s) => s
+        Err(e) => return ipc_response_err(req.id, wb_core::core_error_message(e))
+      }
+      match wb_core::rename_voiceprint(store, id, display_name, wb_core::now_rfc3339_local(w)) {
+        Ok(true) => ipc_response_ok(
+          req.id,
+          json::JObj([
+            json::field("id", json::JInt(id)),
+            json::field("display_name", json::JStr(display_name)),
+            json::field("updated", json::JBool(true)),
+          ]),
+        )
+        Ok(false) => ipc_response_err(req.id, "voiceprint #" + id.to_string() + " not found")
+        Err(e) => ipc_response_err(req.id, wb_core::core_error_message(e))
+      }
+    }
+
+    "delete_voiceprint" => {
+      let id = match ipc_arg_i64(req.args, "id") {
+        Some(v) => if v > 0L { v } else { return ipc_response_err(req.id, "invalid or missing args.id") }
+        None => return ipc_response_err(req.id, "invalid or missing args.id")
+      }
+      let home = ctx.state.with_lock(fn(st : DaemonState) -> String { st.assistant_home })
+      let store = match daemon_open_store_for_home(w, home) {
+        Ok(s) => s
+        Err(e) => return ipc_response_err(req.id, wb_core::core_error_message(e))
+      }
+      match wb_core::delete_voiceprint(store, id) {
+        Ok(true) => ipc_response_ok(
+          req.id,
+          json::JObj([json::field("id", json::JInt(id)), json::field("deleted", json::JBool(true))]),
+        )
+        Ok(false) => ipc_response_err(req.id, "voiceprint #" + id.to_string() + " not found")
+        Err(e) => ipc_response_err(req.id, wb_core::core_error_message(e))
+      }
+    }
+
+    "bind_voice_speaker" => {
+      let record_id = match ipc_arg_i64(req.args, "record_id") {
+        Some(v) => if v > 0L { v } else { return ipc_response_err(req.id, "invalid or missing args.record_id") }
+        None => return ipc_response_err(req.id, "invalid or missing args.record_id")
+      }
+      let speaker_label = match ipc_arg_str(req.args, "speaker_label") {
+        Some(s) => {
+          let t = s.trim()
+          if t.length() > 0 { t } else { return ipc_response_err(req.id, "invalid or missing args.speaker_label") }
+        }
+        None => return ipc_response_err(req.id, "invalid or missing args.speaker_label")
+      }
+      let display_name = match ipc_arg_str(req.args, "display_name") {
+        Some(s) => {
+          let t = s.trim()
+          if t.length() > 0 { t } else { return ipc_response_err(req.id, "invalid or missing args.display_name") }
+        }
+        None => return ipc_response_err(req.id, "invalid or missing args.display_name")
+      }
+      let save_voiceprint = ipc_arg_bool(req.args, "save_voiceprint", false)
+      let explicit_vp_id : Option[Int64] = match json::obj_get(req.args, "voiceprint_id") {
+        None | Some(json::JNull) => None
+        Some(json::JInt(id)) => {
+          if id > 0L { Some(id) } else { return ipc_response_err(req.id, "invalid args.voiceprint_id") }
+        }
+        _ => return ipc_response_err(req.id, "invalid args.voiceprint_id")
+      }
+      let home = ctx.state.with_lock(fn(st : DaemonState) -> String { st.assistant_home })
+      let store = match daemon_open_store_for_home(w, home) {
+        Ok(s) => s
+        Err(e) => return ipc_response_err(req.id, wb_core::core_error_message(e))
+      }
+      match wb_tasks::bind_voice_speaker(w, store, record_id, speaker_label, display_name, save_voiceprint, explicit_vp_id) {
+        Ok((updated, vp_id)) => {
+          let vp_json = match vp_id {
+            Some(id) => json::JInt(id)
+            None => json::JNull
+          }
+          ipc_response_ok(
+            req.id,
+            json::JObj([
+              json::field("record_id", json::JInt(record_id)),
+              json::field("speaker_label", json::JStr(speaker_label)),
+              json::field("display_name", json::JStr(display_name)),
+              json::field("voiceprint_id", vp_json),
+              json::field("updated", json::JBool(updated)),
+            ]),
+          )
+        }
+        Err(e) => ipc_response_err(req.id, wb_core::core_error_message(e))
+      }
+    }
+
+    "feishu-auth-status" => {
+      let (home, mode, app_id, uid) = ctx.state.with_lock(fn(st : DaemonState) -> (String, String, String, String) {
+        (st.assistant_home, st.feishu_transport_mode, st.feishu_bot_app_id, st.feishu_user_open_id)
+      })
+      // A-F18 / R2-F17: Use injected credential store; only return last_auth_outcome matching current identity.
+      let sum = wb_core::feishu_oauth_status_summary_ex(w, ctx.feishu_cred_store, home, app_id, uid)
+      let (in_flight, last_outcome, last_err) = ctx.feishu_auth_state.with_lock(fn(as0 : FeishuAuthIpcState) -> (Bool, String, String) {
+        let same_id = as0.outcome_app_id == app_id && as0.outcome_user_open_id == uid
+        if same_id {
+          (as0.in_flight, as0.last_outcome, as0.last_error)
+        } else {
+          (as0.in_flight, "", "")
+        }
+      })
+      ipc_response_ok(
+        req.id,
+        json::JObj([
+          json::field("transport_mode", json::JStr(mode)),
+          json::field("bot_app_id", json::JStr(app_id)),
+          json::field("auth_in_flight", json::JBool(in_flight)),
+          json::field("last_auth_outcome", json::JStr(last_outcome)),
+          json::field("last_auth_error", json::JStr(last_err)),
+          json::field("oauth", wb_core::feishu_oauth_status_to_json(sum)),
+        ]),
+      )
+    }
+
+    "feishu-auth-start" => {
+      let (home, paused, dry_run, app_id, uid) = ctx.state.with_lock(fn(st : DaemonState) -> (String, Bool, Bool, String, String) {
+        (st.assistant_home, st.paused, st.dry_run, st.feishu_bot_app_id, st.feishu_user_open_id)
+      })
+      if dry_run || paused {
+        return ipc_response_err(req.id, "feishu-auth-start is disabled while daemon is paused or in dry_run mode")
+      }
+      if app_id.trim().length() == 0 || uid.trim().length() == 0 {
+        return ipc_response_err(req.id, "channels.feishu.bot_app_id and user_open_id must be configured first")
+      }
+      // F5 / A-F17 / R2-F17: Record rate-limit timestamp & identity BEFORE external call so failures keep 10s cooldown.
+      let now_ms = clock_now_ms(w)
+      let acquired = ctx.feishu_auth_state.with_lock(fn(as0 : FeishuAuthIpcState) -> Int {
+        if as0.in_flight {
+          return 1
+        }
+        if as0.last_start_ms > 0L && now_ms - as0.last_start_ms < 10000L {
+          return 2
+        }
+        as0.in_flight = true
+        as0.last_start_ms = now_ms
+        as0.outcome_app_id = app_id
+        as0.outcome_user_open_id = uid
+        as0.outcome_session_id = ""
+        as0.last_outcome = "pending"
+        as0.last_error = ""
+        0
+      })
+      if acquired == 1 {
+        return ipc_response_err(req.id, "a Feishu device authorization flow is already in progress")
+      }
+      if acquired == 2 {
+        return ipc_response_err(req.id, "feishu-auth-start rate-limited; please wait a few seconds before retrying")
+      }
+      let ep = ctx.feishu_endpoints
+      let cs = ctx.feishu_cred_store
+      let ch = match wb_core::feishu_device_auth_start_ex(w, ep, cs, app_id, wb_core::FEISHU_DEFAULT_USER_SCOPES) {
+        Ok(c) => c
+        Err(e) => {
+          let em = wb_core::redact(wb_core::core_error_message(e)).text
+          ctx.feishu_auth_state.with_lock(fn(as0 : FeishuAuthIpcState) -> Unit {
+            as0.in_flight = false
+            as0.last_outcome = "start_failed"
+            as0.last_error = em
+          })
+          return ipc_response_err(req.id, em)
+        }
+      }
+      let sid = match wb_core::feishu_save_device_session_ex(w, home, app_id, uid, ch) {
+        Ok(s) => s
+        Err(e) => {
+          let em = wb_core::redact(wb_core::core_error_message(e)).text
+          ctx.feishu_auth_state.with_lock(fn(as0 : FeishuAuthIpcState) -> Unit {
+            as0.in_flight = false
+            as0.last_outcome = "session_save_failed"
+            as0.last_error = em
+          })
+          return ipc_response_err(req.id, em)
+        }
+      }
+      ctx.feishu_auth_state.with_lock(fn(as0 : FeishuAuthIpcState) -> Unit {
+        as0.outcome_session_id = sid
+      })
+      let dc = ch.device_code
+      let init_iv = if ch.interval < 1 { 5 } else { ch.interval }
+      let deadline_ms = now_ms + (if ch.expires_in > 0 { ch.expires_in.to_int64() } else { 240L }) * 1000L
+      match thread::start(fn() -> Unit {
+        let mut wait_sec = init_iv
+        let mut outcome = "expired"
+        let mut out_err = ""
+        while ctx.shutdown_flag.load() == 0 && clock_now_ms(w) < deadline_ms {
+          let rem = deadline_ms - clock_now_ms(w)
+          let sl = wait_sec.to_int64() * 1000L
+          if rem <= 0L { break }
+          sleep_ms(w, if sl < rem { sl.to_int() } else { rem.to_int() })
+          if ctx.shutdown_flag.load() != 0 || clock_now_ms(w) >= deadline_ms { break }
+          match wb_core::feishu_device_auth_poll_once_ex(w, ep, cs, app_id, dc) {
+            Ok(wb_core::DeviceAuthPending) => {
+              let _ = wb_core::feishu_update_device_session_poll_ex(w, home, app_id, uid, sid, wait_sec)
+            }
+            Ok(wb_core::DeviceAuthSlowDown(add)) => {
+              wait_sec += add
+              let _ = wb_core::feishu_update_device_session_poll_ex(w, home, app_id, uid, sid, wait_sec)
+            }
+            Ok(wb_core::DeviceAuthAuthorized(acc, ref_tok, exp, rexp, sc)) => {
+              match wb_core::feishu_commit_authorized_oauth_for_session_ex(
+                w, ep, cs, home, app_id, uid, acc, ref_tok, exp, rexp, sc, sid,
+              ) {
+                Ok(_) => {
+                  outcome = "authorized"
+                  out_err = ""
+                }
+                Err(ce) => {
+                  outcome = "commit_failed"
+                  out_err = wb_core::redact(wb_core::core_error_message(ce)).text
+                }
+              }
+              break
+            }
+            Ok(wb_core::DeviceAuthDenied(msg)) => {
+              outcome = "denied"
+              out_err = wb_core::redact(msg).text
+              break
+            }
+            Ok(wb_core::DeviceAuthExpired(msg)) => {
+              outcome = "expired"
+              out_err = if msg.trim().length() > 0 { wb_core::redact(msg).text } else { "device authorization expired" }
+              break
+            }
+            Err(pe) => {
+              outcome = "poll_failed"
+              out_err = wb_core::redact(wb_core::core_error_message(pe)).text
+              break
+            }
+          }
+        }
+        let _ = wb_core::feishu_clear_device_session_if_match_ex(w, home, app_id, uid, sid)
+        ctx.feishu_auth_state.with_lock(fn(as0 : FeishuAuthIpcState) -> Unit {
+          as0.in_flight = false
+          if as0.outcome_session_id == sid && as0.outcome_app_id == app_id && as0.outcome_user_open_id == uid {
+            as0.last_outcome = outcome
+            as0.last_error = out_err
+          }
+        })
+      }) {
+        Ok(th) => th.detach()
+        Err(_) => {
+          let _ = wb_core::feishu_clear_device_session_if_match_ex(w, home, app_id, uid, sid)
+          ctx.feishu_auth_state.with_lock(fn(as0 : FeishuAuthIpcState) -> Unit {
+            as0.in_flight = false
+            as0.last_outcome = "spawn_failed"
+            as0.last_error = "failed to spawn background OAuth poller thread"
+          })
+          return ipc_response_err(req.id, "failed to spawn background OAuth poller thread")
+        }
+      }
+      // Never return device_code over IPC (F5)!
+      ipc_response_ok(
+        req.id,
+        json::JObj([
+          json::field("ok", json::JBool(true)),
+          json::field("user_code", json::JStr(ch.user_code)),
+          json::field("verification_uri", json::JStr(ch.verification_uri)),
+          json::field("verification_uri_complete", json::JStr(ch.verification_uri_complete)),
+          json::field("expires_in", json::JInt(ch.expires_in.to_int64())),
+          json::field("interval", json::JInt(ch.interval.to_int64())),
+        ]),
+      )
+    }
+
+    other => ipc_response_err(req.id, "unknown IPC command: " + other)
+  }
+}

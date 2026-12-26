@@ -1,0 +1,147 @@
+import "wb_core"
+import "regex"
+
+// std/regex keeps byte offsets, but no capture groups. Match the complete
+// labelled field, then strip exactly the matched prefix from its span.
+fn inv_fields(text : String, label : String, value : String) -> Array[(Int,String)] {
+  let prefix = inv_re("^"+label)
+  let out : Array[(Int,String)] = []
+  for m in regex::find_all(inv_re(label+value),text) {
+    if regex::find(prefix,m.text) is Some(p) {
+      out.push((m.start,m.text.slice(p.end,m.text.length())))
+    }
+  }
+  out
+}
+
+fn inv_field(text : String, label : String, value : String) -> String {
+  if regex::find(inv_re(label+value),text) is Some(m) {
+    if regex::find(inv_re("^"+label),m.text) is Some(p) {
+      return m.text.slice(p.end,m.text.length()).trim()
+    }
+  }
+  ""
+}
+
+fn inv_word_at(s : String, i : Int) -> Bool {
+  i >= 0 && i < s.length() && (col_alnum(s[i]) || s[i] == 95)
+}
+
+fn inv_standalone(s : String, pattern : String) -> Array[(Int,String)] {
+  let out : Array[(Int,String)] = []
+  for m in regex::find_all(inv_re(pattern),s) {
+    if !inv_word_at(s,m.start-1) && !inv_word_at(s,m.end) { out.push((m.start,m.text)) }
+  }
+  out
+}
+
+fn inv_party(raw : String, buyer : Bool) -> String {
+  let other = if buyer { "销售方(?:名称)?|销\\s*方|名\\s*称[:：\\s]|seller" } else { "购买方(?:名称)?|购\\s*方|buyer" }
+  let stop = inv_re(other+"|纳税人识别号|统一社会信用代码|税号|价税合计|开户行|地址[:：\\s]|tax\\s*id|uscc|total|amount")
+  let s = match regex::find(stop,wb_core::ascii_lower(raw)) {
+    Some(m) => raw.slice(0,m.start)
+    None => raw
+  }
+  wb_core::notify_take_chars(regex::replace_all(inv_re("[:：;；,，]+$"),s.trim(),""),64).trim()
+}
+
+fn inv_parties(c : ParsedInvoiceCandidate, text : String) -> Unit {
+  let rest = "[^\\n\\r]+"
+  let generic = inv_fields(text,"(?:^|[\\n\\r])\\s*名\\s*称[:：\\s]+",rest)
+  let buyer = inv_field(text,"(?:(?:购买方|购\\s*方)(?:[:：\\s]*名\\s*称)?|Buyer(?:\\s*Name)?)[:：\\s]+",rest)
+  let seller = inv_field(text,"(?:(?:销售方|销\\s*方)(?:[:：\\s]*名\\s*称)?|Seller(?:\\s*Name)?)[:：\\s]+",rest)
+  c.buyer_name = inv_party(if buyer.is_empty() && !generic.is_empty() { generic[0].1 } else { buyer },true)
+  c.seller_name = inv_party(seller,false)
+  if c.seller_name.is_empty() && generic.length() > 1 {
+    let name = inv_party(generic[1].1,false)
+    if name != c.buyer_name { c.seller_name = name }
+  }
+  // Prefer labelled IDs. Only fall back to standalone validated USCCs when needed.
+  let ids : Array[(Int,String)] = []
+  for pass in 0..2 {
+    if ids.length() == 2 { break }
+    let candidates = if pass == 0 {
+      inv_fields(text,"(?:纳税人识别号|统一社会信用代码|税号|Tax\\s*ID|USCC)[:：\\s]*","[0-9A-Za-z]{15,20}")
+    } else { inv_standalone(text,"[0-9A-Za-z]{18}") }
+    for item in candidates {
+      if validate_uscc(item.1) is Some(id) {
+        let pos = text.index_of(item.1)
+        if ids.is_empty() || ids[0].1 != id { ids.push((pos,id)) }
+        if ids.length() == 2 { break }
+      }
+    }
+  }
+  if ids.length() == 2 {
+    let left = if ids[0].0 < ids[1].0 { 0 } else { 1 }
+    c.buyer_tax_id = ids[left].1
+    c.seller_tax_id = ids[1-left].1
+  } else if ids.length() == 1 {
+    let seller_pos = match regex::find(inv_re("销售方|销\\s*方|seller"),wb_core::ascii_lower(text)) {
+      Some(m) => m.start
+      None => text.length()
+    }
+    if ids[0].0 > seller_pos { c.seller_tax_id = ids[0].1 } else { c.buyer_tax_id = ids[0].1 }
+  }
+}
+
+fn inv_total(text : String) -> Option[Int64] {
+  let amount = "-?\\d+(?:,\\d{3})*(?:\\.\\d{1,2})?"
+  for label in [
+    "(?:价税合计(?:\\s*[（(]\\s*小写\\s*[）)])?|小写|合计金额|实付金额|Total\\s*(?:Amount|Due)?|Amount)[）):：\\s]*[¥￥$€£]?\\s*",
+    "(?:USD|EUR|HKD|GBP|JPY|SGD|BRL|CNY|RMB|[¥￥$€£])\\s*",
+  ] {
+    let mut total : Option[Int64] = None
+    for field in inv_fields(text,label,amount) {
+      if parse_amount_to_cents(field.1) is Some(n) { total = Some(n) }
+    }
+    if total.is_some() { return total }
+  }
+  None
+}
+
+fn inv_segment(text : String, kind : String, number : String, idx : Int64) -> ParsedInvoiceCandidate {
+  let has = !number.is_empty() || text.contains("发票") || inv_upper(text).contains("VAT INVOICE")
+  let c = ParsedInvoiceCandidate::{..invoice_candidate_default(),item_index:idx,has_invoice:has,invoice_number:number,
+    doc_kind:if !has && kind == "image_ocr" { "receipt_screenshot" } else { kind },
+    invoice_code:inv_field(text,"(?:发票代码|Invoice\\s*Code)[:：\\s#]*","\\d{10,12}"),
+    invoice_date:inv_date(text),currency:inv_currency(text),amount_cents:inv_total(text),
+    item_content:inv_field(text,"(?:项目名称|货物或应税劳务|服务名称|商品名称|Item)[:：\\s]+","[^\\n\\r]{2,80}")}
+  inv_parties(c,text)
+  c.needs_manual_amount = c.amount_cents.is_none() || is_english_or_foreign_screenshot(c.doc_kind,c.currency,text)
+  c
+}
+
+pub fn parse_text_into_invoices(text : String, doc_kind : String) -> Array[ParsedInvoiceCandidate] {
+  let positions : Array[Int] = []
+  let numbers : Map[Int,String] = Map::new()
+  let seen : Map[String,Bool] = Map::new()
+  for matches in [
+    inv_fields(text,"(?:发票号码|Invoice\\s*(?:No\\.?|Number))[:：\\s#]*","(?:\\d{20}|\\d{8})"),
+    inv_standalone(text,"\\d{20}"),
+  ] {
+    for pair in matches {
+      if seen.get(pair.1).is_some() { continue }
+      seen.set(pair.1,true)
+      positions.push(pair.0)
+      numbers.set(pair.0,pair.1)
+    }
+  }
+  if positions.is_empty() { return [inv_segment(text,doc_kind,"",0L)] }
+  positions.sort()
+  let out : Array[ParsedInvoiceCandidate] = []
+  for i in 0..positions.length() {
+    let start = if i == 0 { 0 } else { positions[i] }
+    let end = if i+1 == positions.length() { text.length() } else { positions[i+1] }
+    let c = inv_segment(text.slice(start,end),doc_kind,numbers.get(positions[i]).unwrap_or(""),i.to_int64())
+    // A preceding header may contain this invoice's code, but never reuse a prior amount.
+    if i > 0 && c.invoice_code.is_empty() {
+      let mut back = start-64
+      if back <= positions[i-1] { back = positions[i-1]+1 }
+      while back < start && (text[back] & 192) == 128 { back += 1 }
+      c.invoice_code = inv_field(text.slice(back,start),"(?:发票代码|Invoice\\s*Code)[:：\\s#]*","\\d{10,12}")
+    }
+    if positions.length() > 1 && c.amount_cents.is_none() { c.uncertain_split = true }
+    out.push(c)
+  }
+  out
+}

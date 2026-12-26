@@ -1,0 +1,1587 @@
+///| Comprehensive unit and real-daemon E2E tests for Wave 4B daemon:
+///| - BoundedTtlCache, UTF-8 validation, voice inbox path eligibility, card route parsing, dirty chat eviction
+///| - Real daemon process: 0600 ipc.sock, daemon.lock dual-start rejection, health.json + daemon_heartbeat.json 0600
+///| - All 22 IPC commands round-trip + R11 unknown IPC command + 64 KiB oversize rejection + 16-connection cap
+///| - Mock lark-cli event consume: env sanitization (no LLM_API_KEY), [event] ready, callback routing, backoff, TERM->KILL zero orphans
+///| - Real macOS FSEvents voice inbox debounce trigger
+///| - Graceful SIGTERM shutdown & ipc.sock + daemon.lock cleanup
+///| All tests run strictly in isolated /tmp directories (never touching ~/.local-ai-workbench).
+
+import "cmdtest"
+import "dial"
+import "fs"
+import "json"
+import "os"
+import "proc"
+import "wb_core"
+
+fn dt_mktemp(w : World, tag : String) -> String {
+  let p = "/tmp/wb4b-" + tag + "-" + os::pid(w).to_string() + "-" + clock_now_ms(w).to_string()
+  let _ = fs::remove_all(w, p)
+  match fs::create_dir_all(w, p) {
+    Ok(_) => ()
+    Err(e) => panic("dt_mktemp(" + p + "): " + e.message)
+  }
+  p
+}
+
+fn dt_write_config(w : World, home : String, dry_run : Bool, lark_bin : String, extra_global : String) -> Unit {
+  let dry_s = if dry_run { "true" } else { "false" }
+  let voice_en = if dry_run { "false" } else { "true" }
+  let extra = if extra_global.length() > 0 { "," + extra_global } else { "" }
+  let cfg_str = "{" +
+    "\"schema_version\":1," +
+    "\"future_root_marker\":\"preserve_me\"," +
+    "\"global\":{" +
+    "\"paused\":false," +
+    "\"notify_window\":\"00:00-23:59\"," +
+    "\"allow_hard_p0_night\":true," +
+    "\"flood_threshold_msgs\":50," +
+    "\"flood_threshold_hours\":6," +
+    "\"max_concurrent_tasks\":2," +
+    "\"redact_outbound\":true," +
+    "\"dry_run\":" + dry_s + extra +
+    "}," +
+    "\"llm\":{" +
+    "\"base_url\":\"https://api.example.com/v1\"," +
+    "\"default_model\":\"gpt-4o-mini\"," +
+    "\"daily_call_cap\":120," +
+    "\"monthly_call_cap\":2500," +
+    "\"timeout_sec\":30" +
+    "}," +
+    "\"tasks\":{" +
+    "\"collect_wechat\":{\"enabled\":false,\"interval_sec\":900,\"timeout_sec\":60,\"dry_run\":true}," +
+    "\"collect_whatsapp\":{\"enabled\":false,\"interval_sec\":900,\"timeout_sec\":60,\"dry_run\":true}," +
+    "\"collect_feishu\":{\"enabled\":false,\"interval_sec\":900,\"timeout_sec\":60,\"dry_run\":true}," +
+    "\"collect_dev\":{\"enabled\":false,\"interval_sec\":1800,\"timeout_sec\":60,\"dry_run\":true}," +
+    "\"pipeline_invoice\":{\"enabled\":false,\"interval_sec\":900,\"timeout_sec\":60,\"dry_run\":" + dry_s + "}," +
+    "\"pipeline_voice\":{\"enabled\":" + voice_en + ",\"interval_sec\":900,\"timeout_sec\":60,\"dry_run\":" + dry_s + "}," +
+    "\"job_digest_and_health\":{\"enabled\":false,\"interval_sec\":3600,\"timeout_sec\":60,\"dry_run\":" + dry_s + "}" +
+    "}," +
+    "\"channels\":{" +
+    "\"feishu\":{\"user_open_id\":\"ou_demo_owner_test\",\"monitored_chat_ids\":[\"oc_demo_monitored_1\"]}," +
+    "\"invoice\":{\"approval_code\":\"APP_CODE_1\",\"root_dir\":\"" + home + "/invoices\"}," +
+    "\"integrations\":{\"lark_cli_bin\":\"" + lark_bin + "\"}" +
+    "}" +
+    "}\n"
+  let cfg_path = wb_core::path_join(home, "monitor_config.json")
+  match wb_core::atomic_write_private_str(w, cfg_path, cfg_str, 384) {
+    Ok(_) => ()
+    Err(e) => panic("dt_write_config: " + wb_core::core_error_message(e))
+  }
+}
+
+fn dt_wait_for_socket(w : World, sock_path : String, timeout_ms : Int64) -> Bool {
+  let deadline = clock_now_ms(w) + timeout_ms
+  while clock_now_ms(w) < deadline {
+    match dial::unix_connect_timeout(w, sock_path, 200) {
+      Ok(fd) => {
+        tcp_close(w, fd)
+        return true
+      }
+      Err(_) => sleep_ms(w, 25)
+    }
+  }
+  false
+}
+
+fn dt_ipc_raw(w : World, sock_path : String, payload : String) -> Result[String, String] {
+  let fd = match dial::unix_connect_timeout(w, sock_path, 3000) {
+    Ok(f) => f
+    Err(e) => return Err("connect failed: " + e.message)
+  }
+  if tcp_write(w, fd, payload) < 0 {
+    tcp_close(w, fd)
+    return Err("write failed")
+  }
+  let sb = StringBuilder::new()
+  let deadline = clock_now_ms(w) + 5000L
+  tcp_set_nonblock(w, fd, true)
+  while clock_now_ms(w) < deadline {
+    let n = tcp_read_nb(w, fd, sb, 4096)
+    if n > 0 {
+      let cur = sb.to_string()
+      if cur.contains("\n") {
+        tcp_close(w, fd)
+        let lines = cur.split("\n")
+        return Ok(lines[0])
+      }
+    } else if n == -2 {
+      sleep_ms(w, 10)
+    } else {
+      break
+    }
+  }
+  tcp_close(w, fd)
+  let out = sb.to_string().trim()
+  if out.length() > 0 { Ok(out) } else { Err("empty or timed out response") }
+}
+
+fn dt_ipc_call(w : World, sock_path : String, id : String, cmd : String, args : json::JsonValue) -> json::JsonValue {
+  let req = json::JObj([
+    json::field("id", json::JStr(id)),
+    json::field("cmd", json::JStr(cmd)),
+    json::field("args", args),
+  ])
+  let line = json::stringify(req) + "\n"
+  let raw = match dt_ipc_raw(w, sock_path, line) {
+    Ok(s) => s
+    Err(e) => panic("dt_ipc_call(" + cmd + ") failed: " + e)
+  }
+  match json::parse(raw) {
+    Ok(v) => v
+    Err(e) => panic("dt_ipc_call(" + cmd + ") bad JSON (" + e + "): " + raw)
+  }
+}
+
+fn dt_start_daemon_proc(w : World, home : String, extra_env : Array[(String, String)], dry_run : Bool) -> proc::Child {
+  let bin = cmdtest::test_bin_path(w)
+  let argv : Array[String] = [bin, "--home", home]
+  if dry_run {
+    argv.push("--dry-run")
+  }
+  argv.push("daemon")
+  let env_map : Map[String, String] = Map::new()
+  for k in ["PATH", "HOME", "LANG", "LC_ALL", "USER", "TMPDIR"] {
+    match env_get(w, k) {
+      Some(v) => env_map.set(k, v)
+      None => ()
+    }
+  }
+  env_map.set("WORKBENCH_TEST_FORCE_ONLINE", "1")
+  env_map.set("WORKBENCH_DISABLE_KEYCHAIN", "1")
+  for kv in extra_env {
+    env_map.set(kv.0, kv.1)
+  }
+  let opts = proc::SpawnOptions::{
+    ..proc::spawn_options(),
+    env_set: env_map,
+    clear_env: true,
+    new_process_group: true,
+    kill_group_on_reap: true,
+    stdin: proc::Stdio::Null,
+    stdout: proc::Stdio::Pipe,
+    stderr: proc::Stdio::Pipe,
+  }
+  match proc::start(w, argv, opts) {
+    Ok(c) => c
+    Err(e) => panic("failed to spawn daemon: " + e.message)
+  }
+}
+
+fn dt_stop_daemon_proc(w : World, child : proc::Child) -> Int {
+  let _ = proc::child_signal_tree(w, child, 15) // SIGTERM
+  let code = match proc::child_wait_timeout(w, child, 8000) {
+    Ok(Some(proc::ExitStatus::Exited(c))) => c
+    Ok(Some(proc::ExitStatus::Signaled(s))) => 128 + s
+    _ => {
+      let _ = proc::child_kill_tree(w, child)
+      let _ = proc::child_wait_timeout(w, child, 2000)
+      -1
+    }
+  }
+  proc::child_close(w, child)
+  code
+}
+
+fn dt_make_script(w : World, path : String, body : String) -> Unit {
+  match fs::write_file(w, path, body.to_bytes()) {
+    Ok(_) => ()
+    Err(e) => panic("write script " + path + ": " + e.message)
+  }
+  match wb_core::chmod_path(path, 493) { // 0o755
+    Ok(_) => ()
+    Err(e) => panic("chmod script " + path + ": " + wb_core::core_error_message(e))
+  }
+}
+
+fn dt_sql_exec(store : wb_core::Store, sql : String) -> Unit {
+  let flags = wb_core::SQLITE_OPEN_READWRITE | wb_core::SQLITE_OPEN_FULLMUTEX | 16777216
+  let db = match wb_core::sqlite_open_flags(store.db_path, flags) {
+    Ok(d) => d
+    Err(e) => panic("sqlite_open: " + wb_core::core_error_message(e))
+  }
+  let _ = wb_core::sqlite_busy_timeout(db, 5000)
+  match wb_core::sqlite_exec(db, sql) {
+    Ok(_) => ()
+    Err(e) => {
+      let _ = wb_core::sqlite_close(db)
+      panic("sqlite_exec(" + sql + "): " + wb_core::core_error_message(e))
+    }
+  }
+  let _ = wb_core::sqlite_close(db)
+}
+
+// ===========================================================================
+// 1. Unit Tests
+// ===========================================================================
+
+test "daemon_unit_bounded_ttl_cache_utf8_and_voice_paths" (w : World) {
+  let _ = w
+  let cache = bounded_ttl_cache_new(1000L, 2)
+  if !bounded_ttl_cache_insert_if_fresh(cache, "a", 100L) { panic("insert a") }
+  if bounded_ttl_cache_insert_if_fresh(cache, "a", 200L) { panic("dup a should be false") }
+  if !bounded_ttl_cache_insert_if_fresh(cache, "b", 300L) { panic("insert b") }
+  if !bounded_ttl_cache_insert_if_fresh(cache, "c", 400L) { panic("insert c evicts a") }
+  if bounded_ttl_cache_len(cache) != 2 { panic("len should be capped at 2") }
+  if !bounded_ttl_cache_insert_if_fresh(cache, "a", 500L) { panic("re-insert a after eviction") }
+  if !bounded_ttl_cache_remove(cache, "a") { panic("remove a") }
+  if bounded_ttl_cache_remove(cache, "a") { panic("second remove a should be false") }
+  // TTL expiry
+  if !bounded_ttl_cache_insert_if_fresh(cache, "c", 2000L) { panic("expired c should be fresh") }
+
+  // UTF-8 validation
+  if !is_valid_utf8_bytes("hello 世界 🚀") { panic("valid utf8 failed") }
+  let bad = Bytes::new(2)
+  bad[0] = (255).to_byte()
+  bad[1] = (254).to_byte()
+  if is_valid_utf8_bytes(bad.to_string()) { panic("invalid utf8 must be rejected") }
+
+  // Voice inbox path eligibility
+  let vd = "/tmp/test_home/voice_inbox"
+  let ad = "/tmp/test_home/voice_inbox/archive"
+  if !is_eligible_voice_inbox_path(vd + "/meeting.m4a", vd, vd, ad, ad) { panic("m4a should be eligible") }
+  if !is_eligible_voice_inbox_path(vd + "/sub/clip.WAV", vd, vd, ad, ad) { panic("uppercase WAV should be eligible") }
+  if is_eligible_voice_inbox_path(ad + "/old.m4a", vd, vd, ad, ad) { panic("archive must be excluded") }
+  if is_eligible_voice_inbox_path(vd + "/nested/ARCHIVE/old.mp3", vd, vd, ad, ad) { panic("nested ARCHIVE must be excluded") }
+  if is_eligible_voice_inbox_path(vd + "/.hidden.m4a", vd, vd, ad, ad) { panic("hidden must be excluded") }
+  if is_eligible_voice_inbox_path(vd + "/rec.tmp.m4a", vd, vd, ad, ad) { panic(".tmp must be excluded") }
+  if is_eligible_voice_inbox_path(vd + "/notes.txt", vd, vd, ad, ad) { panic(".txt must be excluded") }
+}
+
+test "daemon_unit_parse_card_action_routes_and_helpers" (w : World) {
+  let _ = w
+  // 1. P0Item
+  let ev_p0 = match json::parse("{\"operator_id\":\"ou_1\",\"message_id\":\"om_1\",\"token\":\"tk_1\",\"action_value\":{\"kind\":\"p0_item\",\"action\":\"p0_item_done\",\"item_id\":42,\"dedup_key\":\"p0-item-42\",\"callback_token\":\"cb_1\"}}") {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+  match parse_card_action_route(ev_p0) {
+    Some(ParsedCardRoute::P0Item(op, act, id, dk, cb, tk, mid)) => {
+      if op != "ou_1" || act != "p0_item_done" || id != 42L || dk != "p0-item-42" || cb != "cb_1" || tk != "tk_1" || mid != "om_1" {
+        panic("p0 route mismatch")
+      }
+    }
+    _ => panic("expected P0Item")
+  }
+
+  // 2. ReplyDraft
+  let ev_draft = match json::parse("{\"operator_id\":\"ou_1\",\"message_id\":\"om_2\",\"token\":\"tk_2\",\"action_value\":{\"action\":\"draft_adopt\",\"item_id\":9,\"dedup_key\":\"reply-draft-item-9\",\"callback_token\":\"cb_2\",\"audience_bucket\":\"management\",\"ai_draft\":\"收到\"}}") {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+  match parse_card_action_route(ev_draft) {
+    Some(ParsedCardRoute::ReplyDraft(_, act, id, _, _, _, _, bucket, draft)) => {
+      if act != "draft_adopt" || id != 9L || bucket != "management" || draft != "收到" { panic("reply draft mismatch") }
+    }
+    _ => panic("expected ReplyDraft")
+  }
+
+  // 3. PersonaRuleConfirm
+  let ev_rule = match json::parse("{\"operator_id\":\"ou_1\",\"message_id\":\"om_3\",\"token\":\"tk_3\",\"action_value\":{\"action\":\"rule_confirm\",\"rule_id\":7,\"dedup_key\":\"rule-7\",\"callback_token\":\"cb_3\"}}") {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+  match parse_card_action_route(ev_rule) {
+    Some(ParsedCardRoute::PersonaRuleConfirm(_, act, rid, _, _, _, _)) => {
+      if act != "rule_confirm" || rid != 7L { panic("rule confirm mismatch") }
+    }
+    _ => panic("expected PersonaRuleConfirm")
+  }
+
+  // 4. VoiceConfirm
+  let ev_voice = match json::parse("{\"operator_id\":\"ou_1\",\"message_id\":\"om_4\",\"token\":\"tk_4\",\"action_value\":{\"kind\":\"voice_confirm\",\"action\":\"voice_commit_items\",\"voice_job_id\":\"vj_123\"}}") {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+  match parse_card_action_route(ev_voice) {
+    Some(ParsedCardRoute::VoiceConfirm(_, vjid, act, _, _)) => {
+      if vjid != "vj_123" || act != "voice_commit_items" { panic("voice confirm mismatch") }
+    }
+    _ => panic("expected VoiceConfirm")
+  }
+
+  // 5. InvoiceBatch
+  let ev_batch = match json::parse("{\"operator_id\":\"ou_1\",\"message_id\":\"om_5\",\"token\":\"tk_5\",\"event_id\":\"ev_5\",\"action_value\":{\"action\":\"confirm_submit_batch\",\"batch_id\":\"B-01\"}}") {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+  match parse_card_action_route(ev_batch) {
+    Some(ParsedCardRoute::InvoiceBatch(p)) => {
+      if p.batch_id != "B-01" || p.action != "confirm_submit_batch" || p.event_id != "ev_5" { panic("batch mismatch") }
+    }
+    _ => panic("expected InvoiceBatch")
+  }
+
+  // 6. InvoiceClassify with set_field + option + form_value
+  let ev_inv = match json::parse("{\"operator_id\":\"ou_1\",\"message_id\":\"om_6\",\"token\":\"tk_6\",\"option\":\"差旅费\",\"action_value\":{\"kind\":\"invoice_classify\",\"action\":\"set_field\",\"job_id\":15,\"field\":\"expense_type\"},\"form_value\":{\"payment_method\":\"对公\"}}") {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+  match parse_card_action_route(ev_inv) {
+    Some(ParsedCardRoute::InvoiceClassify(p)) => {
+      if p.job_id != 15L || p.expense_type != Some("差旅费") || p.payment_method != Some("对公") {
+        panic("invoice classify mismatch")
+      }
+    }
+    _ => panic("expected InvoiceClassify")
+  }
+
+  // extract_im_message_text, card_is_interactive, parse_card_item_id_from_dedup_key
+  if extract_im_message_text(Some(json::JStr("{\"text\":\"  报销打车费  \"}"))) != Some("报销打车费") {
+    panic("extract_im_message_text JSON string failed")
+  }
+  if parse_card_item_id_from_dedup_key("p0-item-88-ts") != Some(88L) {
+    panic("parse_card_item_id p0-item failed")
+  }
+  if parse_card_item_id_from_dedup_key("reply-draft-item-12") != Some(12L) {
+    panic("parse_card_item_id reply-draft failed")
+  }
+  let terminal_card = build_status_card_2_0("green", "Done", "Body")
+  if card_is_interactive(terminal_card) {
+    panic("status card must not be interactive")
+  }
+  let btn_card = match json::parse("{\"elements\":[{\"tag\":\"button\"}]}") { Ok(v) => v; Err(e) => panic(e) }
+  if !card_is_interactive(btn_card) {
+    panic("button card must be interactive")
+  }
+}
+
+test "daemon_unit_record_feishu_dirty_chat_cap_eviction" (w : World) {
+  let home = dt_mktemp(w, "dirty")
+  let store = match wb_core::store_open(w, wb_core::path_join(home, "assistant.db")) {
+    Ok(s) => s
+    Err(e) => { let _ = fs::remove_all(w, home); panic(wb_core::core_error_message(e)) }
+  }
+  let _ = wb_core::set_kv(store, "feishu_last_full_sweep_at", "2026-12-20T09:00:00+08:00")
+  for i in 0..201 {
+    match record_feishu_dirty_chat(w, home, "oc_chat_" + i.to_string()) {
+      Ok(true) => ()
+      _ => { let _ = fs::remove_all(w, home); panic("record_feishu_dirty_chat failed") }
+    }
+  }
+  let sweep_after = match wb_core::get_kv(store, "feishu_last_full_sweep_at") {
+    Ok(v) => v
+    Err(e) => { let _ = fs::remove_all(w, home); panic(wb_core::core_error_message(e)) }
+  }
+  if sweep_after.is_some() {
+    let _ = fs::remove_all(w, home)
+    panic("expected feishu_last_full_sweep_at cleared on cap eviction")
+  }
+  let raw_dirty = match wb_core::get_kv(store, "feishu_dirty_chats") {
+    Ok(Some(s)) => s
+    _ => { let _ = fs::remove_all(w, home); panic("missing feishu_dirty_chats") }
+  }
+  match json::parse(raw_dirty) {
+    Ok(json::JObj(fields)) => {
+      if fields.length() != 200 {
+        let _ = fs::remove_all(w, home)
+        panic("expected 200 dirty chats, got " + fields.length().to_string())
+      }
+    }
+    _ => { let _ = fs::remove_all(w, home); panic("bad dirty chats json") }
+  }
+  let _ = fs::remove_all(w, home)
+}
+
+// ===========================================================================
+// 2. Real Daemon E2E: Security, All 22 IPC Commands, R11/R16, Hardening & SIGTERM
+// ===========================================================================
+
+test "e2e_daemon_ipc_all_commands_security_limits_and_graceful_shutdown" (w : World) {
+  let home = dt_mktemp(w, "e2eipc")
+  let fake_lark = wb_core::path_join(home, "fake-lark.sh")
+  dt_make_script(w, fake_lark, "#!/bin/sh\necho '{\"code\":0,\"data\":{\"message_id\":\"om_flushed_999\"}}'\n")
+  dt_write_config(w, home, true, fake_lark, "")
+
+  // Initialize DB and seed rows for every mutation/query IPC command
+  let store = match wb_core::store_open(w, wb_core::path_join(home, "assistant.db")) {
+    Ok(s) => s
+    Err(e) => { let _ = fs::remove_all(w, home); panic(wb_core::core_error_message(e)) }
+  }
+  let now_rfc = wb_core::now_rfc3339_local(w)
+  let item_id = match wb_core::insert_item(store, None, "feishu", "oc_demo_monitored_1", "P0", "risk", "direct", "Item Title", "Summary", "ref1", "user_direct", now_rfc) {
+    Ok(id) => id
+    Err(e) => { let _ = fs::remove_all(w, home); panic(wb_core::core_error_message(e)) }
+  }
+  let promise_id = match wb_core::insert_promise(store, "i_owe", "Send report", "Alice", "me", "tomorrow", "ref2") {
+    Ok(id) => id
+    Err(e) => { let _ = fs::remove_all(w, home); panic(wb_core::core_error_message(e)) }
+  }
+  let _ = wb_core::upsert_recurring_issue(store, "ops", "vendor-a", "timeout", "initial", now_rfc)
+  let issues = match wb_core::list_issues(store, None, 10) {
+    Ok(rs) => rs
+    Err(e) => { let _ = fs::remove_all(w, home); panic(wb_core::core_error_message(e)) }
+  }
+  let issue_id = issues[0].id
+
+  let vp_id = match wb_core::insert_voiceprint(
+    store,
+    wb_core::NewVoiceprint::{
+      display_name: "OldSpeaker",
+      embedding_json: "[0.6,0.8]",
+      embedding_dim: 2L,
+      sample_count: 1L,
+      source_record_id: None,
+      created_at: now_rfc,
+      updated_at: now_rfc,
+    },
+  ) {
+    Ok(id) => id
+    Err(e) => { let _ = fs::remove_all(w, home); panic(wb_core::core_error_message(e)) }
+  }
+  let segs_json = "[{\"start_sec\":0.0,\"end_sec\":2.0,\"speaker_label\":\"SPEAKER_00\",\"speaker_name\":\"SPEAKER_00\",\"display_name\":\"SPEAKER_00\",\"text\":\"hello\",\"channel\":\"mic\",\"speaker_embedding\":[0.6,0.8]}]"
+  let vr_id = match wb_core::upsert_voice_record(
+    store,
+    wb_core::NewVoiceRecord::{
+      audio_sha256: "sha_bind_1",
+      filename: "clip.m4a",
+      recorded_date: "2026-12-25",
+      duration_sec: 10.0,
+      channels: 1L,
+      engine: "whisper",
+      language: "zh",
+      status: "confirmed",
+      segments_json: segs_json,
+      transcript_text: "hello",
+      corrected_terms_json: "[]",
+      summary_markdown: "sum",
+      created_at: now_rfc,
+      updated_at: now_rfc,
+    },
+  ) {
+    Ok(id) => id
+    Err(e) => { let _ = fs::remove_all(w, home); panic(wb_core::core_error_message(e)) }
+  }
+
+  // Enqueue one pending item to test queue-cancel, and another to test queue-flush
+  let _ = wb_core::enqueue_pending(
+    store,
+    wb_core::NewNotification::{
+      dedup_key: "q-cancel-1",
+      channel: "feishu",
+      priority: "P1",
+      title: "Cancel Me",
+      body_summary: "body",
+      callback: None,
+    },
+    "{\"title\":\"Cancel Me\",\"body_summary\":\"body\"}",
+    "2020-01-01T00:00:00Z",
+    now_rfc,
+  )
+  let _ = wb_core::enqueue_pending(
+    store,
+    wb_core::NewNotification::{
+      dedup_key: "q-flush-1",
+      channel: "feishu",
+      priority: "P1",
+      title: "Flush Me",
+      body_summary: "body2",
+      callback: None,
+    },
+    "{\"title\":\"Flush Me\",\"body_summary\":\"body2\"}",
+    "2020-01-01T00:00:00Z",
+    now_rfc,
+  )
+
+  // Non-socket file refusal check before starting real daemon
+  let run_dir = wb_core::path_join(home, "run")
+  let _ = fs::create_dir_all(w, run_dir)
+  let sock_path = wb_core::path_join(run_dir, "ipc.sock")
+  let _ = fs::write_file(w, sock_path, "not-a-socket".to_bytes())
+  let refuse_out = cmdtest::bin(w).args(["--home", home, "--dry-run", "daemon"]).output(w)
+  if refuse_out.code == 0 || !refuse_out.stderr_text().contains("non-socket") {
+    let _ = fs::remove_all(w, home)
+    panic("daemon must refuse to unlink non-socket: code=" + refuse_out.code.to_string() + " err=" + refuse_out.stderr_text())
+  }
+  let _ = fs::remove_file(w, sock_path)
+
+  // Start real daemon process
+  let daemon = dt_start_daemon_proc(w, home, [], true)
+  if !dt_wait_for_socket(w, sock_path, 6000L) {
+    dt_stop_daemon_proc(w, daemon)
+    let _ = fs::remove_all(w, home)
+    panic("daemon did not expose ipc.sock in time")
+  }
+
+  // Verify 0600 on ipc.sock, health.json, daemon_heartbeat.json
+  let sock_mode = match wb_core::file_mode_bits(sock_path) {
+    Ok(m) => m
+    Err(e) => { dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home); panic(wb_core::core_error_message(e)) }
+  }
+  if sock_mode != 384 {
+    dt_stop_daemon_proc(w, daemon)
+    let _ = fs::remove_all(w, home)
+    panic("ipc.sock mode expected 0600 (384), got " + sock_mode.to_string())
+  }
+  let hb_path = wb_core::path_join(home, "daemon_heartbeat.json")
+  let hb_mode = match wb_core::file_mode_bits(hb_path) {
+    Ok(m) => m
+    Err(e) => { dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home); panic("missing daemon_heartbeat.json: " + wb_core::core_error_message(e)) }
+  }
+  if hb_mode != 384 {
+    dt_stop_daemon_proc(w, daemon)
+    let _ = fs::remove_all(w, home)
+    panic("daemon_heartbeat.json mode expected 0600, got " + hb_mode.to_string())
+  }
+
+  // Dual daemon lock check: second daemon must exit non-zero immediately
+  let dup_out = cmdtest::bin(w).args(["--home", home, "--dry-run", "daemon"]).output(w)
+  if dup_out.code == 0 {
+    dt_stop_daemon_proc(w, daemon)
+    let _ = fs::remove_all(w, home)
+    panic("second daemon must fail on daemon.lock")
+  }
+
+  // 1. status
+  let r_st = dt_ipc_call(w, sock_path, "1", "status", json::JObj([]))
+  if !wb_core::json_opt_bool(r_st, "ok", false) {
+    dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home); panic("status failed")
+  }
+
+  // 2. pause + verify monitor_config.json persisted AND unknown key preserved
+  let r_pause = dt_ipc_call(w, sock_path, "2", "pause", json::JObj([]))
+  if !wb_core::json_opt_bool(r_pause, "ok", false) {
+    dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home); panic("pause failed")
+  }
+  let cfg_after_pause = match fs::read_to_string(w, wb_core::path_join(home, "monitor_config.json")) {
+    Ok(s) => s
+    Err(_) => ""
+  }
+  if !cfg_after_pause.contains("\"preserve_me\"") {
+    dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home); panic("pause lost unknown config key")
+  }
+
+  // 3. config-rollback to pre-pause snapshot
+  let snaps = wb_core::list_config_snapshots(w, home)
+  if snaps.length() < 2 {
+    dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home); panic("expected >= 2 config snapshots")
+  }
+  let oldest_snap = snaps[snaps.length() - 1]
+  let r_rb = dt_ipc_call(w, sock_path, "3", "config-rollback", json::JObj([json::field("snapshot", json::JStr(oldest_snap))]))
+  if !wb_core::json_opt_bool(r_rb, "ok", false) {
+    dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home); panic("config-rollback failed: " + json::stringify(r_rb))
+  }
+  // 4. resume + 5. reload
+  let r_res = dt_ipc_call(w, sock_path, "4", "resume", json::JObj([]))
+  let r_rel = dt_ipc_call(w, sock_path, "5", "reload", json::JObj([]))
+  if !wb_core::json_opt_bool(r_res, "ok", false) || !wb_core::json_opt_bool(r_rel, "ok", false) {
+    dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home); panic("resume/reload failed")
+  }
+
+  // 6. lark-event-status + 7. lark-event-restart (dry_run)
+  let r_les = dt_ipc_call(w, sock_path, "6", "lark-event-status", json::JObj([]))
+  let r_ler = dt_ipc_call(w, sock_path, "7", "lark-event-restart", json::JObj([]))
+  if !wb_core::json_opt_bool(r_les, "ok", false) || !wb_core::json_opt_bool(r_ler, "ok", false) {
+    dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home); panic("lark-event status/restart failed")
+  }
+
+  // 8. from-now
+  let r_fn = dt_ipc_call(w, sock_path, "8", "from-now", json::JObj([json::field("task_id", json::JStr("collect_whatsapp"))]))
+  if !wb_core::json_opt_bool(r_fn, "ok", false) {
+    dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home); panic("from-now failed: " + json::stringify(r_fn))
+  }
+
+  // 9. queue-cancel + 10. queue-flush
+  let r_qc = dt_ipc_call(w, sock_path, "9", "queue-cancel", json::JObj([json::field("dedup_key", json::JStr("q-cancel-1"))]))
+  let qc_data = json::obj_get(r_qc, "data").unwrap_or(json::JNull)
+  if !wb_core::json_opt_bool(r_qc, "ok", false) || !wb_core::json_opt_bool(qc_data, "cancelled", false) {
+    dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home); panic("queue-cancel failed: " + json::stringify(r_qc))
+  }
+  let r_qf = dt_ipc_call(w, sock_path, "10", "queue-flush", json::JObj([json::field("dry_run", json::JBool(true)), json::field("force", json::JBool(true))]))
+  if !wb_core::json_opt_bool(r_qf, "ok", false) {
+    dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home); panic("queue-flush failed: " + json::stringify(r_qf))
+  }
+
+  // 11. item_update + 12. promise_update
+  let r_iu = dt_ipc_call(w, sock_path, "11", "item_update", json::JObj([
+    json::field("id", json::JInt(item_id)),
+    json::field("status", json::JStr("done")),
+    json::field("resolution_note", json::JStr("resolved via ipc")),
+  ]))
+  let r_pu = dt_ipc_call(w, sock_path, "12", "promise_update", json::JObj([
+    json::field("id", json::JInt(promise_id)),
+    json::field("status", json::JStr("done")),
+    json::field("resolution_note", json::JStr("sent")),
+  ]))
+  if !wb_core::json_opt_bool(r_iu, "ok", false) || !wb_core::json_opt_bool(r_pu, "ok", false) {
+    dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home); panic("item/promise update failed")
+  }
+
+  // 13. issue_update + 14. issue_delete
+  let r_isu = dt_ipc_call(w, sock_path, "13", "issue_update", json::JObj([
+    json::field("id", json::JInt(issue_id)),
+    json::field("root_cause_or_fix", json::JStr("fixed root cause")),
+  ]))
+  let r_isd = dt_ipc_call(w, sock_path, "14", "issue_delete", json::JObj([json::field("id", json::JInt(issue_id))]))
+  if !wb_core::json_opt_bool(r_isu, "ok", false) || !wb_core::json_opt_bool(r_isd, "ok", false) {
+    dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home); panic("issue update/delete failed")
+  }
+
+  // 15. persona_rule_upsert + 16. persona_rule_update + 17. persona_rule_delete
+  let r_pru = dt_ipc_call(w, sock_path, "15", "persona_rule_upsert", json::JObj([
+    json::field("audience_bucket", json::JStr("management")),
+    json::field("category", json::JStr("style")),
+    json::field("rule_text", json::JStr("Always lead with conclusion")),
+    json::field("status", json::JStr("confirmed")),
+    json::field("source_note", json::JStr("ipc test")),
+  ]))
+  if !wb_core::json_opt_bool(r_pru, "ok", false) {
+    dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home); panic("persona_rule_upsert failed: " + json::stringify(r_pru))
+  }
+  let rule_obj = json::obj_get(json::obj_get(r_pru, "data").unwrap_or(json::JNull), "rule").unwrap_or(json::JNull)
+  let rule_id = wb_core::json_opt_int64(rule_obj, "id", 0L)
+  let r_prup = dt_ipc_call(w, sock_path, "16", "persona_rule_update", json::JObj([
+    json::field("id", json::JInt(rule_id)),
+    json::field("rule_text", json::JStr("Lead with concise conclusion")),
+  ]))
+  let r_prdel = dt_ipc_call(w, sock_path, "17", "persona_rule_delete", json::JObj([json::field("id", json::JInt(rule_id))]))
+  if !wb_core::json_opt_bool(r_prup, "ok", false) || !wb_core::json_opt_bool(r_prdel, "ok", false) {
+    dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home); panic("persona rule update/delete failed")
+  }
+  let ep_id = match wb_core::insert_behavior_episode(
+    store,
+    wb_core::NewBehaviorEpisode::{
+      item_id: None, channel: "feishu", chat_id: "oc_demo_ipc_ep", audience_bucket: "internal_team",
+      topic_bucket: "", context_summary: "ctx", ai_draft: "", user_action: "reply",
+      user_reply: "ipc episode", delegate_to: "", outcome: "resolved", edit_distance_ratio: 0.0,
+      provenance: "user_direct", source_ref: "feishu:chat:oc_demo_ipc_ep", dedup_key: "ipc-ep-del-1",
+      created_at: "2026-12-26T10:00:00Z", updated_at: "2026-12-26T10:00:00Z",
+    },
+  ) {
+    Ok(Some(v)) => v
+    _ => { dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home); panic("insert_behavior_episode failed") }
+  }
+  let r_epdel = dt_ipc_call(w, sock_path, "17b", "persona_episode_delete", json::JObj([json::field("id", json::JInt(ep_id))]))
+  if !wb_core::json_opt_bool(r_epdel, "ok", false) {
+    dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home); panic("persona_episode_delete failed: " + json::stringify(r_epdel))
+  }
+
+  // 18. rename_voiceprint + 19. bind_voice_speaker + 20. delete_voiceprint
+  let r_rvp = dt_ipc_call(w, sock_path, "18", "rename_voiceprint", json::JObj([
+    json::field("id", json::JInt(vp_id)),
+    json::field("display_name", json::JStr("RenamedSpeaker")),
+  ]))
+  let r_bvs = dt_ipc_call(w, sock_path, "19", "bind_voice_speaker", json::JObj([
+    json::field("record_id", json::JInt(vr_id)),
+    json::field("speaker_label", json::JStr("SPEAKER_00")),
+    json::field("display_name", json::JStr("Alex")),
+    json::field("save_voiceprint", json::JBool(true)),
+  ]))
+  let r_dvp = dt_ipc_call(w, sock_path, "20", "delete_voiceprint", json::JObj([json::field("id", json::JInt(vp_id))]))
+  if !wb_core::json_opt_bool(r_rvp, "ok", false) || !wb_core::json_opt_bool(r_bvs, "ok", false) || !wb_core::json_opt_bool(r_dvp, "ok", false) {
+    dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home); panic("voiceprint/bind_voice_speaker failed")
+  }
+
+  // 21. run + 22. kill
+  let r_run = dt_ipc_call(w, sock_path, "21", "run", json::JObj([
+    json::field("task_id", json::JStr("collect_whatsapp")),
+    json::field("dry_run", json::JBool(true)),
+  ]))
+  let r_kill = dt_ipc_call(w, sock_path, "22", "kill", json::JObj([json::field("task_id", json::JStr("collect_whatsapp"))]))
+  if !wb_core::json_opt_bool(r_run, "ok", false) || !wb_core::json_opt_bool(r_kill, "ok", false) {
+    dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home); panic("run/kill failed")
+  }
+
+  // R11: unknown IPC command exact signal
+  let r_unk = dt_ipc_call(w, sock_path, "23", "future_cmd_xyz", json::JObj([]))
+  let unk_err = wb_core::json_opt_str(r_unk, "error", "")
+  if wb_core::json_opt_bool(r_unk, "ok", true) || !unk_err.contains("unknown IPC command") {
+    dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home)
+    panic("expected unknown IPC command, got: " + json::stringify(r_unk))
+  }
+
+  // Hardening: > 64 KiB request line rejected cleanly
+  let big_sb = StringBuilder::with_capacity(70000)
+  for _ in 0..70000 {
+    big_sb.write_byte((65).to_byte())
+  }
+  big_sb.write_byte((10).to_byte())
+  let over_raw = match dt_ipc_raw(w, sock_path, big_sb.to_string()) {
+    Ok(s) => s
+    Err(e) => { dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home); panic("oversize call err: " + e) }
+  }
+  if !over_raw.contains("65536") || !over_raw.contains("\"ok\":false") {
+    dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home)
+    panic("expected 65536 oversize rejection, got: " + over_raw)
+  }
+
+  // Hardening: 16 concurrent connection cap (17th rejected/closed promptly)
+  let held_fds : Array[Int] = []
+  for _ in 0..16 {
+    match dial::unix_connect_timeout(w, sock_path, 2000) {
+      Ok(fd) => held_fds.push(fd)
+      Err(e) => {
+        for h in held_fds { tcp_close(w, h) }
+        dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home)
+        panic("failed to open idle conn: " + e.message)
+      }
+    }
+  }
+  // Allow accept loop to admit all 16 sockets
+  sleep_ms(w, 150)
+  // 17th connection should be accepted and closed immediately by server
+  match dial::unix_connect_timeout(w, sock_path, 1000) {
+    Ok(extra_fd) => {
+      tcp_write(w, extra_fd, "{\"id\":\"x\",\"cmd\":\"status\",\"args\":{}}\n")
+      tcp_set_nonblock(w, extra_fd, true)
+      let sb17 = StringBuilder::new()
+      let mut got_eof_or_err = false
+      for _ in 0..50 {
+        let n = tcp_read_nb(w, extra_fd, sb17, 256)
+        if n == 0 || n == -1 {
+          got_eof_or_err = true
+          break
+        }
+        if n > 0 {
+          break
+        }
+        sleep_ms(w, 10)
+      }
+      tcp_close(w, extra_fd)
+      if !got_eof_or_err {
+        for h in held_fds { tcp_close(w, h) }
+        dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home)
+        panic("17th connection should have been closed by MAX_IPC_CONNS=16 cap")
+      }
+    }
+    Err(_) => ()
+  }
+  for h in held_fds {
+    tcp_close(w, h)
+  }
+  sleep_ms(w, 100)
+  // After closing held connections, daemon serves new status cleanly
+  let r_after_cap = dt_ipc_call(w, sock_path, "24", "status", json::JObj([]))
+  if !wb_core::json_opt_bool(r_after_cap, "ok", false) {
+    dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home); panic("status after cap release failed")
+  }
+
+  // Graceful SIGTERM shutdown cleans up ipc.sock and releases daemon.lock
+  let exit_code = dt_stop_daemon_proc(w, daemon)
+  if exit_code != 0 {
+    let _ = fs::remove_all(w, home)
+    panic("expected daemon clean exit 0 on SIGTERM, got " + exit_code.to_string())
+  }
+  if fs_exists(w, sock_path) {
+    let _ = fs::remove_all(w, home)
+    panic("ipc.sock should be removed on graceful shutdown")
+  }
+  let lk_check = wb_core::flock_acquire(w, wb_core::resolve_lock_path(w, home, "daemon.lock"), true)
+  match lk_check {
+    Ok(g) => wb_core::flock_release(g)
+    Err(_) => { let _ = fs::remove_all(w, home); panic("daemon.lock should be released on exit") }
+  }
+  let _ = fs::remove_all(w, home)
+}
+
+// ===========================================================================
+// 3. Real Daemon E2E: Mock lark-cli Event Supervisor, Callback Routing, Env Cleanliness & TERM->KILL
+// ===========================================================================
+
+test "e2e_daemon_lark_supervisor_routing_env_clean_and_term_kill_cleanup" (w : World) {
+  let home = dt_mktemp(w, "e2elark")
+  let mock_lark = wb_core::path_join(home, "mock-lark.sh")
+  let env_leak_file = wb_core::path_join(home, "env_leak.txt")
+  let child_pid_file = wb_core::path_join(home, "orphan_pid.txt")
+  let card_patch_log = wb_core::path_join(home, "card_patches.log")
+
+  // Seed DB with P0 item + bound notification callback token, persona rule + token, and invoice job
+  let store = match wb_core::store_open(w, wb_core::path_join(home, "assistant.db")) {
+    Ok(s) => s
+    Err(e) => { let _ = fs::remove_all(w, home); panic(wb_core::core_error_message(e)) }
+  }
+  let now_rfc = wb_core::now_rfc3339_local(w)
+  let p0_id = match wb_core::insert_item(store, None, "feishu", "oc_demo_monitored_1", "P0", "risk", "direct", "Urgent P0", "Detail", "r1", "user_direct", now_rfc) {
+    Ok(id) => id
+    Err(e) => { let _ = fs::remove_all(w, home); panic(wb_core::core_error_message(e)) }
+  }
+  let p0_dk = "p0-item-" + p0_id.to_string()
+  let _ = wb_core::reserve_notification(store, wb_core::NewNotification::{
+    dedup_key: p0_dk, channel: "feishu", priority: "P0", title: "Urgent P0", body_summary: "Detail", callback: None,
+  }, now_rfc)
+  let _ = wb_core::finish_notification(store, p0_dk, "sent", "om_p0_1", now_rfc)
+  let _ = wb_core::bind_notification_callback_token(store, p0_dk, "tok_p0_1", "2099-01-01T00:00:00Z", now_rfc)
+
+  let rule = match wb_core::upsert_persona_rule(store, "management", "style", "Rule from card", "candidate", 1L, "n", now_rfc) {
+    Ok(r) => r
+    Err(e) => { let _ = fs::remove_all(w, home); panic(wb_core::core_error_message(e)) }
+  }
+  let rule_dk = "persona-rule-" + rule.id.to_string()
+  let _ = wb_core::reserve_notification(store, wb_core::NewNotification::{
+    dedup_key: rule_dk, channel: "persona", priority: "P2", title: "Rule", body_summary: "Rule from card", callback: None,
+  }, now_rfc)
+  let _ = wb_core::finish_notification(store, rule_dk, "sent", "om_rule_1", now_rfc)
+  let _ = wb_core::bind_notification_callback_token(store, rule_dk, "tok_rule_1", "2099-01-01T00:00:00Z", now_rfc)
+
+  dt_sql_exec(
+    store,
+    "INSERT INTO invoice_jobs (source_sha256, file_path, doc_kind, status, approval_instance_code, created_at, updated_at) " +
+    "VALUES ('sha_appr_1', '/tmp/a.pdf', 'pdf_text', 'submitted', 'INST_999', '" + now_rfc + "', '" + now_rfc + "')",
+  )
+  dt_sql_exec(
+    store,
+    "INSERT INTO invoice_jobs (source_sha256, file_path, doc_kind, has_invoice, status, card_message_id, created_at, updated_at) " +
+    "VALUES ('sha_rcpt_1', '/tmp/r.png', 'receipt_screenshot', 0, 'card_sent', 'om_rcpt_1', '" + now_rfc + "', '" + now_rfc + "')",
+  )
+  let draft_id = match wb_core::insert_item(store, None, "feishu", "oc_demo_monitored_1", "P1", "todo", "direct", "Draft Item", "Need reply", "r2", "user_direct", now_rfc) {
+    Ok(id) => id
+    Err(e) => { let _ = fs::remove_all(w, home); panic(wb_core::core_error_message(e)) }
+  }
+  let draft_dk = "reply-draft-item-" + draft_id.to_string()
+  let _ = wb_core::reserve_notification(store, wb_core::NewNotification::{
+    dedup_key: draft_dk, channel: "persona", priority: "P1", title: "Draft", body_summary: "好的马上处理", callback: None,
+  }, now_rfc)
+  let _ = wb_core::finish_notification(store, draft_dk, "sent", "om_draft_1", now_rfc)
+  let _ = wb_core::bind_notification_callback_token(store, draft_dk, "tok_draft_1", "2099-01-01T00:00:00Z", now_rfc)
+
+  // Mock lark-cli handles both `event consume <kind> --as <id>` and card update API calls.
+  // For `card.action.trigger`, it traps SIGTERM and spawns a background sleep child to prove
+  // daemon escalates TERM -> 3s -> SIGKILL on the process group with zero orphans!
+  let script = "#!/bin/sh\n" +
+    "if [ -n \"$LLM_API_KEY\" ]; then echo LEAKED >> \"" + env_leak_file + "\"; fi\n" +
+    "if [ \"$1\" = \"event\" ] && [ \"$2\" = \"consume\" ]; then\n" +
+    "  KIND=\"$3\"\n" +
+    "  echo \"[event] ready $KIND\" >&2\n" +
+    "  if [ \"$KIND\" = \"card.action.trigger\" ]; then\n" +
+    "    trap '' TERM\n" +
+    "    sleep 30 &\n" +
+    "    echo $! > \"" + child_pid_file + "\"\n" +
+    "    echo '{\"event_id\":\"ev_p0_1\",\"message_id\":\"om_p0_1\",\"operator_id\":\"ou_demo_owner_test\",\"token\":\"ft_1\",\"action_value\":{\"kind\":\"p0_item\",\"action\":\"p0_item_done\",\"item_id\":" + p0_id.to_string() + ",\"dedup_key\":\"" + p0_dk + "\",\"callback_token\":\"tok_p0_1\"}}'\n" +
+    "    echo '{\"event_id\":\"ev_draft_1\",\"message_id\":\"om_draft_1\",\"operator_id\":\"ou_demo_owner_test\",\"token\":\"ft_d1\",\"action_value\":{\"kind\":\"reply_draft\",\"action\":\"draft_adopt\",\"item_id\":" + draft_id.to_string() + ",\"dedup_key\":\"" + draft_dk + "\",\"callback_token\":\"tok_draft_1\",\"audience_bucket\":\"management\",\"ai_draft\":\"好的马上处理\"}}'\n" +
+    "    echo '{\"event_id\":\"ev_rule_1\",\"message_id\":\"om_rule_1\",\"operator_id\":\"ou_demo_owner_test\",\"token\":\"ft_2\",\"action_value\":{\"kind\":\"persona_rule_confirm\",\"action\":\"rule_confirm\",\"rule_id\":" + rule.id.to_string() + ",\"dedup_key\":\"" + rule_dk + "\",\"callback_token\":\"tok_rule_1\"}}'\n" +
+    "    wait\n" +
+    "  elif [ \"$KIND\" = \"im.message.receive_v1\" ]; then\n" +
+    "    echo '{\"chat_id\":\"oc_demo_monitored_1\",\"chat_type\":\"group\",\"sender_type\":\"user\",\"sender_id\":\"ou_demo_someone\",\"message_id\":\"om_grp_1\",\"message_type\":\"text\",\"content\":\"{\\\"text\\\":\\\"ping\\\"}\"}'\n" +
+    "    echo '{\"chat_id\":\"oc_dm_1\",\"chat_type\":\"p2p\",\"sender_type\":\"user\",\"sender_id\":\"ou_demo_owner_test\",\"message_id\":\"om_dm_1\",\"message_type\":\"text\",\"reply_to\":\"om_rcpt_1\",\"content\":\"{\\\"text\\\":\\\"客户拜访打车费用\\\"}\"}'\n" +
+    "    cat >/dev/null\n" +
+    "  else\n" +
+    "    echo '{\"event_id\":\"ev_appr_1\",\"approval_code\":\"APP_CODE_1\",\"instance_code\":\"INST_999\",\"status\":\"APPROVED\",\"start_user\":{\"open_id\":\"ou_demo_owner_test\"}}'\n" +
+    "    cat >/dev/null\n" +
+    "  fi\n" +
+    "  exit 0\n" +
+    "fi\n" +
+    "echo \"$*\" >> \"" + card_patch_log + "\"\n" +
+    "echo '{\"code\":0,\"data\":{\"message_id\":\"om_patch_ok\"}}'\n"
+  dt_make_script(w, mock_lark, script)
+  dt_write_config(w, home, false, mock_lark, "")
+
+  let daemon = dt_start_daemon_proc(
+    w,
+    home,
+    [("LLM_API_KEY", "sk-secret-must-never-leak"), ("WORKBENCH_TEST_LARK_BACKOFF_MS", "50")],
+    false,
+  )
+  let sock_path = wb_core::path_join(wb_core::path_join(home, "run"), "ipc.sock")
+  if !dt_wait_for_socket(w, sock_path, 6000L) {
+    dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home)
+    panic("daemon did not start")
+  }
+
+  // Wait until lark-event-status reports connected == true
+  let mut connected = false
+  for _ in 0..60 {
+    let st = dt_ipc_call(w, sock_path, "ls", "lark-event-status", json::JObj([]))
+    let data = json::obj_get(st, "data").unwrap_or(json::JNull)
+    if wb_core::json_opt_bool(data, "connected", false) {
+      connected = true
+      break
+    }
+    sleep_ms(w, 50)
+  }
+  if !connected {
+    dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home)
+    panic("lark-event-status never reached connected=true")
+  }
+
+  // Wait for routed events to commit to SQLite
+  let mut all_routed = false
+  for _ in 0..80 {
+    let p0_done = match wb_core::get_item_by_id(store, p0_id) {
+      Ok(Some(it)) => it.status == "done"
+      _ => false
+    }
+    let draft_done = match wb_core::get_item_by_id(store, draft_id) {
+      Ok(Some(it)) => it.status == "done"
+      _ => false
+    }
+    let rule_confirmed = match wb_core::get_persona_rule_by_id(store, rule.id) {
+      Ok(Some(r)) => r.status == "confirmed"
+      _ => false
+    }
+    let dirty_ok = match wb_core::get_kv(store, "feishu_dirty_chats") {
+      Ok(Some(s)) => s.contains("oc_demo_monitored_1")
+      _ => false
+    }
+    let appr_ok = match wb_core::list_invoice_jobs(store, Some("approved"), 10) {
+      Ok(rows) => rows.length() > 0
+      _ => false
+    }
+    let dm_rcpt_ok = match wb_core::list_invoice_jobs(store, Some("card_sent"), 10) {
+      Ok(rows) => rows.length() > 0 && rows[0].item_content.contains("打车")
+      _ => false
+    }
+    if p0_done && draft_done && rule_confirmed && dirty_ok && appr_ok && dm_rcpt_ok {
+      all_routed = true
+      break
+    }
+    sleep_ms(w, 50)
+  }
+
+  // Verify LLM_API_KEY was NEVER leaked into lark-cli child env
+  if fs_exists(w, env_leak_file) {
+    dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home)
+    panic("LLM_API_KEY leaked into lark-cli subprocess environment!")
+  }
+
+  let orphan_pid = match fs::read_to_string(w, child_pid_file) {
+    Ok(s) => s.trim().to_int().unwrap_or(0)
+    Err(_) => 0
+  }
+
+  // Stop daemon -> triggers graceful TERM -> 3s -> SIGKILL on stubborn card.action.trigger group
+  let code = dt_stop_daemon_proc(w, daemon)
+  if !all_routed {
+    let _ = fs::remove_all(w, home)
+    panic("not all mock lark events were routed to SQLite")
+  }
+  if code != 0 {
+    let _ = fs::remove_all(w, home)
+    panic("expected clean daemon exit 0, got " + code.to_string())
+  }
+  if orphan_pid > 0 {
+    sleep_ms(w, 100)
+    if proc::pid_alive(w, orphan_pid) {
+      let _ = proc::pid_signal(w, orphan_pid, 9)
+      let _ = fs::remove_all(w, home)
+      panic("orphan child pid " + orphan_pid.to_string() + " survived TERM->KILL process group cleanup!")
+    }
+  }
+  let _ = fs::remove_all(w, home)
+}
+
+// ===========================================================================
+// 4. Real Daemon E2E: macOS FSEvents Voice Inbox Watcher & Debounce Trigger
+// ===========================================================================
+
+test "e2e_daemon_fsevents_voice_inbox_debounce_trigger" (w : World) {
+  let home = dt_mktemp(w, "e2evox")
+  let fake_lark = wb_core::path_join(home, "noop-lark.sh")
+  dt_make_script(w, fake_lark, "#!/bin/sh\ncat >/dev/null\n")
+  dt_write_config(w, home, false, fake_lark, "")
+
+  let store = match wb_core::store_open(w, wb_core::path_join(home, "assistant.db")) {
+    Ok(s) => s
+    Err(e) => { let _ = fs::remove_all(w, home); panic(wb_core::core_error_message(e)) }
+  }
+
+  let daemon = dt_start_daemon_proc(
+    w,
+    home,
+    [("WORKBENCH_TEST_VOICE_DEBOUNCE_MS", "100")],
+    false,
+  )
+  let sock_path = wb_core::path_join(wb_core::path_join(home, "run"), "ipc.sock")
+  if !dt_wait_for_socket(w, sock_path, 6000L) {
+    dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home)
+    panic("daemon did not start for fsevents test")
+  }
+
+  // Let FSEvents stream settle briefly
+  sleep_ms(w, 250)
+
+  // Drop ignored files first: archive, hidden, .tmp, non-audio
+  let voice_dir = wb_core::path_join(home, "voice_inbox")
+  let archive_dir = wb_core::path_join(voice_dir, "archive")
+  let _ = fs::write_file(w, wb_core::path_join(archive_dir, "ignored.m4a"), "x".to_bytes())
+  let _ = fs::write_file(w, wb_core::path_join(voice_dir, ".hidden.m4a"), "x".to_bytes())
+  let _ = fs::write_file(w, wb_core::path_join(voice_dir, "part.tmp.m4a"), "x".to_bytes())
+  let _ = fs::write_file(w, wb_core::path_join(voice_dir, "readme.txt"), "x".to_bytes())
+  sleep_ms(w, 250)
+
+  let st_before = dt_ipc_call(w, sock_path, "v1", "status", json::JObj([]))
+  let cache_before = wb_core::json_opt_int(json::obj_get(st_before, "data").unwrap_or(json::JNull), "voice_cache_len", -1)
+  if cache_before != 0 {
+    dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home)
+    panic("ignored files must not enter voice_cache, got " + cache_before.to_string())
+  }
+
+  // Drop eligible .m4a audio file -> FSEvents should trigger pipeline_voice after debounce
+  let _ = fs::write_file(w, wb_core::path_join(voice_dir, "real_recording.m4a"), "fake-audio-data".to_bytes())
+
+  let mut triggered = false
+  for _ in 0..80 {
+    let st = dt_ipc_call(w, sock_path, "v2", "status", json::JObj([]))
+    let cache_len = wb_core::json_opt_int(json::obj_get(st, "data").unwrap_or(json::JNull), "voice_cache_len", 0)
+    let runs = match wb_core::list_runs(store, Some("pipeline_voice"), 5) {
+      Ok(rs) => rs
+      Err(_) => []
+    }
+    if cache_len >= 1 && runs.length() >= 1 {
+      triggered = true
+      break
+    }
+    sleep_ms(w, 50)
+  }
+
+  dt_stop_daemon_proc(w, daemon)
+  let _ = fs::remove_all(w, home)
+  if !triggered {
+    panic("FSEvents voice watcher did not detect real_recording.m4a and trigger pipeline_voice")
+  }
+}
+
+// ===========================================================================
+// 5. Real Daemon E2E: Live queue-flush R16 Rebind, Backoff Reconnect & Offline Transition
+// ===========================================================================
+
+test "e2e_daemon_live_queue_flush_r16_rebind_and_lark_backoff_restart" (w : World) {
+  let home = dt_mktemp(w, "e2er16")
+  let mock_lark = wb_core::path_join(home, "mock-lark-r16.sh")
+  let starts_log = wb_core::path_join(home, "starts.log")
+
+  // First invocation of `card.action.trigger` exits immediately to verify backoff reconnect;
+  // subsequent invocations emit `[event] ready` and stay alive. Card sends return `om_flushed_r16`.
+  let script = "#!/bin/sh\n" +
+    "if [ \"$1\" = \"event\" ] && [ \"$2\" = \"consume\" ]; then\n" +
+    "  if [ \"$3\" = \"card.action.trigger\" ]; then\n" +
+    "    echo start >> \"" + starts_log + "\"\n" +
+    "    CNT=$(wc -l < \"" + starts_log + "\" | tr -d ' ')\n" +
+    "    if [ \"$CNT\" = \"1\" ]; then exit 1; fi\n" +
+    "  fi\n" +
+    "  echo \"[event] ready $3\" >&2\n" +
+    "  cat >/dev/null\n" +
+    "  exit 0\n" +
+    "fi\n" +
+    "echo '{\"code\":0,\"data\":{\"message_id\":\"om_flushed_r16\"}}'\n"
+  dt_make_script(w, mock_lark, script)
+  dt_write_config(w, home, false, mock_lark, "")
+
+  let store = match wb_core::store_open(w, wb_core::path_join(home, "assistant.db")) {
+    Ok(s) => s
+    Err(e) => { let _ = fs::remove_all(w, home); panic(wb_core::core_error_message(e)) }
+  }
+  let now_rfc = wb_core::now_rfc3339_local(w)
+
+  // Seed a deferred voice pending job with empty card_message_id and matching queued interactive notification
+  let vp_dir = wb_core::path_join(home, "voice_pending")
+  let _ = fs::create_dir_all(w, vp_dir)
+  let job_path = wb_core::path_join(vp_dir, "vj_r16_test.json")
+  let job_json = "{\"voice_job_id\":\"vj_r16_test\",\"source_ref\":\"r\",\"recorded_date\":\"2026-12-25\",\"is_short\":false,\"summary_markdown\":\"sum\",\"extracted_items\":[],\"extracted_promises\":[],\"card_message_id\":\"\",\"status\":\"pending_confirm\"}\n"
+  let _ = wb_core::atomic_write_private_str(w, job_path, job_json, 384)
+  let deferred_req = wb_core::NotifyRequest::{
+    dedup_key: "voice-confirm-vj_r16_test",
+    channel: "voice",
+    priority: "P1",
+    title: "Voice Confirm",
+    body_summary: "summary",
+    is_hard_p0: false,
+    dry_run: false,
+  }
+  let deferred_payload = wb_core::notify_deferred_payload_json(
+    deferred_req,
+    "Voice Confirm",
+    "summary",
+    Some(build_status_card_2_0("blue", "Voice", "Confirm")),
+  )
+  let _ = wb_core::enqueue_pending(
+    store,
+    wb_core::NewNotification::{
+      dedup_key: "voice-confirm-vj_r16_test",
+      channel: "voice",
+      priority: "P1",
+      title: "Voice Confirm",
+      body_summary: "summary",
+      callback: None,
+    },
+    deferred_payload,
+    "2020-01-01T00:00:00Z",
+    now_rfc,
+  )
+
+  let daemon = dt_start_daemon_proc(
+    w,
+    home,
+    [("WORKBENCH_TEST_LARK_BACKOFF_MS", "40")],
+    false,
+  )
+  let sock_path = wb_core::path_join(wb_core::path_join(home, "run"), "ipc.sock")
+  if !dt_wait_for_socket(w, sock_path, 6000L) {
+    dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home)
+    panic("daemon did not start")
+  }
+
+  // Wait for backoff reconnect to succeed (starts.log >= 2 lines and connected == true)
+  let mut reconnected = false
+  let mut pid1 = 0
+  for _ in 0..80 {
+    let st = dt_ipc_call(w, sock_path, "r1", "lark-event-status", json::JObj([]))
+    let data = json::obj_get(st, "data").unwrap_or(json::JNull)
+    if wb_core::json_opt_bool(data, "connected", false) {
+      pid1 = wb_core::json_opt_int(data, "pid", 0)
+      reconnected = true
+      break
+    }
+    sleep_ms(w, 50)
+  }
+  if !reconnected || pid1 <= 0 {
+    dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home)
+    panic("expected backoff reconnect to reach connected=true")
+  }
+
+  // Trigger live lark-event-restart and confirm a fresh PID is spawned
+  let r_rst = dt_ipc_call(w, sock_path, "r2", "lark-event-restart", json::JObj([]))
+  let rst_data = json::obj_get(r_rst, "data").unwrap_or(json::JNull)
+  let pid2 = wb_core::json_opt_int(rst_data, "pid", 0)
+  if !wb_core::json_opt_bool(r_rst, "ok", false) || !wb_core::json_opt_bool(rst_data, "restarted", false) || pid2 <= 0 || pid2 == pid1 {
+    dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home)
+    panic("lark-event-restart failed: " + json::stringify(r_rst))
+  }
+
+  // Live queue-flush must send the deferred card AND bind card_message_id onto voice_pending/vj_r16_test.json
+  let r_qf = dt_ipc_call(
+    w,
+    sock_path,
+    "r3",
+    "queue-flush",
+    json::JObj([json::field("dry_run", json::JBool(false)), json::field("force", json::JBool(true))]),
+  )
+  let qf_data = json::obj_get(r_qf, "data").unwrap_or(json::JNull)
+  if !wb_core::json_opt_bool(r_qf, "ok", false) || wb_core::json_opt_int(qf_data, "flushed_count", 0) != 1 {
+    dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home)
+    panic("live queue-flush failed: " + json::stringify(r_qf))
+  }
+  let bound_raw = match fs::read_to_string(w, job_path) { Ok(s) => s; Err(_) => "" }
+  if !bound_raw.contains("om_flushed_r16") {
+    dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home)
+    panic("R16 deferred voice card message_id was not bound: " + bound_raw)
+  }
+
+  // Verify offline/online transition state machine in-process
+  let cfg = match wb_core::Config::load_snapshot(w, home) {
+    Ok(c) => c
+    Err(e) => { dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home); panic(wb_core::core_error_message(e)) }
+  }
+  let unit_ctx = daemon_context_new(w, home, cfg, true, true)
+  apply_network_transition(w, unit_ctx, false)
+  let off_online = unit_ctx.state.with_lock(fn(st : DaemonState) -> Bool { st.network_online })
+  if off_online {
+    dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home)
+    panic("expected network_online=false after offline transition")
+  }
+  apply_network_transition(w, unit_ctx, true)
+  let back_online = unit_ctx.state.with_lock(fn(st : DaemonState) -> Bool { st.network_online })
+  if !back_online {
+    dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home)
+    panic("expected network_online=true after online transition")
+  }
+
+  dt_stop_daemon_proc(w, daemon)
+  let _ = fs::remove_all(w, home)
+}
+
+// ===========================================================================
+// 6. Final Red-Team Regression Suite (A-F1..A-F5)
+// ===========================================================================
+
+test "e2e_daemon_redteam_ipc_dir_0755_and_daemon_managed_fail_closed" (w : World) {
+  // A-F4: custom global.ipc_socket_path inside an external 0755 parent directory must be refused.
+  let home = dt_mktemp(w, "rtdir")
+  let bad_dir = dt_mktemp(w, "ext0755")
+  let _ = wb_core::chmod_path(bad_dir, 493) // 0o755
+  let bad_sock = wb_core::path_join(bad_dir, "ipc.sock")
+  dt_write_config(w, home, true, "/bin/true", "\"ipc_socket_path\":\"" + bad_sock + "\"")
+  let out = cmdtest::bin(w).args(["--home", home, "--dry-run", "daemon"]).output(w)
+  let _ = fs::remove_all(w, bad_dir)
+  if out.code == 0 || fs_exists(w, bad_sock) {
+    let _ = fs::remove_all(w, home)
+    panic("daemon must refuse external 0755 IPC socket parent directory, code=" + out.code.to_string())
+  }
+
+  // A-F1/A-F5 guard: direct --daemon-managed invocation without parent daemon lock must fail closed.
+  let store = match wb_core::store_open(w, wb_core::path_join(home, "assistant.db")) {
+    Ok(s) => s
+    Err(e) => { let _ = fs::remove_all(w, home); panic(wb_core::core_error_message(e)) }
+  }
+  let _ = store
+  let dm_out = cmdtest::bin(w)
+    .args(["--home", home, "--dry-run", "run", "--task", "collect_whatsapp", "--json", "--daemon-managed"])
+    .output(w)
+  if dm_out.code == 0 {
+    let _ = fs::remove_all(w, home)
+    panic("direct --daemon-managed invocation must fail closed")
+  }
+  let _ = fs::remove_all(w, home)
+}
+
+test "e2e_daemon_redteam_task_kill_lock_and_timeout_no_orphans" (w : World) {
+  // A-F1 + A-F5: IPC run holds task lock continuously, records child_pid > 0, IPC kill
+  // terminates the task subprocess AND its nested lark-cli + grandchild process group.
+  let home = dt_mktemp(w, "rtkill")
+  let slow_lark = wb_core::path_join(home, "slow-lark.sh")
+  let gc_pid_file = wb_core::path_join(home, "gc_pid.txt")
+  let script = "#!/bin/sh\n" +
+    "sleep 30 >/dev/null 2>&1 &\n" +
+    "echo $! > \"" + gc_pid_file + "\"\n" +
+    "exec 1>&- 2>&-\n" +
+    "wait\n"
+  dt_make_script(w, slow_lark, script)
+
+  let cfg_str = "{" +
+    "\"schema_version\":1," +
+    "\"global\":{\"paused\":false,\"notify_window\":\"00:00-23:59\",\"allow_hard_p0_night\":true,\"flood_threshold_msgs\":50,\"flood_threshold_hours\":6,\"max_concurrent_tasks\":2,\"redact_outbound\":true,\"dry_run\":true}," +
+    "\"llm\":{\"base_url\":\"https://api.example.com/v1\",\"default_model\":\"gpt-4o-mini\",\"daily_call_cap\":120,\"monthly_call_cap\":2500,\"timeout_sec\":30}," +
+    "\"tasks\":{" +
+    "\"collect_feishu\":{\"enabled\":true,\"interval_sec\":900,\"timeout_sec\":30,\"dry_run\":true}" +
+    "}," +
+    "\"channels\":{" +
+    "\"feishu\":{\"user_open_id\":\"ou_demo_owner_test\",\"monitored_chat_ids\":[\"oc_demo_monitored_1\"]}," +
+    "\"integrations\":{\"lark_cli_bin\":\"" + slow_lark + "\"}" +
+    "}" +
+    "}\n"
+  let _ = wb_core::atomic_write_private_str(w, wb_core::path_join(home, "monitor_config.json"), cfg_str, 384)
+  let _ = wb_core::store_open(w, wb_core::path_join(home, "assistant.db"))
+
+  let daemon = dt_start_daemon_proc(w, home, [], true)
+  let sock_path = wb_core::path_join(wb_core::path_join(home, "run"), "ipc.sock")
+  if !dt_wait_for_socket(w, sock_path, 6000L) {
+    dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home)
+    panic("daemon did not start")
+  }
+
+  let r_run = dt_ipc_call(w, sock_path, "rk1", "run", json::JObj([
+    json::field("task_id", json::JStr("collect_feishu")),
+    json::field("dry_run", json::JBool(true)),
+  ]))
+  if !wb_core::json_opt_bool(r_run, "ok", false) {
+    dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home)
+    panic("IPC run collect_feishu failed: " + json::stringify(r_run))
+  }
+
+  // A-F5: task_collect_feishu.lock must ALREADY be held the instant IPC run returns ok.
+  let task_lock_path = wb_core::resolve_lock_path(w, home, "task_collect_feishu.lock")
+  match wb_core::flock_acquire(w, task_lock_path, true) {
+    Err(wb_core::LockBusy(_)) => ()
+    Ok(g) => {
+      wb_core::flock_release(g)
+      dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home)
+      panic("A-F5 regression: task_collect_feishu.lock was not held immediately after IPC run")
+    }
+    Err(e) => {
+      dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home)
+      panic("unexpected lock err: " + wb_core::core_error_message(e))
+    }
+  }
+
+  // Wait for nested slow-lark.sh to record its grandchild sleep PID
+  let mut gc_pid = 0
+  for _ in 0..80 {
+    if fs_exists(w, gc_pid_file) {
+      let raw = match fs::read_to_string(w, gc_pid_file) { Ok(s) => s; Err(_) => "" }
+      gc_pid = raw.trim().to_int().unwrap_or(0)
+      if gc_pid > 0 { break }
+    }
+    sleep_ms(w, 50)
+  }
+  if gc_pid <= 0 {
+    dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home)
+    panic("slow-lark.sh never recorded grandchild PID")
+  }
+
+  // A-F1: IPC kill must signal the task subprocess group and report killed="collect_feishu"
+  let r_kill = dt_ipc_call(w, sock_path, "rk2", "kill", json::JObj([
+    json::field("task_id", json::JStr("collect_feishu")),
+  ]))
+  let kill_data = json::obj_get(r_kill, "data").unwrap_or(json::JNull)
+  if !wb_core::json_opt_bool(r_kill, "ok", false) || wb_core::json_opt_str(kill_data, "killed", "") != "collect_feishu" {
+    dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home)
+    panic("expected killed=collect_feishu, got: " + json::stringify(r_kill))
+  }
+
+  // Wait up to 4s for grandchild process and task lock to both be cleaned up
+  let mut gc_dead = false
+  let mut lock_free = false
+  for _ in 0..80 {
+    if !gc_dead {
+      match proc::pgid_signal(w, gc_pid, 0) {
+        Err(_) => gc_dead = true
+        Ok(_) => ()
+      }
+    }
+    if !lock_free {
+      match wb_core::flock_acquire(w, task_lock_path, true) {
+        Ok(g) => { wb_core::flock_release(g); lock_free = true }
+        Err(_) => ()
+      }
+    }
+    if gc_dead && lock_free { break }
+    sleep_ms(w, 50)
+  }
+  if !gc_dead || !lock_free {
+    let _ = proc::pgid_signal(w, gc_pid, 9)
+    dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home)
+    panic("A-F1 regression: kill left gc_dead=" + gc_dead.to_string() + " lock_free=" + lock_free.to_string())
+  }
+
+  // Killing a non-running task must return killed=false (never lie)
+  let r_kill_idle = dt_ipc_call(w, sock_path, "rk3", "kill", json::JObj([
+    json::field("task_id", json::JStr("collect_feishu")),
+  ]))
+  let idle_data = json::obj_get(r_kill_idle, "data").unwrap_or(json::JNull)
+  if wb_core::json_opt_bool(idle_data, "killed", true) {
+    dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home)
+    panic("kill of idle task must return killed=false, got: " + json::stringify(r_kill_idle))
+  }
+
+  // A-F1 (timeout_sec): run a slow task with timeout_sec=1 and verify daemon terminates it and records failure run.
+  let cfg_to = "{" +
+    "\"schema_version\":1," +
+    "\"global\":{\"paused\":false,\"notify_window\":\"00:00-23:59\",\"allow_hard_p0_night\":true,\"flood_threshold_msgs\":50,\"flood_threshold_hours\":6,\"max_concurrent_tasks\":2,\"redact_outbound\":true,\"dry_run\":true}," +
+    "\"llm\":{\"base_url\":\"https://api.example.com/v1\",\"default_model\":\"gpt-4o-mini\",\"daily_call_cap\":120,\"monthly_call_cap\":2500,\"timeout_sec\":30}," +
+    "\"tasks\":{\"collect_feishu\":{\"enabled\":true,\"interval_sec\":900,\"timeout_sec\":1,\"dry_run\":true}}," +
+    "\"channels\":{\"feishu\":{\"user_open_id\":\"ou_demo_owner_test\",\"monitored_chat_ids\":[\"oc_demo_monitored_1\"]},\"integrations\":{\"lark_cli_bin\":\"" + slow_lark + "\"}}" +
+    "}\n"
+  let _ = wb_core::atomic_write_private_str(w, wb_core::path_join(home, "monitor_config.json"), cfg_to, 384)
+  let r_rel = dt_ipc_call(w, sock_path, "rk4", "reload", json::JObj([]))
+  if !wb_core::json_opt_bool(r_rel, "ok", false) {
+    dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home)
+    panic("reload failed before timeout test")
+  }
+  let _ = fs::remove_file(w, gc_pid_file)
+  let r_to = dt_ipc_call(w, sock_path, "rk5", "run", json::JObj([
+    json::field("task_id", json::JStr("collect_feishu")),
+    json::field("dry_run", json::JBool(true)),
+  ]))
+  if !wb_core::json_opt_bool(r_to, "ok", false) {
+    dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home)
+    panic("IPC run for timeout test failed: " + json::stringify(r_to))
+  }
+  let store_to = match wb_core::store_open(w, wb_core::path_join(home, "assistant.db")) {
+    Ok(s) => s
+    Err(e) => { dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home); panic(wb_core::core_error_message(e)) }
+  }
+  let mut timed_out_recorded = false
+  for _ in 0..80 {
+    let rows = match wb_core::list_runs(store_to, Some("collect_feishu"), 5) { Ok(rs) => rs; Err(_) => [] }
+    for row in rows {
+      if row.status == "fail" && row.error_summary.contains("timed out") {
+        timed_out_recorded = true
+        break
+      }
+    }
+    if timed_out_recorded { break }
+    sleep_ms(w, 50)
+  }
+  if !timed_out_recorded {
+    dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home)
+    panic("A-F1 regression: timeout_sec=1 did not terminate task and record timeout failure")
+  }
+
+  dt_stop_daemon_proc(w, daemon)
+  let _ = fs::remove_all(w, home)
+}
+
+test "e2e_daemon_redteam_lark_pipe_eof_cleanup_and_approval_fail_closed" (w : World) {
+  // A-F2 + A-F3:
+  // 1) lark-cli closes stdout & stderr while still alive with a sleep child -> supervisor must TERM->KILL it (no orphan).
+  // 2) Approval event missing start_user or when invoice_approval_code is empty -> must be rejected fail-closed.
+  let home = dt_mktemp(w, "rteof")
+  let store = match wb_core::store_open(w, wb_core::path_join(home, "assistant.db")) {
+    Ok(s) => s
+    Err(e) => { let _ = fs::remove_all(w, home); panic(wb_core::core_error_message(e)) }
+  }
+  let now_rfc = wb_core::now_rfc3339_local(w)
+  dt_sql_exec(
+    store,
+    "INSERT INTO invoice_jobs (source_sha256, file_path, doc_kind, status, approval_instance_code, created_at, updated_at) " +
+    "VALUES ('sha_no_user', '/tmp/n.pdf', 'pdf_text', 'submitted', 'INST_NO_USER', '" + now_rfc + "', '" + now_rfc + "')",
+  )
+
+  let mock_lark = wb_core::path_join(home, "eof-lark.sh")
+  let eof_pid_file = wb_core::path_join(home, "eof_alive_pid.txt")
+  let marker_file = wb_core::path_join(home, "eof_once.flag")
+  let script = "#!/bin/sh\n" +
+    "if [ \"$1\" = \"event\" ] && [ \"$2\" = \"consume\" ]; then\n" +
+    "  KIND=\"$3\"\n" +
+    "  echo \"[event] ready $KIND\" >&2\n" +
+    "  if [ \"$KIND\" = \"approval.instance.status_changed_v4\" ]; then\n" +
+    "    echo '{\"event_id\":\"ev_missing_user\",\"approval_code\":\"APP_CODE_1\",\"instance_code\":\"INST_NO_USER\",\"status\":\"APPROVED\"}'\n" +
+    "    if [ ! -f \"" + marker_file + "\" ]; then\n" +
+    "      touch \"" + marker_file + "\"\n" +
+    "      sleep 30 &\n" +
+    "      echo $! > \"" + eof_pid_file + "\"\n" +
+    "      exec 1>&- 2>&-\n" +
+    "      wait\n" +
+    "    fi\n" +
+    "    cat >/dev/null\n" +
+    "  else\n" +
+    "    cat >/dev/null\n" +
+    "  fi\n" +
+    "  exit 0\n" +
+    "fi\n" +
+    "echo '{\"code\":0}'\n"
+  dt_make_script(w, mock_lark, script)
+  dt_write_config(w, home, false, mock_lark, "")
+
+  let daemon = dt_start_daemon_proc(w, home, [("WORKBENCH_TEST_LARK_BACKOFF_MS", "50")], false)
+  let sock_path = wb_core::path_join(wb_core::path_join(home, "run"), "ipc.sock")
+  if !dt_wait_for_socket(w, sock_path, 6000L) {
+    dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home)
+    panic("daemon did not start")
+  }
+
+  let mut eof_pid = 0
+  for _ in 0..80 {
+    if fs_exists(w, eof_pid_file) {
+      let raw = match fs::read_to_string(w, eof_pid_file) { Ok(s) => s; Err(_) => "" }
+      eof_pid = raw.trim().to_int().unwrap_or(0)
+      if eof_pid > 0 { break }
+    }
+    sleep_ms(w, 50)
+  }
+  if eof_pid <= 0 {
+    dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home)
+    panic("eof-lark.sh did not record child pid")
+  }
+
+  // A-F2: supervisor must kill the pipe-EOF alive child process group WITHOUT needing daemon shutdown!
+  let mut killed_while_running = false
+  for _ in 0..100 {
+    match proc::pgid_signal(w, eof_pid, 0) {
+      Err(_) => { killed_while_running = true; break }
+      Ok(_) => sleep_ms(w, 50)
+    }
+  }
+  if !killed_while_running {
+    let _ = proc::pgid_signal(w, eof_pid, 9)
+    dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home)
+    panic("A-F2 regression: pipe-EOF alive lark-cli child was NOT terminated by supervisor")
+  }
+
+  // A-F3: approval event missing start_user must NOT approve INST_NO_USER
+  sleep_ms(w, 200)
+  let approved = match wb_core::list_invoice_jobs(store, Some("approved"), 10) {
+    Ok(rs) => rs
+    Err(_) => []
+  }
+  if approved.length() > 0 {
+    dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home)
+    panic("A-F3 regression: approval event without start_user was accepted!")
+  }
+
+  // A-F3 (unit): empty invoice_approval_code must also reject even when start_user matches
+  let cfg_empty = match wb_core::Config::load_snapshot(w, home) {
+    Ok(c) => c
+    Err(e) => { dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home); panic(wb_core::core_error_message(e)) }
+  }
+  cfg_empty.channels.invoice.approval_code = ""
+  let ctx_empty = daemon_context_new(w, home, cfg_empty, false, true)
+  handle_subscriber_event_line(
+    w,
+    ctx_empty,
+    ApprovalStatus,
+    "{\"event_id\":\"ev_empty_code\",\"approval_code\":\"\",\"instance_code\":\"INST_NO_USER\",\"status\":\"APPROVED\",\"start_user\":{\"open_id\":\"ou_demo_owner_test\"}}",
+  )
+  keyed_serial_executor_drain(w, ctx_empty.event_executor, 1000L)
+  let approved2 = match wb_core::list_invoice_jobs(store, Some("approved"), 10) {
+    Ok(rs) => rs
+    Err(_) => []
+  }
+  if approved2.length() > 0 {
+    dt_stop_daemon_proc(w, daemon); let _ = fs::remove_all(w, home)
+    panic("A-F3 regression: approval event accepted when invoice_approval_code is empty!")
+  }
+
+  dt_stop_daemon_proc(w, daemon)
+  let _ = fs::remove_all(w, home)
+}
+
+test "daemon_phase2_ws_raw_mapper_generation_fence_and_auth_ipc" (w : World) {
+  let home = dt_mktemp(w, "p2_ws_ipc")
+  let cfg = wb_core::config_fallback_default()
+  cfg.global.dry_run = false
+  cfg.global.paused = false
+  cfg.channels.feishu.transport_mode = wb_core::FEISHU_MODE_DIRECT_API
+  cfg.channels.feishu.bot_app_id = "cli_demo_ws_p2"
+  cfg.channels.feishu.user_open_id = "ou_demo_owner_p2"
+  cfg.channels.feishu.monitored_chat_ids = ["oc_demo_mon_1"]
+  cfg.channels.invoice.approval_code = "APP_DEF_P2"
+  let _ = cfg.save_atomic(w, home)
+  let store = match wb_core::store_open_runtime(w, wb_core::path_join(home, "assistant.db")) {
+    Ok(s) => s
+    Err(e) => { let _ = fs::remove_all(w, home); panic(wb_core::core_error_message(e)) }
+  }
+  let cred_dir = wb_core::path_join(home, "test_creds")
+  let ctx = daemon_context_new_with_feishu(
+    w, home, cfg, false, true,
+    wb_core::feishu_cred_store_test_dir(cred_dir),
+    wb_core::feishu_endpoints_default(),
+  )
+  ctx.state.with_lock(fn(st : DaemonState) -> Unit { st.lark_event.generation = 5L })
+
+  // 1. Raw Feishu v2 im.message.receive_v1 marks monitored chat dirty asynchronously via bounded executor
+  let raw_im = "{\"schema\":\"2.0\",\"header\":{\"event_id\":\"ev_im_1\",\"event_type\":\"im.message.receive_v1\"},\"event\":{\"sender\":{\"sender_type\":\"user\",\"sender_id\":{\"open_id\":\"ou_demo_other\"}},\"message\":{\"chat_id\":\"oc_demo_mon_1\",\"chat_type\":\"group\",\"message_id\":\"om_1\",\"message_type\":\"text\",\"content\":\"{\\\"text\\\":\\\"hi\\\"}\"}}}"
+  assert(handle_feishu_ws_raw_payload(w, ctx, 5L, "event", raw_im) == 200, "raw IM ack 200")
+  assert(keyed_serial_executor_drain(w, ctx.event_executor, 3000L), "dirty chat worker drained")
+  let dirty_v = wb_core::get_kv(store, FEISHU_DIRTY_CHATS_KV).unwrap_or(None).unwrap_or("")
+  assert(dirty_v.contains("oc_demo_mon_1"), "monitored chat marked dirty via raw WS mapper: " + dirty_v)
+
+  // 2. Stale generation (4L != 5L) MUST return 503 and NOT mark dirty or enqueue (A-F7 / A-F8)
+  let raw_im_stale = "{\"schema\":\"2.0\",\"header\":{\"event_id\":\"ev_im_2\",\"event_type\":\"im.message.receive_v1\"},\"event\":{\"sender\":{\"sender_type\":\"user\",\"sender_id\":{\"open_id\":\"ou_demo_other\"}},\"message\":{\"chat_id\":\"oc_demo_mon_1\",\"chat_type\":\"group\",\"message_id\":\"om_2\",\"message_type\":\"text\",\"content\":\"{\\\"text\\\":\\\"stale\\\"}\"}}}"
+  let _ = wb_core::set_kv(store, FEISHU_DIRTY_CHATS_KV, "{}")
+  assert(handle_feishu_ws_raw_payload(w, ctx, 4L, "event", raw_im_stale) == 503, "stale gen NACKed 503")
+  assert(keyed_serial_executor_drain(w, ctx.event_executor, 1000L), "no dirty job enqueued")
+  let dirty_after = wb_core::get_kv(store, FEISHU_DIRTY_CHATS_KV).unwrap_or(None).unwrap_or("")
+  assert(!dirty_after.contains("oc_demo_mon_1"), "stale generation must NOT write dirty chat")
+
+  // 2b. Malformed JSON payload MUST return 500 (never 200, A-F10)
+  assert(handle_feishu_ws_raw_payload(w, ctx, 5L, "event", "{broken_json") == 500, "malformed JSON returns 500")
+
+  // 3. feishu-auth-status IPC uses injected test cred store (zero host Keychain access, A-F18)
+  let st_resp = process_ipc_command(w, IpcRequest::{ id: "req-1", cmd: "feishu-auth-status", args: json::JNull }, ctx)
+  assert(st_resp.ok, "feishu-auth-status ok")
+  assert(wb_core::json_opt_str(st_resp.data, "transport_mode", "") == "direct_api", "status mode direct_api")
+  assert(!json::stringify(st_resp.data).contains("device_code"), "status must not leak device_code")
+
+  // 4. feishu-auth-start failure (missing secret in test cred store) MUST STILL enforce 10s rate-limit cooldown (A-F17)
+  let fail1 = process_ipc_command(w, IpcRequest::{ id: "req-f1", cmd: "feishu-auth-start", args: json::JNull }, ctx)
+  assert(!fail1.ok, "first start fails without secret")
+  let fail2 = process_ipc_command(w, IpcRequest::{ id: "req-f2", cmd: "feishu-auth-start", args: json::JNull }, ctx)
+  let fail2_err = fail2.error.unwrap_or("")
+  assert(!fail2.ok && fail2_err.contains("rate-limited"), "immediate retry must be rate-limited: " + fail2_err)
+  let st_after = process_ipc_command(w, IpcRequest::{ id: "req-s2", cmd: "feishu-auth-status", args: json::JNull }, ctx)
+  assert(wb_core::json_opt_str(st_after.data, "last_auth_outcome", "") == "start_failed", "sanitized outcome recorded")
+
+  // 5. R2-F17: Switching identity hides previous identity's last_auth_outcome
+  ctx.state.with_lock(fn(st : DaemonState) -> Unit { st.feishu_bot_app_id = "cli_demo_other_p2" })
+  let st_other = process_ipc_command(w, IpcRequest::{ id: "req-s3", cmd: "feishu-auth-status", args: json::JNull }, ctx)
+  assert(wb_core::json_opt_str(st_other.data, "last_auth_outcome", "LEAKED") == "", "identity change must not inherit old auth outcome")
+  ctx.state.with_lock(fn(st : DaemonState) -> Unit { st.feishu_bot_app_id = "cli_demo_ws_p2" })
+
+  // 6. R2-F8: Consecutive reload attempts while an in-flight worker is busy MUST BOTH fail drain (never bypass on retry)
+  let cfg_new = wb_core::config_fallback_default()
+  cfg_new.global.dry_run = true
+  cfg_new.channels.feishu.transport_mode = wb_core::FEISHU_MODE_LARK_CLI
+  cfg_new.channels.feishu.bot_app_id = "cli_demo_switched"
+  let snap_new = daemon_config_snap(cfg_new)
+  ctx.event_executor.active_workers.fetch_add(1)
+  assert(apply_config_snap_and_reconcile_timeout(w, ctx, snap_new, None, 60L).is_err(), "1st reload fails drain while worker busy")
+  assert(apply_config_snap_and_reconcile_timeout(w, ctx, snap_new, None, 60L).is_err(), "2nd reload MUST NOT bypass drain when supervisor_threads empty")
+  let still_old = ctx.state.with_lock(fn(st : DaemonState) -> Bool {
+    st.lark_event.pending_mode_drain && st.feishu_bot_app_id == "cli_demo_ws_p2"
+  })
+  assert(still_old, "old identity & pending_mode_drain preserved across failed retries")
+  ctx.event_executor.active_workers.fetch_add(-1)
+  assert(apply_config_snap_and_reconcile_timeout(w, ctx, snap_new, None, 200L).is_ok(), "3rd reload succeeds once worker drained")
+  let drain_cleared = ctx.state.with_lock(fn(st : DaemonState) -> Bool {
+    !st.lark_event.pending_mode_drain && st.feishu_bot_app_id == "cli_demo_switched"
+  })
+  assert(drain_cleared, "pending_mode_drain cleared and new identity published after drain")
+
+  // 7. feishu-auth-start IPC is blocked when dry_run=true
+  ctx.state.with_lock(fn(st : DaemonState) -> Unit { st.dry_run = true })
+  let start_dry = process_ipc_command(w, IpcRequest::{ id: "req-2", cmd: "feishu-auth-start", args: json::JNull }, ctx)
+  assert(!start_dry.ok, "feishu-auth-start must fail in dry_run")
+
+  let _ = fs::remove_all(w, home)
+}

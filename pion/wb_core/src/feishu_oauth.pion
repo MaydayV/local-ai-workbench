@@ -1,0 +1,1565 @@
+///| Feishu Direct API OAuth 2.0 (RFC 8628 Device Flow) + Keychain single-owner credential store
+///| + Bot tenant_access_token cache + flock double-checked three-state refresh_token rotation
+///| (Plan Red-Team F1, F3, F4, F5).
+
+import "crypto"
+import "fs"
+import "json"
+
+pub let FEISHU_DEFAULT_USER_SCOPES : String = "offline_access im:chat:readonly im:message:readonly mail:user_mailbox.message:readonly mail:user_mailbox.message.address:read mail:user_mailbox.message.subject:read mail:user_mailbox.message.body:read calendar:calendar:readonly task:task:read approval:approval:readonly"
+
+let FEISHU_TENANT_CACHE : Mutex[Map[String, (String, Int64)]] = Mutex::new(Map::new())
+
+pub struct FeishuUserOAuthRecord {
+  pub version : Int64
+  pub app_id : String
+  pub user_open_id : String
+  pub tenant_key : String
+  pub access_token : String
+  pub refresh_token : String
+  pub expires_at_epoch : Int64
+  pub refresh_expires_at_epoch : Int64
+  pub scopes : String
+  pub updated_at : String
+}
+
+pub fn feishu_user_oauth_to_json(r : FeishuUserOAuthRecord) -> json::JsonValue {
+  json::JObj([
+    json::field("version", json::JInt(r.version)),
+    json::field("app_id", json::JStr(r.app_id)),
+    json::field("user_open_id", json::JStr(r.user_open_id)),
+    json::field("tenant_key", json::JStr(r.tenant_key)),
+    json::field("access_token", json::JStr(r.access_token)),
+    json::field("refresh_token", json::JStr(r.refresh_token)),
+    json::field("expires_at_epoch", json::JInt(r.expires_at_epoch)),
+    json::field("refresh_expires_at_epoch", json::JInt(r.refresh_expires_at_epoch)),
+    json::field("scope", json::JStr(r.scopes)),
+    json::field("updated_at", json::JStr(r.updated_at)),
+  ])
+}
+
+pub fn feishu_user_oauth_from_json(v : json::JsonValue) -> Result[FeishuUserOAuthRecord, CoreError] {
+  match v {
+    json::JObj(_) => ()
+    _ => return Err(Json("feishu_user_oauth record must be a JSON object"))
+  }
+  let access = json_opt_str(v, "access_token", "").trim()
+  let app_id = json_opt_str(v, "app_id", "").trim()
+  let uid = json_opt_str(v, "user_open_id", "").trim()
+  if access.length() == 0 {
+    return Err(Json("feishu_user_oauth record missing access_token"))
+  }
+  if app_id.length() == 0 || uid.length() == 0 {
+    return Err(Json("feishu_user_oauth record missing app_id or user_open_id"))
+  }
+  Ok(FeishuUserOAuthRecord::{
+    version: json_opt_int64(v, "version", 1L),
+    app_id: app_id,
+    user_open_id: uid,
+    tenant_key: json_opt_str(v, "tenant_key", ""),
+    access_token: access,
+    refresh_token: json_opt_str(v, "refresh_token", "").trim(),
+    expires_at_epoch: json_opt_int64(v, "expires_at_epoch", 0L),
+    refresh_expires_at_epoch: json_opt_int64(v, "refresh_expires_at_epoch", 0L),
+    scopes: json_opt_str(v, "scope", ""),
+    updated_at: json_opt_str(v, "updated_at", ""),
+  })
+}
+
+/// Injectable credential storage (production = macOS Keychain; tests = isolated 0600 directory).
+pub struct FeishuCredStore {
+  /// Empty => macOS Keychain (`KEYCHAIN_SERVICE`); non-empty => test-only private dir.
+  pub test_dir : String
+}
+
+pub fn feishu_cred_store_keychain() -> FeishuCredStore {
+  FeishuCredStore::{ test_dir: "" }
+}
+
+pub fn feishu_cred_store_test_dir(dir : String) -> FeishuCredStore {
+  FeishuCredStore::{ test_dir: dir }
+}
+
+fn feishu_cred_get(w : World, cs : FeishuCredStore, account : String) -> Result[Option[String], CoreError] {
+  if cs.test_dir.length() == 0 {
+    return keychain_get_account(w, account)
+  }
+  let path = path_join(cs.test_dir, account + ".sec")
+  match fs::read_to_string(w, path) {
+    Ok(s) => {
+      let t = s.trim()
+      if t.length() == 0 { Ok(None) } else { Ok(Some(t)) }
+    }
+    Err(_) => Ok(None)
+  }
+}
+
+fn feishu_cred_set(w : World, cs : FeishuCredStore, account : String, value : String) -> Result[Unit, CoreError] {
+  if cs.test_dir.length() == 0 {
+    return keychain_set_account(w, account, value)
+  }
+  let _ = ensure_private_dir(w, cs.test_dir)?
+  let path = path_join(cs.test_dir, account + ".sec")
+  let _ = atomic_write_private_str(w, path, value, 384)?
+  Ok(())
+}
+
+fn feishu_cred_delete(w : World, cs : FeishuCredStore, account : String) -> Result[Unit, CoreError] {
+  if cs.test_dir.length() == 0 {
+    return keychain_delete_account(w, account)
+  }
+  let path = path_join(cs.test_dir, account + ".sec")
+  let _ = fs::remove_file(w, path)
+  Ok(())
+}
+
+pub fn feishu_set_app_secret_in(w : World, cs : FeishuCredStore, app_id : String, secret : String) -> Result[Unit, CoreError] {
+  let id = app_id.trim()
+  let sec = secret.trim()
+  if id.length() == 0 { return Err(InvalidInput("feishu bot_app_id must not be empty")) }
+  if sec.length() == 0 { return Err(InvalidInput("feishu app_secret must not be empty")) }
+  feishu_cred_set(w, cs, feishu_app_secret_account(id), sec)
+}
+
+pub fn feishu_get_app_secret_in(w : World, cs : FeishuCredStore, app_id : String) -> Result[String, CoreError] {
+  let id = app_id.trim()
+  if id.length() == 0 { return Err(ConfigInvalid("channels.feishu.bot_app_id is empty")) }
+  match feishu_cred_get(w, cs, feishu_app_secret_account(id))? {
+    Some(sec) => Ok(sec)
+    None => Err(Keychain("missing Feishu App Secret in Keychain for app_id '" + id + "' (run: assistant-core feishu-auth --set-secret-stdin)"))
+  }
+}
+
+pub fn feishu_delete_app_secret_in(w : World, cs : FeishuCredStore, app_id : String) -> Result[Unit, CoreError] {
+  let id = app_id.trim()
+  if id.length() == 0 { return Ok(()) }
+  feishu_cred_delete(w, cs, feishu_app_secret_account(id))
+}
+
+pub fn feishu_set_app_secret(w : World, app_id : String, secret : String) -> Result[Unit, CoreError] {
+  feishu_set_app_secret_in(w, feishu_cred_store_keychain(), app_id, secret)
+}
+
+pub fn feishu_get_app_secret(w : World, app_id : String) -> Result[String, CoreError] {
+  feishu_get_app_secret_in(w, feishu_cred_store_keychain(), app_id)
+}
+
+pub fn feishu_check_app_secret_in(w : World, cs : FeishuCredStore, app_id : String) -> Result[Bool, CoreError] {
+  if app_id.trim().length() == 0 { return Ok(false) }
+  match feishu_cred_get(w, cs, feishu_app_secret_account(app_id)) {
+    Ok(Some(_)) => Ok(true)
+    Ok(None) => Ok(false)
+    Err(e) => Err(e)
+  }
+}
+
+pub fn feishu_has_app_secret_in(w : World, cs : FeishuCredStore, app_id : String) -> Bool {
+  match feishu_check_app_secret_in(w, cs, app_id) {
+    Ok(v) => v
+    Err(_) => false
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Bot tenant_access_token in-memory cache (F1)
+// ---------------------------------------------------------------------------
+
+pub fn feishu_invalidate_tenant_token(app_id : String) -> Unit {
+  let id = app_id.trim()
+  FEISHU_TENANT_CACHE.with_lock(fn(m : Map[String, (String, Int64)]) -> Unit {
+    m.remove(id)
+  })
+}
+
+pub fn feishu_get_tenant_access_token_ex(
+  w : World,
+  endpoints : FeishuEndpoints,
+  cs : FeishuCredStore,
+  app_id : String,
+) -> Result[String, CoreError] {
+  let id = app_id.trim()
+  if id.length() == 0 {
+    return Err(ConfigInvalid("channels.feishu.bot_app_id is empty"))
+  }
+  let now_sec = clock_now_ms(w) / 1000L
+  let cache_key = endpoints.open_base + "|" + id
+  let cached : Option[String] = FEISHU_TENANT_CACHE.with_lock(fn(m : Map[String, (String, Int64)]) -> Option[String] {
+    match m.get(cache_key) {
+      Some((tok, exp)) => if exp > now_sec { Some(tok) } else { None }
+      None => None
+    }
+  })
+  match cached {
+    Some(tok) => return Ok(tok)
+    None => ()
+  }
+
+  let secret = feishu_get_app_secret_in(w, cs, id)?
+  let body = json::stringify(json::JObj([
+    json::field("app_id", json::JStr(id)),
+    json::field("app_secret", json::JStr(secret)),
+  ]))
+  let resp = match feishu_http_exchange(w, FeishuHttpRequest::{
+    method: "POST",
+    base_url: endpoints.open_base,
+    path: "/open-apis/auth/v3/tenant_access_token/internal",
+    query: [],
+    headers: [("Content-Type", "application/json; charset=utf-8")],
+    body: body.to_bytes(),
+    timeout_ms: 15000,
+    max_body_bytes: 65536,
+    allow_loopback_test: endpoints.allow_loopback_test,
+  }) {
+    Ok(r) => r
+    Err(e) => return Err(Io("feishu tenant_access_token request failed: " + redact(e.message).text))
+  }
+  let parsed = match feishu_parse_json_envelope(resp) {
+    Ok(v) => v
+    Err((_, code, msg)) => {
+      return Err(Io("feishu tenant_access_token error (code=" + code.to_string() + "): " + msg))
+    }
+  }
+  let tok = json_opt_str(parsed, "tenant_access_token", "").trim()
+  let expire_sec = json_opt_int64(parsed, "expire", 7200L)
+  if tok.length() == 0 {
+    return Err(Io("feishu tenant_access_token response missing token"))
+  }
+  // Cap proactive refresh lead to min(600s, expire/4) so short TTLs never trigger refresh loops (F1).
+  let quarter = if expire_sec > 4L { expire_sec / 4L } else { 0L }
+  let lead = if quarter < 600L { quarter } else { 600L }
+  let valid_until = now_sec + (if expire_sec > lead { expire_sec - lead } else { 1L })
+  FEISHU_TENANT_CACHE.with_lock(fn(m : Map[String, (String, Int64)]) -> Unit {
+    m.set(cache_key, (tok, valid_until))
+  })
+  Ok(tok)
+}
+
+// ---------------------------------------------------------------------------
+// OAuth three-state refresh marker (`run/feishu_oauth_state_<hash>.json`, F3)
+// ---------------------------------------------------------------------------
+
+struct FeishuRefreshState {
+  inflight_version : Int64
+  uncertain : Bool
+  uncertain_reason : String
+  expired : Bool
+  expired_reason : String
+  updated_at : String
+}
+
+fn feishu_refresh_state_path(assistant_home : String, app_id : String, user_open_id : String) -> String {
+  let key = assistant_home.trim() + "|" + app_id.trim() + "|" + user_open_id.trim()
+  let h = crypto::sha256_hex(key.to_bytes()).slice(0, 16)
+  path_join(path_join(assistant_home, "run"), "feishu_oauth_state_" + h + ".json")
+}
+
+fn feishu_read_refresh_state(w : World, path : String) -> Result[Option[FeishuRefreshState], String] {
+  match fs::try_lstat(w, path) {
+    Ok(None) => return Ok(None)
+    Ok(Some(_)) => ()
+    Err(e) => return Err("failed to stat refresh state file: " + e.message)
+  }
+  let raw = match fs::read_to_string(w, path) {
+    Ok(s) => s
+    Err(e) => return Err("failed to read refresh state file: " + e.message)
+  }
+  match json::parse(raw) {
+    Ok(v) => match v {
+      json::JObj(_) => {
+        // F1: Strictly validate required fields (positive int inflight_version + bool uncertain/expired).
+        let ver = match json::obj_get(v, "inflight_version") {
+          Some(json::JInt(n)) => if n > 0L { n } else { return Err("corrupt refresh state JSON: non-positive inflight_version") }
+          _ => return Err("corrupt refresh state JSON: missing integer inflight_version")
+        }
+        let unc = match json::obj_get(v, "uncertain") {
+          Some(json::JBool(b)) => b
+          _ => return Err("corrupt refresh state JSON: missing boolean uncertain")
+        }
+        let exp = match json::obj_get(v, "expired") {
+          Some(json::JBool(b)) => b
+          _ => return Err("corrupt refresh state JSON: missing boolean expired")
+        }
+        Ok(Some(FeishuRefreshState::{
+          inflight_version: ver,
+          uncertain: unc,
+          uncertain_reason: json_opt_str(v, "uncertain_reason", ""),
+          expired: exp,
+          expired_reason: json_opt_str(v, "expired_reason", ""),
+          updated_at: json_opt_str(v, "updated_at", ""),
+        }))
+      }
+      _ => Err("corrupt refresh state JSON: expected object")
+    }
+    Err(e) => Err("corrupt refresh state JSON: " + e)
+  }
+}
+
+fn feishu_write_refresh_state(w : World, path : String, st : FeishuRefreshState) -> Result[Unit, CoreError] {
+  let j = json::JObj([
+    json::field("inflight_version", json::JInt(st.inflight_version)),
+    json::field("uncertain", json::JBool(st.uncertain)),
+    json::field("uncertain_reason", json::JStr(st.uncertain_reason)),
+    json::field("expired", json::JBool(st.expired)),
+    json::field("expired_reason", json::JStr(st.expired_reason)),
+    json::field("updated_at", json::JStr(st.updated_at)),
+  ])
+  // F1: Only Ok(true) confirms durable persistence (including parent dir fsync).
+  let durable = atomic_write_private_str(w, path, json::stringify(j) + "\n", 384)?
+  if !durable {
+    return Err(Io("refresh state persistence unconfirmed (parent directory fsync failed)"))
+  }
+  Ok(())
+}
+
+fn feishu_device_session_path(assistant_home : String, app_id : String, user_open_id : String) -> String {
+  let key = assistant_home.trim() + "|" + app_id.trim() + "|" + user_open_id.trim()
+  let h = crypto::sha256_hex(key.to_bytes()).slice(0, 16)
+  path_join(path_join(assistant_home, "run"), "feishu_device_auth_" + h + ".json")
+}
+
+pub struct FeishuPendingDeviceSession {
+  pub session_id : String
+  pub device_code : String
+  pub user_code : String
+  pub verification_uri_complete : String
+  pub interval : Int
+  pub expires_at_epoch : Int64
+  pub next_poll_at_epoch : Int64
+}
+
+fn feishu_read_device_session_unlocked(w : World, path : String) -> Result[FeishuPendingDeviceSession, CoreError] {
+  match fs::try_lstat(w, path) {
+    Ok(None) => return Err(NotFound("no pending Feishu device auth session (run 'assistant-core feishu-auth --no-wait' first)"))
+    Ok(Some(m)) => if m.kind != fs::FileKind::File { return Err(InvalidInput("device auth session path is not a regular file")) }
+    Err(e) => return Err(Io("failed to stat device auth session: " + e.message))
+  }
+  let raw = match fs::read_to_string(w, path) {
+    Ok(s) => s
+    Err(e) => return Err(Io("failed to read device auth session: " + e.message))
+  }
+  let v = match json::parse(raw) {
+    Ok(j) => j
+    Err(e) => return Err(CorruptState("corrupt device auth session JSON: " + e))
+  }
+  let sid = json_opt_str(v, "session_id", "").trim()
+  let dc = json_opt_str(v, "device_code", "").trim()
+  let exp = json_opt_int64(v, "expires_at_epoch", 0L)
+  let iv = json_opt_int(v, "interval", 5)
+  let np = json_opt_int64(v, "next_poll_at_epoch", 0L)
+  if sid.length() == 0 || dc.length() == 0 || exp <= 0L {
+    return Err(CorruptState("incomplete device auth session file"))
+  }
+  Ok(FeishuPendingDeviceSession::{
+    session_id: sid,
+    device_code: dc,
+    user_code: json_opt_str(v, "user_code", ""),
+    verification_uri_complete: json_opt_str(v, "verification_uri_complete", ""),
+    interval: if iv < 1 { 5 } else { iv },
+    expires_at_epoch: exp,
+    next_poll_at_epoch: np,
+  })
+}
+
+fn feishu_write_device_session_unlocked(w : World, path : String, s : FeishuPendingDeviceSession) -> Result[Unit, CoreError] {
+  let j = json::JObj([
+    json::field("session_id", json::JStr(s.session_id)),
+    json::field("device_code", json::JStr(s.device_code)),
+    json::field("user_code", json::JStr(s.user_code)),
+    json::field("verification_uri_complete", json::JStr(s.verification_uri_complete)),
+    json::field("interval", json::JInt(s.interval.to_int64())),
+    json::field("expires_at_epoch", json::JInt(s.expires_at_epoch)),
+    json::field("next_poll_at_epoch", json::JInt(s.next_poll_at_epoch)),
+    json::field("updated_at", json::JStr(now_rfc3339_local(w))),
+  ])
+  let _ = atomic_write_private_str(w, path, json::stringify(j) + "\n", 384)?
+  Ok(())
+}
+
+pub fn feishu_save_device_session_ex(
+  w : World,
+  assistant_home : String,
+  app_id : String,
+  user_open_id : String,
+  ch : FeishuDeviceAuthChallenge,
+) -> Result[String, CoreError] {
+  let lock_path = resolve_lock_path(w, assistant_home, feishu_oauth_lock_name(assistant_home, app_id, user_open_id))
+  let lk = flock_acquire(w, lock_path, false)?
+  let now_ms = clock_now_ms(w)
+  let now_sec = now_ms / 1000L
+  let exp_at = now_sec + (if ch.expires_in > 0 { ch.expires_in.to_int64() } else { 240L })
+  let interval = if ch.interval > 0 { ch.interval } else { 5 }
+  let sid = crypto::sha256_hex((now_ms.to_string() + "|" + ch.device_code + "|" + app_id).to_bytes()).slice(0, 24)
+  let path = feishu_device_session_path(assistant_home, app_id, user_open_id)
+  let res = feishu_write_device_session_unlocked(w, path, FeishuPendingDeviceSession::{
+    session_id: sid,
+    device_code: ch.device_code,
+    user_code: ch.user_code,
+    verification_uri_complete: ch.verification_uri_complete,
+    interval: interval,
+    expires_at_epoch: exp_at,
+    next_poll_at_epoch: now_sec + interval.to_int64(),
+  })
+  flock_release(lk)
+  res?
+  Ok(sid)
+}
+
+pub fn feishu_load_device_session_ex(
+  w : World,
+  assistant_home : String,
+  app_id : String,
+  user_open_id : String,
+) -> Result[FeishuPendingDeviceSession, CoreError] {
+  let lock_path = resolve_lock_path(w, assistant_home, feishu_oauth_lock_name(assistant_home, app_id, user_open_id))
+  let lk = flock_acquire(w, lock_path, false)?
+  let path = feishu_device_session_path(assistant_home, app_id, user_open_id)
+  let res = feishu_read_device_session_unlocked(w, path)
+  flock_release(lk)
+  res
+}
+
+/// F13c: Persists updated polling interval & earliest next poll timestamp for matching session generation.
+pub fn feishu_update_device_session_poll_ex(
+  w : World,
+  assistant_home : String,
+  app_id : String,
+  user_open_id : String,
+  session_id : String,
+  new_interval : Int,
+) -> Result[Unit, CoreError] {
+  let lock_path = resolve_lock_path(w, assistant_home, feishu_oauth_lock_name(assistant_home, app_id, user_open_id))
+  let lk = flock_acquire(w, lock_path, false)?
+  let path = feishu_device_session_path(assistant_home, app_id, user_open_id)
+  let res : Result[Unit, CoreError] = match feishu_read_device_session_unlocked(w, path) {
+    Ok(cur) => {
+      if cur.session_id == session_id {
+        let now_sec = clock_now_ms(w) / 1000L
+        let iv = if new_interval < 1 { 5 } else { new_interval }
+        feishu_write_device_session_unlocked(w, path, FeishuPendingDeviceSession::{
+          ..cur,
+          interval: iv,
+          next_poll_at_epoch: now_sec + iv.to_int64(),
+        })
+      } else {
+        Ok(())
+      }
+    }
+    Err(_) => Ok(())
+  }
+  flock_release(lk)
+  res
+}
+
+/// F13a: Removes device auth session file ONLY if its session_id matches (never deletes a newer session).
+pub fn feishu_clear_device_session_if_match_ex(
+  w : World,
+  assistant_home : String,
+  app_id : String,
+  user_open_id : String,
+  expected_session_id : String,
+) -> Result[Unit, CoreError] {
+  let lock_path = resolve_lock_path(w, assistant_home, feishu_oauth_lock_name(assistant_home, app_id, user_open_id))
+  let lk = flock_acquire(w, lock_path, false)?
+  let path = feishu_device_session_path(assistant_home, app_id, user_open_id)
+  let res : Result[Unit, CoreError] = match feishu_read_device_session_unlocked(w, path) {
+    Ok(cur) => {
+      if expected_session_id.length() == 0 || cur.session_id == expected_session_id {
+        match fs::remove_file(w, path) {
+          Ok(_) => Ok(())
+          Err(e) => Err(Io("failed to remove device auth session: " + e.message))
+        }
+      } else {
+        Ok(())
+      }
+    }
+    Err(NotFound(_)) => Ok(())
+    Err(_) => {
+      if expected_session_id.length() == 0 {
+        let _ = fs::remove_file(w, path)
+      }
+      Ok(())
+    }
+  }
+  flock_release(lk)
+  res
+}
+
+/// Shared single-source-of-truth helper for whether user-identity Feishu OAuth is required (F11).
+pub fn feishu_config_requires_user_identity(cfg : Config) -> Bool {
+  for task in ["collect_feishu", "pipeline_invoice", "pipeline_voice"] {
+    match cfg.tasks.get(task) {
+      None => return true
+      Some(tc) => {
+        if tc.enabled {
+          return true
+        }
+      }
+    }
+  }
+  false
+}
+
+// ---------------------------------------------------------------------------
+// RFC 8628 Device Flow (F1, F5)
+// ---------------------------------------------------------------------------
+
+pub struct FeishuDeviceAuthChallenge {
+  pub device_code : String
+  pub user_code : String
+  pub verification_uri : String
+  pub verification_uri_complete : String
+  pub expires_in : Int
+  pub interval : Int
+}
+
+pub enum FeishuDevicePollResult {
+  DeviceAuthPending
+  DeviceAuthSlowDown(Int)
+  DeviceAuthDenied(String)
+  DeviceAuthExpired(String)
+  DeviceAuthAuthorized(String, String, Int64, Int64, String)
+}
+
+fn feishu_ensure_offline_scope(scopes : String) -> String {
+  let t = scopes.trim()
+  let base = if t.length() == 0 { FEISHU_DEFAULT_USER_SCOPES } else { t }
+  let parts = base.split(" ")
+  let mut has_offline = false
+  let clean : Array[String] = []
+  for p in parts {
+    let s = p.trim()
+    if s.length() > 0 {
+      if s == "offline_access" { has_offline = true }
+      if !clean.contains(s) { clean.push(s) }
+    }
+  }
+  if !has_offline {
+    clean.push("offline_access")
+  }
+  clean.join(" ")
+}
+
+pub fn feishu_is_trusted_verification_uri(raw : String, allow_loopback : Bool) -> Bool {
+  let u = raw.trim()
+  if u.length() == 0 { return false }
+  let lower = ascii_lower(u)
+  let rest = if lower.starts_with("https://") {
+    u.slice(8, u.length())
+  } else if allow_loopback && lower.starts_with("http://") {
+    u.slice(7, u.length())
+  } else {
+    return false
+  }
+  let mut auth_end = rest.length()
+  for i in 0..rest.length() {
+    let ch = rest[i]
+    if ch == 47 || ch == 63 || ch == 35 { // '/', '?', '#'
+      auth_end = i
+      break
+    }
+  }
+  let authority = rest.slice(0, auth_end)
+  if authority.length() == 0 || authority.contains("@") {
+    return false
+  }
+  let host_raw = match authority.index_of(":") {
+    idx if idx >= 0 => authority.slice(0, idx)
+    _ => authority
+  }
+  let host = ascii_lower(host_raw)
+  if host == "accounts.feishu.cn" || host == "accounts.larksuite.com" {
+    return true
+  }
+  allow_loopback && (host == "127.0.0.1" || host == "localhost")
+}
+
+/// Step 1 of RFC 8628 Device Flow: POST accounts.feishu.cn/oauth/v1/device_authorization
+/// with Basic auth `base64(app_id:app_secret)` + form `client_id` & `scope` (F1).
+pub fn feishu_device_auth_start_ex(
+  w : World,
+  endpoints : FeishuEndpoints,
+  cs : FeishuCredStore,
+  app_id : String,
+  scopes : String,
+) -> Result[FeishuDeviceAuthChallenge, CoreError] {
+  let id = app_id.trim()
+  if id.length() == 0 { return Err(ConfigInvalid("channels.feishu.bot_app_id is empty")) }
+  let secret = feishu_get_app_secret_in(w, cs, id)?
+  let basic = "Basic " + feishu_base64_encode((id + ":" + secret).to_bytes())
+  let form = feishu_form_encode([
+    ("client_id", id),
+    ("scope", feishu_ensure_offline_scope(scopes)),
+  ])
+  let resp = match feishu_http_exchange(w, FeishuHttpRequest::{
+    method: "POST",
+    base_url: endpoints.accounts_base,
+    path: "/oauth/v1/device_authorization",
+    query: [],
+    headers: [
+      ("Authorization", basic),
+      ("Content-Type", "application/x-www-form-urlencoded"),
+    ],
+    body: form.to_bytes(),
+    timeout_ms: 15000,
+    max_body_bytes: 65536,
+    allow_loopback_test: endpoints.allow_loopback_test,
+  }) {
+    Ok(r) => r
+    Err(e) => return Err(Io("device_authorization failed: " + redact(e.message).text))
+  }
+  let parsed = match json::parse(resp.body_text) {
+    Ok(v) => v
+    Err(e) => return Err(Io("invalid device_authorization JSON (HTTP " + resp.status.to_string() + "): " + e))
+  }
+  let err_str = json_opt_str(parsed, "error", "")
+  if resp.status < 200 || resp.status >= 300 || err_str.length() > 0 {
+    let desc = json_opt_str(parsed, "error_description", err_str)
+    return Err(Io("device_authorization rejected (HTTP " + resp.status.to_string() + "): " + redact(desc).text))
+  }
+  let dc = json_opt_str(parsed, "device_code", "").trim()
+  let uc = json_opt_str(parsed, "user_code", "").trim()
+  let uri = json_opt_str(parsed, "verification_uri", "").trim()
+  let uric = json_opt_str(parsed, "verification_uri_complete", "").trim()
+  if dc.length() == 0 || (uri.length() == 0 && uric.length() == 0) {
+    return Err(Io("device_authorization response missing device_code or verification_uri"))
+  }
+  let final_uric = if uric.length() > 0 { uric } else { uri }
+  let final_uri = if uri.length() > 0 { uri } else { uric }
+  if !feishu_is_trusted_verification_uri(final_uri, endpoints.allow_loopback_test) ||
+    !feishu_is_trusted_verification_uri(final_uric, endpoints.allow_loopback_test) {
+    return Err(Io("device_authorization returned untrusted verification_uri host"))
+  }
+  let exp = json_opt_int(parsed, "expires_in", 240)
+  let iv = json_opt_int(parsed, "interval", 5)
+  // F13c: Preserve server's positive expires_in verbatim (never extend short lifetimes).
+  Ok(FeishuDeviceAuthChallenge::{
+    device_code: dc,
+    user_code: uc,
+    verification_uri: final_uri,
+    verification_uri_complete: final_uric,
+    expires_in: if exp > 0 { exp } else { 240 },
+    interval: if iv < 1 { 5 } else { iv },
+  })
+}
+
+/// Step 2 of Device Flow: POST accounts.feishu.cn/oauth/v3/token with form client_id/client_secret
+/// (NO Basic auth header — avoids Feishu 20070 dual-auth error, F1).
+pub fn feishu_device_auth_poll_once_ex(
+  w : World,
+  endpoints : FeishuEndpoints,
+  cs : FeishuCredStore,
+  app_id : String,
+  device_code : String,
+) -> Result[FeishuDevicePollResult, CoreError] {
+  let id = app_id.trim()
+  let secret = feishu_get_app_secret_in(w, cs, id)?
+  let form = feishu_form_encode([
+    ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+    ("device_code", device_code.trim()),
+    ("client_id", id),
+    ("client_secret", secret),
+  ])
+  let resp = match feishu_http_exchange(w, FeishuHttpRequest::{
+    method: "POST",
+    base_url: endpoints.accounts_base,
+    path: "/oauth/v3/token",
+    query: [],
+    headers: [("Content-Type", "application/x-www-form-urlencoded")],
+    body: form.to_bytes(),
+    timeout_ms: 15000,
+    max_body_bytes: 65536,
+    allow_loopback_test: endpoints.allow_loopback_test,
+  }) {
+    Ok(r) => r
+    Err(e) => return Err(Io("device token poll failed: " + redact(e.message).text))
+  }
+  let parsed = match json::parse(resp.body_text) {
+    Ok(v) => v
+    Err(e) => return Err(Io("invalid token poll JSON (HTTP " + resp.status.to_string() + "): " + e))
+  }
+  let err_str = ascii_lower(json_opt_str(parsed, "error", "").trim())
+  let desc = json_opt_str(parsed, "error_description", err_str)
+  if err_str == "authorization_pending" {
+    return Ok(DeviceAuthPending)
+  }
+  if err_str == "slow_down" {
+    return Ok(DeviceAuthSlowDown(5))
+  }
+  if err_str == "access_denied" {
+    return Ok(DeviceAuthDenied(redact(desc).text))
+  }
+  if err_str == "expired_token" {
+    return Ok(DeviceAuthExpired(redact(desc).text))
+  }
+  let code = json_opt_int64(parsed, "code", 0L)
+  if resp.status < 200 || resp.status >= 300 || err_str.length() > 0 || code != 0L {
+    return Err(Io("device token poll rejected (HTTP " + resp.status.to_string() + ", code=" + code.to_string() + "): " + redact(desc).text))
+  }
+  let access = json_opt_str(parsed, "access_token", "").trim()
+  let refresh = json_opt_str(parsed, "refresh_token", "").trim()
+  let exp = json_opt_int64(parsed, "expires_in", 7200L)
+  let rexp = json_opt_int64(parsed, "refresh_token_expires_in", 0L)
+  let sc = json_opt_str(parsed, "scope", "")
+  if access.length() == 0 {
+    return Err(Io("device token response missing access_token"))
+  }
+  Ok(DeviceAuthAuthorized(access, refresh, exp, rexp, sc))
+}
+
+/// Fetches verified identity `(open_id, tenant_key)` for a freshly issued user_access_token (F5).
+pub fn feishu_fetch_user_info_ex(
+  w : World,
+  endpoints : FeishuEndpoints,
+  user_access_token : String,
+) -> Result[(String, String), CoreError] {
+  let resp = match feishu_http_exchange(w, FeishuHttpRequest::{
+    method: "GET",
+    base_url: endpoints.open_base,
+    path: "/open-apis/authen/v1/user_info",
+    query: [],
+    headers: [("Authorization", "Bearer " + user_access_token)],
+    body: Bytes::new(0),
+    timeout_ms: 15000,
+    max_body_bytes: 65536,
+    allow_loopback_test: endpoints.allow_loopback_test,
+  }) {
+    Ok(r) => r
+    Err(e) => return Err(Io("user_info verification failed: " + redact(e.message).text))
+  }
+  let parsed = match feishu_parse_json_envelope(resp) {
+    Ok(v) => v
+    Err((_, code, msg)) => return Err(Io("user_info rejected (code=" + code.to_string() + "): " + msg))
+  }
+  let data = match json::obj_get(parsed, "data") {
+    Some(d) => d
+    None => return Err(Io("user_info missing data object"))
+  }
+  let open_id = json_opt_str(data, "open_id", "").trim()
+  let tenant_key = json_opt_str(data, "tenant_key", "").trim()
+  if open_id.length() == 0 {
+    return Err(Io("user_info missing open_id"))
+  }
+  Ok((open_id, tenant_key))
+}
+
+/// Commits a freshly authorized user OAuth token after verifying `open_id == expected_user_open_id`,
+/// optionally checking `expected_session_id` under the OAuth lock so concurrent `--logout` or a newer
+/// `--no-wait` session invalidates stale `--resume` commits (F1, F3, F5, F13a).
+pub fn feishu_commit_authorized_oauth_for_session_ex(
+  w : World,
+  endpoints : FeishuEndpoints,
+  cs : FeishuCredStore,
+  assistant_home : String,
+  app_id : String,
+  expected_user_open_id : String,
+  access_token : String,
+  refresh_token : String,
+  expires_in : Int64,
+  refresh_expires_in : Int64,
+  scopes : String,
+  expected_session_id : String,
+) -> Result[FeishuUserOAuthRecord, CoreError] {
+  let expected_uid = expected_user_open_id.trim()
+  if expected_uid.length() == 0 {
+    return Err(ConfigInvalid("channels.feishu.user_open_id must be configured before authorizing direct_api"))
+  }
+  if refresh_token.trim().length() == 0 {
+    return Err(ConfigInvalid("Feishu token response omitted refresh_token (ensure offline_access permission is enabled and published)"))
+  }
+  let (actual_uid, tenant_key) = feishu_fetch_user_info_ex(w, endpoints, access_token)?
+  if actual_uid != expected_uid {
+    return Err(ConfigInvalid("authorized Feishu user open_id mismatch (refusing to overwrite Keychain credentials)"))
+  }
+
+  let lock_path = resolve_lock_path(w, assistant_home, feishu_oauth_lock_name(assistant_home, app_id, expected_uid))
+  let lk = flock_acquire(w, lock_path, false)?
+  let dev_path = feishu_device_session_path(assistant_home, app_id, expected_uid)
+  if expected_session_id.length() > 0 {
+    match feishu_read_device_session_unlocked(w, dev_path) {
+      Ok(cur) => {
+        if cur.session_id != expected_session_id {
+          flock_release(lk)
+          return Err(InvalidInput("device authorization session was superseded or logged out; refusing stale commit"))
+        }
+      }
+      Err(_) => {
+        flock_release(lk)
+        return Err(InvalidInput("device authorization session was cleared (e.g. via logout); refusing stale commit"))
+      }
+    }
+  }
+  let acct = feishu_user_oauth_account(assistant_home, app_id, expected_uid)
+  let prev_ver : Int64 = match feishu_cred_get(w, cs, acct) {
+    Ok(Some(raw)) => match json::parse(raw) {
+      Ok(v) => json_opt_int64(v, "version", 0L)
+      Err(_) => 0L
+    }
+    _ => 0L
+  }
+  let now_sec = clock_now_ms(w) / 1000L
+  let now_rfc = now_rfc3339_local(w)
+  let rec = FeishuUserOAuthRecord::{
+    version: prev_ver + 1L,
+    app_id: app_id.trim(),
+    user_open_id: actual_uid,
+    tenant_key: tenant_key,
+    access_token: access_token.trim(),
+    refresh_token: refresh_token.trim(),
+    expires_at_epoch: now_sec + (if expires_in > 0L { expires_in } else { 7200L }),
+    refresh_expires_at_epoch: if refresh_expires_in > 0L { now_sec + refresh_expires_in } else { now_sec + 2592000L },
+    scopes: scopes.trim(),
+    updated_at: now_rfc,
+  }
+  let save_res = feishu_cred_set(w, cs, acct, json::stringify(feishu_user_oauth_to_json(rec)))
+  match save_res {
+    Ok(_) => {
+      let state_path = feishu_refresh_state_path(assistant_home, app_id, expected_uid)
+      let _ = feishu_write_refresh_state(w, state_path, FeishuRefreshState::{
+        inflight_version: rec.version,
+        uncertain: false,
+        uncertain_reason: "",
+        expired: false,
+        expired_reason: "",
+        updated_at: now_rfc,
+      })
+      if expected_session_id.length() > 0 {
+        let _ = fs::remove_file(w, dev_path)
+      }
+      flock_release(lk)
+      Ok(rec)
+    }
+    Err(e) => {
+      flock_release(lk)
+      Err(e)
+    }
+  }
+}
+
+pub fn feishu_commit_authorized_oauth_ex(
+  w : World,
+  endpoints : FeishuEndpoints,
+  cs : FeishuCredStore,
+  assistant_home : String,
+  app_id : String,
+  expected_user_open_id : String,
+  access_token : String,
+  refresh_token : String,
+  expires_in : Int64,
+  refresh_expires_in : Int64,
+  scopes : String,
+) -> Result[FeishuUserOAuthRecord, CoreError] {
+  feishu_commit_authorized_oauth_for_session_ex(
+    w, endpoints, cs, assistant_home, app_id, expected_user_open_id,
+    access_token, refresh_token, expires_in, refresh_expires_in, scopes, "",
+  )
+}
+
+pub fn feishu_logout_user_oauth_ex(
+  w : World,
+  cs : FeishuCredStore,
+  assistant_home : String,
+  app_id : String,
+  user_open_id : String,
+) -> Result[Unit, CoreError] {
+  let lock_path = resolve_lock_path(w, assistant_home, feishu_oauth_lock_name(assistant_home, app_id, user_open_id))
+  let lk = flock_acquire(w, lock_path, false)?
+  let acct = feishu_user_oauth_account(assistant_home, app_id, user_open_id)
+  match feishu_cred_delete(w, cs, acct) {
+    Ok(_) => ()
+    Err(e) => {
+      // F1: Do NOT erase refresh state file if Keychain deletion failed!
+      flock_release(lk)
+      return Err(e)
+    }
+  }
+  let state_path = feishu_refresh_state_path(assistant_home, app_id, user_open_id)
+  let clean_state : Result[Unit, CoreError] = match fs::try_lstat(w, state_path) {
+    Ok(None) => Ok(())
+    Ok(Some(_)) => match fs::remove_file(w, state_path) {
+      Ok(_) => Ok(())
+      Err(e) => Err(Io("failed to remove refresh state file: " + e.message))
+    }
+    Err(e) => Err(Io("failed to stat refresh state file: " + e.message))
+  }
+  // F13a: Remove pending device auth session under the SAME lock to invalidate any in-flight --resume.
+  let dev_path = feishu_device_session_path(assistant_home, app_id, user_open_id)
+  let clean_dev : Result[Unit, CoreError] = match fs::try_lstat(w, dev_path) {
+    Ok(None) => Ok(())
+    Ok(Some(_)) => match fs::remove_file(w, dev_path) {
+      Ok(_) => Ok(())
+      Err(e) => Err(Io("failed to remove device auth session: " + e.message))
+    }
+    Err(e) => Err(Io("failed to stat device auth session: " + e.message))
+  }
+  flock_release(lk)
+  clean_state?
+  clean_dev
+}
+
+// ---------------------------------------------------------------------------
+// Three-state flock-protected user_access_token loader & refresher (F1, F3, F5)
+// ---------------------------------------------------------------------------
+
+pub enum FeishuUserTokenError {
+  OAuthMissing(String)
+  OAuthExpiredReauthRequired(String)
+  OAuthUncertainReauthRequired(String)
+  OAuthAppConfigError(String)
+  OAuthTransient(String)
+  OAuthKeychainLocked(String)
+}
+
+pub fn feishu_user_token_error_message(e : FeishuUserTokenError) -> String {
+  match e {
+    OAuthMissing(m) => "feishu direct_api not authorized: " + m
+    OAuthExpiredReauthRequired(m) => "feishu user OAuth expired (re-auth required): " + m
+    OAuthUncertainReauthRequired(m) => "feishu refresh_token state uncertain after interrupted refresh (re-auth required): " + m
+    OAuthAppConfigError(m) => "feishu app OAuth configuration error: " + m
+    OAuthTransient(m) => "feishu OAuth transient error: " + m
+    OAuthKeychainLocked(m) => "keychain unavailable: " + m
+  }
+}
+
+fn feishu_load_oauth_record(
+  w : World,
+  cs : FeishuCredStore,
+  assistant_home : String,
+  app_id : String,
+  user_open_id : String,
+) -> Result[Option[FeishuUserOAuthRecord], FeishuUserTokenError] {
+  let acct = feishu_user_oauth_account(assistant_home, app_id, user_open_id)
+  match feishu_cred_get(w, cs, acct) {
+    Ok(Some(raw)) => match json::parse(raw) {
+      Ok(v) => match feishu_user_oauth_from_json(v) {
+        Ok(rec) => Ok(Some(rec))
+        Err(e) => Err(OAuthExpiredReauthRequired("corrupt OAuth record: " + core_error_message(e)))
+      }
+      Err(e) => Err(OAuthExpiredReauthRequired("corrupt OAuth JSON: " + e))
+    }
+    Ok(None) => Ok(None)
+    Err(e) => {
+      let msg = core_error_message(e)
+      if msg.contains("-25308") || msg.contains("locked") || msg.contains("denied") {
+        Err(OAuthKeychainLocked(msg))
+      } else {
+        Err(OAuthTransient(msg))
+      }
+    }
+  }
+}
+
+/// Returns a valid `user_access_token`, refreshing under exclusive `flock` with three-state
+/// uncertainty protection when expired or `force_refresh == true` (F1, F3).
+pub fn feishu_get_valid_user_access_token_ex(
+  w : World,
+  endpoints : FeishuEndpoints,
+  cs : FeishuCredStore,
+  assistant_home : String,
+  app_id : String,
+  user_open_id : String,
+  force_refresh : Bool,
+) -> Result[FeishuUserOAuthRecord, FeishuUserTokenError] {
+  let rej_ver = if force_refresh { 9223372036854775807L } else { 0L }
+  feishu_get_valid_user_access_token_opts(w, endpoints, cs, assistant_home, app_id, user_open_id, rej_ver, false)
+}
+
+/// Version-aware, dry-run-safe user_access_token getter/refresher (F1, F2, F3, F5, F7).
+/// - `rejected_version`: 0 for normal load; >0 when server rejected that record's version with 99991677.
+/// - `read_only`: true in dry_run — NEVER acquires refresh mutation or writes Keychain/state files.
+pub fn feishu_get_valid_user_access_token_opts(
+  w : World,
+  endpoints : FeishuEndpoints,
+  cs : FeishuCredStore,
+  assistant_home : String,
+  app_id : String,
+  user_open_id : String,
+  rejected_version : Int64,
+  read_only : Bool,
+) -> Result[FeishuUserOAuthRecord, FeishuUserTokenError] {
+  let id = app_id.trim()
+  let uid = user_open_id.trim()
+  if id.length() == 0 || uid.length() == 0 {
+    return Err(OAuthAppConfigError("channels.feishu.bot_app_id and user_open_id are required for direct_api"))
+  }
+  let now_sec = clock_now_ms(w) / 1000L
+
+  // Fast path without taking flock if current token still has > 300s TTL (or is usable in read_only).
+  // F5: ALL read_only paths return before acquiring lock, and any identity mismatch fails immediately.
+  if rejected_version <= 0L {
+    match feishu_load_oauth_record(w, cs, assistant_home, id, uid)? {
+      Some(rec) => {
+        if rec.app_id != id || rec.user_open_id != uid {
+          return Err(OAuthExpiredReauthRequired("stored OAuth record identity mismatch (app_id/user_open_id)"))
+        }
+        if rec.expires_at_epoch > now_sec + 300L {
+          return Ok(rec)
+        }
+        if read_only {
+          if rec.expires_at_epoch > now_sec {
+            return Ok(rec)
+          }
+          return Err(OAuthTransient("dry_run: user access_token expired and refresh is skipped in read-only mode"))
+        }
+      }
+      None => return Err(OAuthMissing("run 'assistant-core feishu-auth' to authorize direct_api"))
+    }
+  } else if read_only {
+    return Err(OAuthTransient("dry_run: user access_token rejected by server; skipped Keychain rotation in read-only mode"))
+  }
+
+  // Slow path: acquire exclusive flock scoped to (home, app_id, user_open_id) and double-check.
+  let lock_path = resolve_lock_path(w, assistant_home, feishu_oauth_lock_name(assistant_home, id, uid))
+  let lk = match flock_acquire(w, lock_path, false) {
+    Ok(g) => g
+    Err(e) => return Err(OAuthTransient("failed to lock feishu_oauth: " + core_error_message(e)))
+  }
+
+  let current = match feishu_load_oauth_record(w, cs, assistant_home, id, uid) {
+    Ok(Some(rec)) => {
+      if rec.app_id != id || rec.user_open_id != uid {
+        flock_release(lk)
+        return Err(OAuthExpiredReauthRequired("stored OAuth record identity mismatch (app_id/user_open_id)"))
+      }
+      rec
+    }
+    Ok(None) => {
+      flock_release(lk)
+      return Err(OAuthMissing("run 'assistant-core feishu-auth' to authorize direct_api"))
+    }
+    Err(e) => {
+      flock_release(lk)
+      return Err(e)
+    }
+  }
+
+  let now2 = clock_now_ms(w) / 1000L
+  // F7: Version-aware double-check inside lock prevents concurrent 99991677 callers from double-rotating.
+  if rejected_version <= 0L && current.expires_at_epoch > now2 + 300L {
+    flock_release(lk)
+    return Ok(current)
+  }
+  if rejected_version > 0L && current.version > rejected_version && current.expires_at_epoch > now2 + 60L {
+    flock_release(lk)
+    return Ok(current)
+  }
+
+  let state_path = feishu_refresh_state_path(assistant_home, id, uid)
+  let rstate_opt = match feishu_read_refresh_state(w, state_path) {
+    Ok(opt) => opt
+    Err(msg) => {
+      // F1: Corrupt or unreadable refresh state file MUST fail closed.
+      flock_release(lk)
+      return Err(OAuthUncertainReauthRequired(msg))
+    }
+  }
+  match rstate_opt {
+    Some(rstate) => {
+      if rstate.uncertain && rstate.inflight_version == current.version {
+        flock_release(lk)
+        return Err(OAuthUncertainReauthRequired(rstate.uncertain_reason))
+      }
+      if rstate.expired && rstate.inflight_version == current.version {
+        flock_release(lk)
+        return Err(OAuthExpiredReauthRequired(rstate.expired_reason))
+      }
+    }
+    None => ()
+  }
+  if current.refresh_token.length() == 0 {
+    flock_release(lk)
+    return Err(OAuthExpiredReauthRequired("stored OAuth record has no refresh_token"))
+  }
+  if current.refresh_expires_at_epoch > 0L && now2 >= current.refresh_expires_at_epoch {
+    let _ = feishu_write_refresh_state(w, state_path, FeishuRefreshState::{
+      inflight_version: current.version,
+      uncertain: false,
+      uncertain_reason: "",
+      expired: true,
+      expired_reason: "refresh_token expired locally",
+      updated_at: now_rfc3339_local(w),
+    })
+    flock_release(lk)
+    return Err(OAuthExpiredReauthRequired("refresh_token expired"))
+  }
+
+  let secret = match feishu_get_app_secret_in(w, cs, id) {
+    Ok(s) => s
+    Err(e) => {
+      flock_release(lk)
+      return Err(OAuthAppConfigError(core_error_message(e)))
+    }
+  }
+
+  // F1: Persist in-flight uncertain marker BEFORE network transmit and FAIL CLOSED if disk write fails!
+  let now_rfc = now_rfc3339_local(w)
+  match feishu_write_refresh_state(w, state_path, FeishuRefreshState::{
+    inflight_version: current.version,
+    uncertain: true,
+    uncertain_reason: "refresh_token exchange interrupted before persistence",
+    expired: false,
+    expired_reason: "",
+    updated_at: now_rfc,
+  }) {
+    Ok(_) => ()
+    Err(e) => {
+      flock_release(lk)
+      return Err(OAuthTransient("failed to persist pre-refresh marker before transmit: " + core_error_message(e)))
+    }
+  }
+
+  // F1: POST accounts.feishu.cn/oauth/v3/token with form client_id/client_secret (NO Basic Auth).
+  let form = feishu_form_encode([
+    ("grant_type", "refresh_token"),
+    ("refresh_token", current.refresh_token),
+    ("client_id", id),
+    ("client_secret", secret),
+  ])
+  let resp = match feishu_http_exchange(w, FeishuHttpRequest::{
+    method: "POST",
+    base_url: endpoints.accounts_base,
+    path: "/oauth/v3/token",
+    query: [],
+    headers: [("Content-Type", "application/x-www-form-urlencoded")],
+    body: form.to_bytes(),
+    timeout_ms: 15000,
+    max_body_bytes: 65536,
+    allow_loopback_test: endpoints.allow_loopback_test,
+  }) {
+    Ok(r) => r
+    Err(e) => {
+      if !e.request_sent {
+        // Guaranteed unsent (DNS/connect/TLS failure): safe to clear uncertain marker & retry later.
+        let _ = feishu_write_refresh_state(w, state_path, FeishuRefreshState::{
+          inflight_version: current.version,
+          uncertain: false,
+          uncertain_reason: "",
+          expired: false,
+          expired_reason: "",
+          updated_at: now_rfc3339_local(w),
+        })
+        flock_release(lk)
+        return Err(OAuthTransient("refresh connect failed before send: " + redact(e.message).text))
+      }
+      // Request may have reached Feishu server and rotated refresh_token: KEEP uncertain marker!
+      let _ = feishu_write_refresh_state(w, state_path, FeishuRefreshState::{
+        inflight_version: current.version,
+        uncertain: true,
+        uncertain_reason: redact(e.message).text,
+        expired: false,
+        expired_reason: "",
+        updated_at: now_rfc3339_local(w),
+      })
+      flock_release(lk)
+      return Err(OAuthUncertainReauthRequired(redact(e.message).text))
+    }
+  }
+
+  // F2: Handle explicit HTTP 429 BEFORE JSON parsing (rate-limited gateways may return empty/text body).
+  if resp.status == 429 {
+    let clear_res = feishu_write_refresh_state(w, state_path, FeishuRefreshState::{
+      inflight_version: current.version,
+      uncertain: false,
+      uncertain_reason: "",
+      expired: false,
+      expired_reason: "",
+      updated_at: now_rfc3339_local(w),
+    })
+    flock_release(lk)
+    match clear_res {
+      Ok(_) => return Err(OAuthTransient("refresh rate-limited (HTTP 429)"))
+      Err(e) => return Err(OAuthUncertainReauthRequired("HTTP 429 and failed to clear uncertain marker: " + core_error_message(e)))
+    }
+  }
+
+  // F2: HTTP 5xx (e.g. 502/503/504 gateway error) cannot prove upstream did NOT rotate single-use refresh_token.
+  // Always keep uncertain=true on 5xx unless explicit non-consumed Feishu business code (20050/20072) is present.
+  let parsed = match json::parse(resp.body_text) {
+    Ok(v) => v
+    Err(e) => {
+      flock_release(lk)
+      return Err(OAuthUncertainReauthRequired("unparsable refresh response (HTTP " + resp.status.to_string() + "): " + e))
+    }
+  }
+  let code = json_opt_int64(parsed, "code", 0L)
+  let err_str = json_opt_str(parsed, "error", "")
+  let explicit_retryable_biz = code == 20050L || code == 20072L || resp.status == 429 || code == 99991400L
+  if resp.status >= 500 && !explicit_retryable_biz {
+    let desc = json_opt_str(parsed, "error_description", json_opt_str(parsed, "msg", err_str))
+    let reason = "ambiguous HTTP " + resp.status.to_string() + " during refresh_token rotation" +
+      (if desc.length() > 0 { ": " + redact(desc).text } else { "" })
+    let _ = feishu_write_refresh_state(w, state_path, FeishuRefreshState::{
+      inflight_version: current.version,
+      uncertain: true,
+      uncertain_reason: reason,
+      expired: false,
+      expired_reason: "",
+      updated_at: now_rfc3339_local(w),
+    })
+    flock_release(lk)
+    return Err(OAuthUncertainReauthRequired(reason))
+  }
+  if resp.status < 200 || resp.status >= 300 || code != 0L || err_str.length() > 0 {
+    let desc = json_opt_str(parsed, "error_description", json_opt_str(parsed, "msg", err_str))
+    if explicit_retryable_biz {
+      let _ = feishu_write_refresh_state(w, state_path, FeishuRefreshState::{
+        inflight_version: current.version,
+        uncertain: false,
+        uncertain_reason: "",
+        expired: false,
+        expired_reason: "",
+        updated_at: now_rfc3339_local(w),
+      })
+      flock_release(lk)
+      return Err(OAuthTransient("refresh transient error (code=" + code.to_string() + "): " + redact(desc).text))
+    }
+    let kind = feishu_classify_api_error(resp.status, code, err_str)
+    match kind {
+      AppPublishRequired => {
+        let _ = feishu_write_refresh_state(w, state_path, FeishuRefreshState::{
+          inflight_version: current.version,
+          uncertain: false,
+          uncertain_reason: "",
+          expired: false,
+          expired_reason: "",
+          updated_at: now_rfc3339_local(w),
+        })
+        flock_release(lk)
+        return Err(OAuthAppConfigError("Feishu app refresh permission not published (code=20074)"))
+      }
+      _ => {
+        let _ = feishu_write_refresh_state(w, state_path, FeishuRefreshState::{
+          inflight_version: current.version,
+          uncertain: false,
+          uncertain_reason: "",
+          expired: true,
+          expired_reason: "code=" + code.to_string() + " " + redact(desc).text,
+          updated_at: now_rfc3339_local(w),
+        })
+        flock_release(lk)
+        return Err(OAuthExpiredReauthRequired("code=" + code.to_string() + " " + redact(desc).text))
+      }
+    }
+  }
+
+  let new_access = json_opt_str(parsed, "access_token", "").trim()
+  let new_refresh = json_opt_str(parsed, "refresh_token", "").trim()
+  let new_exp = json_opt_int64(parsed, "expires_in", 7200L)
+  let new_rexp = json_opt_int64(parsed, "refresh_token_expires_in", 0L)
+  let new_scope = json_opt_str(parsed, "scope", current.scopes)
+  // F3: Single-use refresh_token rotation MUST yield a non-empty new refresh_token; never reuse old one.
+  if new_access.length() == 0 || new_refresh.length() == 0 {
+    let reason = if new_access.length() == 0 {
+      "refresh response missing access_token"
+    } else {
+      "refresh response missing rotated refresh_token (re-auth required)"
+    }
+    let _ = feishu_write_refresh_state(w, state_path, FeishuRefreshState::{
+      inflight_version: current.version,
+      uncertain: true,
+      uncertain_reason: reason,
+      expired: false,
+      expired_reason: "",
+      updated_at: now_rfc3339_local(w),
+    })
+    flock_release(lk)
+    return Err(OAuthUncertainReauthRequired(reason))
+  }
+
+  let next_rec = FeishuUserOAuthRecord::{
+    version: current.version + 1L,
+    app_id: current.app_id,
+    user_open_id: current.user_open_id,
+    tenant_key: current.tenant_key,
+    access_token: new_access,
+    refresh_token: new_refresh,
+    expires_at_epoch: now2 + (if new_exp > 0L { new_exp } else { 7200L }),
+    refresh_expires_at_epoch: if new_rexp > 0L { now2 + new_rexp } else { current.refresh_expires_at_epoch },
+    scopes: new_scope,
+    updated_at: now_rfc3339_local(w),
+  }
+
+  let acct = feishu_user_oauth_account(assistant_home, id, uid)
+  match feishu_cred_set(w, cs, acct, json::stringify(feishu_user_oauth_to_json(next_rec))) {
+    Ok(_) => ()
+    Err(e) => {
+      // Server already rotated refresh_token, but Keychain write failed: keep uncertain marker!
+      flock_release(lk)
+      return Err(OAuthUncertainReauthRequired("keychain write failed after refresh: " + core_error_message(e)))
+    }
+  }
+  // Verify read-back matches new version before clearing uncertain marker (F3).
+  match feishu_load_oauth_record(w, cs, assistant_home, id, uid) {
+    Ok(Some(verify)) => {
+      if verify.version != next_rec.version {
+        flock_release(lk)
+        return Err(OAuthUncertainReauthRequired("keychain read-back version mismatch after refresh"))
+      }
+    }
+    _ => {
+      flock_release(lk)
+      return Err(OAuthUncertainReauthRequired("keychain read-back verification failed after refresh"))
+    }
+  }
+  let _ = feishu_write_refresh_state(w, state_path, FeishuRefreshState::{
+    inflight_version: next_rec.version,
+    uncertain: false,
+    uncertain_reason: "",
+    expired: false,
+    expired_reason: "",
+    updated_at: now_rfc3339_local(w),
+  })
+  flock_release(lk)
+  Ok(next_rec)
+}
+
+// ---------------------------------------------------------------------------
+// Non-sensitive status summary (never exposes tokens/secrets/device_code, F5)
+// ---------------------------------------------------------------------------
+
+pub struct FeishuOAuthStatusSummary {
+  pub has_app_secret : Bool
+  pub authorized : Bool
+  pub status : String
+  pub user_open_id : String
+  pub scopes : String
+  pub access_expires_at : String
+  pub refresh_expires_at : String
+  pub refresh_days_left : Int
+  pub error : String
+}
+
+/// Verifies local Feishu user OAuth record binding against configured `(app_id, user_open_id)` (R2-F1).
+/// Distinguishes absent record (`Ok(())`, allowing Bot-only operations) from unreadable/corrupt record
+/// or identity mismatch (`Err(InvalidInput)`).
+pub fn feishu_verify_local_user_binding_ex(
+  w : World,
+  cs : FeishuCredStore,
+  assistant_home : String,
+  app_id : String,
+  expected_user_open_id : String,
+) -> Result[Unit, CoreError] {
+  let id = app_id.trim()
+  let uid = expected_user_open_id.trim()
+  if id.length() == 0 || uid.length() == 0 {
+    return Err(ConfigInvalid("channels.feishu.bot_app_id and user_open_id must be non-empty"))
+  }
+  match feishu_load_oauth_record(w, cs, assistant_home, id, uid) {
+    Ok(None) => Ok(())
+    Ok(Some(rec)) => {
+      if rec.app_id.trim() != id || rec.user_open_id.trim() != uid {
+        Err(InvalidInput("feishu user OAuth record identity mismatch with configured bot_app_id/user_open_id"))
+      } else {
+        Ok(())
+      }
+    }
+    Err(e) => Err(InvalidInput("feishu user OAuth record unreadable/corrupt: " + feishu_user_token_error_message(e)))
+  }
+}
+
+pub fn feishu_oauth_status_summary_ex(
+  w : World,
+  cs : FeishuCredStore,
+  assistant_home : String,
+  app_id : String,
+  user_open_id : String,
+) -> FeishuOAuthStatusSummary {
+  let id = app_id.trim()
+  let uid = user_open_id.trim()
+  // F11: Distinguish missing App Secret vs Keychain locked/access error.
+  match feishu_check_app_secret_in(w, cs, id) {
+    Ok(true) => ()
+    Ok(false) => {
+      return FeishuOAuthStatusSummary::{
+        has_app_secret: false,
+        authorized: false,
+        status: "missing_app_secret",
+        user_open_id: uid,
+        scopes: "",
+        access_expires_at: "",
+        refresh_expires_at: "",
+        refresh_days_left: 0,
+        error: "missing Feishu App Secret in Keychain",
+      }
+    }
+    Err(e) => {
+      return FeishuOAuthStatusSummary::{
+        has_app_secret: false,
+        authorized: false,
+        status: "keychain_error",
+        user_open_id: uid,
+        scopes: "",
+        access_expires_at: "",
+        refresh_expires_at: "",
+        refresh_days_left: 0,
+        error: redact(core_error_message(e)).text,
+      }
+    }
+  }
+  let mut rec = match feishu_load_oauth_record(w, cs, assistant_home, id, uid) {
+    Ok(Some(r)) => r
+    Ok(None) => {
+      return FeishuOAuthStatusSummary::{
+        has_app_secret: true,
+        authorized: false,
+        status: "missing",
+        user_open_id: uid,
+        scopes: "",
+        access_expires_at: "",
+        refresh_expires_at: "",
+        refresh_days_left: 0,
+        error: "user OAuth not authorized",
+      }
+    }
+    Err(e) => {
+      let st = match e {
+        OAuthKeychainLocked(_) => "keychain_error"
+        _ => "error"
+      }
+      return FeishuOAuthStatusSummary::{
+        has_app_secret: true,
+        authorized: false,
+        status: st,
+        user_open_id: uid,
+        scopes: "",
+        access_expires_at: "",
+        refresh_expires_at: "",
+        refresh_days_left: 0,
+        error: feishu_user_token_error_message(e),
+      }
+    }
+  }
+  // R2-F1: Explicitly verify stored record app_id and user_open_id match configured identity.
+  if rec.app_id.trim() != id || rec.user_open_id.trim() != uid {
+    return FeishuOAuthStatusSummary::{
+      has_app_secret: true,
+      authorized: false,
+      status: "identity_mismatch",
+      user_open_id: uid,
+      scopes: "",
+      access_expires_at: "",
+      refresh_expires_at: "",
+      refresh_days_left: 0,
+      error: "stored Feishu OAuth record does not match configured bot_app_id/user_open_id",
+    }
+  }
+
+  let state_path = feishu_refresh_state_path(assistant_home, id, uid)
+  let mut rstate_res = feishu_read_refresh_state(w, state_path)
+  let mut is_refreshing = false
+  let mut lock_err_msg = ""
+
+  // F7: Only LockBusy means another process is actively refreshing; any other lock I/O error fails closed!
+  if let Ok(Some(rs)) = rstate_res {
+    if rs.uncertain && rs.inflight_version == rec.version {
+      let lock_path = resolve_lock_path(w, assistant_home, feishu_oauth_lock_name(assistant_home, id, uid))
+      match flock_acquire(w, lock_path, true) {
+        Err(LockBusy(_)) => {
+          is_refreshing = true
+        }
+        Err(e) => {
+          lock_err_msg = "failed to probe OAuth refresh lock: " + core_error_message(e)
+        }
+        Ok(lk) => {
+          let reread = feishu_load_oauth_record(w, cs, assistant_home, id, uid)
+          rstate_res = feishu_read_refresh_state(w, state_path)
+          flock_release(lk)
+          match reread {
+            Ok(Some(r2)) => rec = r2
+            Ok(None) => {
+              return FeishuOAuthStatusSummary::{
+                has_app_secret: true,
+                authorized: false,
+                status: "missing",
+                user_open_id: uid,
+                scopes: "",
+                access_expires_at: "",
+                refresh_expires_at: "",
+                refresh_days_left: 0,
+                error: "user OAuth record removed",
+              }
+            }
+            Err(e) => {
+              let st = match e {
+                OAuthKeychainLocked(_) => "keychain_error"
+                _ => "error"
+              }
+              return FeishuOAuthStatusSummary::{
+                has_app_secret: true,
+                authorized: false,
+                status: st,
+                user_open_id: uid,
+                scopes: "",
+                access_expires_at: "",
+                refresh_expires_at: "",
+                refresh_days_left: 0,
+                error: feishu_user_token_error_message(e),
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  let now_sec = clock_now_ms(w) / 1000L
+  let off = notify_time_now(w).offset_secs
+  let acc_rfc = if rec.expires_at_epoch > 0L { notify_time_to_rfc3339(notify_time_new(rec.expires_at_epoch, off)) } else { "" }
+  let ref_rfc = if rec.refresh_expires_at_epoch > 0L { notify_time_to_rfc3339(notify_time_new(rec.refresh_expires_at_epoch, off)) } else { "" }
+  let rem_secs = if rec.refresh_expires_at_epoch > now_sec { rec.refresh_expires_at_epoch - now_sec } else { 0L }
+  let days_left = (rem_secs / 86400L).to_int()
+
+  let (status, err) = if lock_err_msg.length() > 0 {
+    ("error", lock_err_msg)
+  } else if is_refreshing {
+    ("refreshing", "OAuth refresh in progress")
+  } else {
+    match rstate_res {
+      Err(msg) => ("uncertain_refresh", msg)
+      Ok(Some(rstate)) => {
+        if rstate.uncertain && rstate.inflight_version == rec.version {
+          ("uncertain_refresh", rstate.uncertain_reason)
+        } else if (rstate.expired && rstate.inflight_version == rec.version) || (rec.refresh_expires_at_epoch > 0L && now_sec >= rec.refresh_expires_at_epoch) {
+          ("expired", if rstate.expired_reason.length() > 0 { rstate.expired_reason } else { "refresh_token expired" })
+        } else if rem_secs > 0L && rem_secs < 259200L {
+          ("expiring_soon", "refresh_token expires within 3 days")
+        } else {
+          ("ok", "")
+        }
+      }
+      Ok(None) => {
+        if rec.refresh_expires_at_epoch > 0L && now_sec >= rec.refresh_expires_at_epoch {
+          ("expired", "refresh_token expired")
+        } else if rem_secs > 0L && rem_secs < 259200L {
+          ("expiring_soon", "refresh_token expires within 3 days")
+        } else {
+          ("ok", "")
+        }
+      }
+    }
+  }
+  FeishuOAuthStatusSummary::{
+    has_app_secret: true,
+    authorized: status == "ok" || status == "expiring_soon" || status == "refreshing",
+    status: status,
+    user_open_id: rec.user_open_id,
+    scopes: rec.scopes,
+    access_expires_at: acc_rfc,
+    refresh_expires_at: ref_rfc,
+    refresh_days_left: days_left,
+    error: err,
+  }
+}
+
+pub fn feishu_oauth_status_to_json(s : FeishuOAuthStatusSummary) -> json::JsonValue {
+  json::JObj([
+    json::field("has_app_secret", json::JBool(s.has_app_secret)),
+    json::field("authorized", json::JBool(s.authorized)),
+    json::field("status", json::JStr(s.status)),
+    json::field("user_open_id", json::JStr(s.user_open_id)),
+    json::field("scope", json::JStr(s.scopes)),
+    json::field("access_expires_at", json::JStr(s.access_expires_at)),
+    json::field("refresh_expires_at", json::JStr(s.refresh_expires_at)),
+    json::field("refresh_days_left", json::JInt(s.refresh_days_left.to_int64())),
+    json::field("error", json::JStr(s.error)),
+  ])
+}

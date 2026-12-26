@@ -1,0 +1,13 @@
+///| Local AI Workbench CLI (`assistant-core`) entrypoint.
+
+import "wb_core"
+
+pub fn main(world : World) -> Int {
+  match execute_cli(world, world_args(world)) {
+    Ok(_) => 0
+    Err(err) => {
+      io_eprintln(world, "error: " + wb_core::redact(wb_core::core_error_message(err)).text)
+      1
+    }
+  }
+}

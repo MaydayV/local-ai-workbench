@@ -1,0 +1,468 @@
+///| Unit & integration tests for scheduler.pion (slot gating, jitter slack, R16 deferred card binding,
+///| offline/paused handling, subprocess failure recording, GH_TOKEN isolation, UTF-8 truncation).
+
+import "cmdtest"
+import "fs"
+import "json"
+import "os"
+import "wb_core"
+import "wb_tasks"
+
+fn t_sched_row(last_run_at : String, last_slot_key : String) -> wb_core::TaskScheduleRow {
+  wb_core::TaskScheduleRow::{
+    task_id: "job_digest_and_health",
+    last_run_at: last_run_at,
+    last_status: "ok",
+    last_slot_key: last_slot_key,
+    updated_at: last_run_at,
+  }
+}
+
+fn t_nt(y : Int, mo : Int, d : Int, h : Int, mi : Int, s : Int) -> wb_core::NotifyTime {
+  match wb_core::notify_time_from_civil(y, mo, d, h, mi, s, 28800) {
+    Ok(nt) => nt
+    Err(e) => panic(wb_core::core_error_message(e))
+  }
+}
+
+test "scheduler_interval_jitter_slack_prevents_900s_drift" {
+  let prev = t_nt(2026, 12, 20, 9, 0, 0)
+  let row = t_sched_row(wb_core::notify_time_to_rfc3339(prev), "")
+
+  // 869s elapsed -> not due (869 + 30 < 900)
+  let at_869 = wb_core::notify_time_add_secs(prev, 869L)
+  if is_task_due(wb_tasks::CollectFeishu, at_869, Some(row), None, 900L) {
+    panic("869s should not be due")
+  }
+
+  // 870s elapsed -> due (870 + 30 >= 900)
+  let at_870 = wb_core::notify_time_add_secs(prev, 870L)
+  if !is_task_due(wb_tasks::CollectFeishu, at_870, Some(row), None, 900L) {
+    panic("870s should be due with 30s jitter slack")
+  }
+}
+
+test "scheduler_digest_calendar_slots_hourly_0900_and_sunday_2100" {
+  // 2026-12-20 is Sunday (ISO week 2026-W51)
+  let at_00_00 = t_nt(2026, 12, 20, 0, 0, 0)
+  let row_00_00 = t_sched_row(wb_core::notify_time_to_rfc3339(at_00_00), "")
+
+  // At 00:15 -> NOT due
+  let at_00_15 = t_nt(2026, 12, 20, 0, 15, 0)
+  if is_task_due(wb_tasks::JobDigestAndHealth, at_00_15, Some(row_00_00), None, 3600L) {
+    panic("00:15 should not be due")
+  }
+
+  // At 01:00 -> due for hourly check
+  let at_01_00 = t_nt(2026, 12, 20, 1, 0, 0)
+  if !is_task_due(wb_tasks::JobDigestAndHealth, at_01_00, Some(row_00_00), None, 3600L) {
+    panic("01:00 should be due")
+  }
+
+  // Ran at 08:30 (no daily slot yet) -> at 09:00 due immediately for daily digest
+  let row_08_30 = t_sched_row(wb_core::notify_time_to_rfc3339(t_nt(2026, 12, 20, 8, 30, 0)), "")
+  if !is_task_due(wb_tasks::JobDigestAndHealth, t_nt(2026, 12, 20, 9, 0, 0), Some(row_08_30), None, 3600L) {
+    panic("09:00 should be due for daily slot")
+  }
+
+  // Daily slot recorded -> at 09:15 NOT due
+  let row_09_05 = t_sched_row(wb_core::notify_time_to_rfc3339(t_nt(2026, 12, 20, 9, 5, 0)), "daily:2026-12-20")
+  if is_task_due(wb_tasks::JobDigestAndHealth, t_nt(2026, 12, 20, 9, 15, 0), Some(row_09_05), None, 3600L) {
+    panic("09:15 should not be due after daily slot recorded")
+  }
+
+  // Sunday 20:30 ran with daily slot -> at Sunday 21:00 due for weekly slot
+  let row_20_30 = t_sched_row(wb_core::notify_time_to_rfc3339(t_nt(2026, 12, 20, 20, 30, 0)), "daily:2026-12-20")
+  if !is_task_due(wb_tasks::JobDigestAndHealth, t_nt(2026, 12, 20, 21, 0, 0), Some(row_20_30), None, 3600L) {
+    panic("Sunday 21:00 should be due for weekly slot")
+  }
+
+  // Weekly slot recorded -> at Sunday 21:15 NOT due
+  let row_21_05 = t_sched_row(
+    wb_core::notify_time_to_rfc3339(t_nt(2026, 12, 20, 21, 5, 0)),
+    "daily:2026-12-20|weekly:2026-W51",
+  )
+  if is_task_due(wb_tasks::JobDigestAndHealth, t_nt(2026, 12, 20, 21, 15, 0), Some(row_21_05), None, 3600L) {
+    panic("Sunday 21:15 should not be due after weekly slot recorded")
+  }
+}
+
+test "scheduler_digest_monthly_slot_triggers_on_month_end_and_dedups" {
+  // 2026-12-29 is 3 days before month end -> NOT monthly due
+  let row_dec29 = t_sched_row(wb_core::notify_time_to_rfc3339(t_nt(2026, 12, 29, 9, 0, 0)), "daily:2026-12-29")
+  if is_task_due(wb_tasks::JobDigestAndHealth, t_nt(2026, 12, 29, 9, 5, 0), Some(row_dec29), None, 3600L) {
+    panic("Dec 29 should not trigger monthly slot")
+  }
+
+  // 2026-12-30 08:55 (before 09:00) -> NOT monthly due yet
+  let row_dec30_early = t_sched_row(wb_core::notify_time_to_rfc3339(t_nt(2026, 12, 30, 8, 30, 0)), "")
+  if is_task_due(wb_tasks::JobDigestAndHealth, t_nt(2026, 12, 30, 8, 55, 0), Some(row_dec30_early), None, 3600L) {
+    panic("Dec 30 08:55 should not be due before 09:00")
+  }
+
+  // 2026-12-30 09:05 (last 2 days of month, >= 09:00) -> due even if daily ran
+  let row_dec30_daily = t_sched_row(wb_core::notify_time_to_rfc3339(t_nt(2026, 12, 30, 9, 1, 0)), "daily:2026-12-30")
+  if !is_task_due(wb_tasks::JobDigestAndHealth, t_nt(2026, 12, 30, 9, 5, 0), Some(row_dec30_daily), None, 3600L) {
+    panic("Dec 30 09:05 should be due for monthly slot")
+  }
+
+  // Once monthly:2026-12 is recorded -> NOT due again at 09:15
+  let row_dec30_monthly = t_sched_row(
+    wb_core::notify_time_to_rfc3339(t_nt(2026, 12, 30, 9, 6, 0)),
+    "daily:2026-12-30|monthly:2026-12",
+  )
+  if is_task_due(wb_tasks::JobDigestAndHealth, t_nt(2026, 12, 30, 9, 15, 0), Some(row_dec30_monthly), None, 3600L) {
+    panic("Dec 30 09:15 should not be due after monthly slot recorded")
+  }
+}
+
+test "scheduler_bind_flushed_interactive_cards_hydrates_voice_invoice_and_batch" (w : World) {
+  let td = cmdtest::temp_dir(w, "wb_sched_bind")
+  let home = td.path
+  let voice_dir = wb_core::path_join(home, "voice_pending")
+  let _ = fs::create_dir_all(w, voice_dir)
+
+  let voice_path = wb_core::path_join(voice_dir, "vj_quiet_01.json")
+  let voice_job = json::JObj([
+    json::field("voice_job_id", json::JStr("vj_quiet_01")),
+    json::field("source_ref", json::JStr("audio:quiet.m4a")),
+    json::field("recorded_date", json::JStr("2026-12-20")),
+    json::field("is_short", json::JBool(true)),
+    json::field("summary_markdown", json::JStr("- quiet voice note")),
+    json::field("extracted_items", json::JArr([])),
+    json::field("extracted_promises", json::JArr([])),
+    json::field("card_message_id", json::JStr("")),
+    json::field("status", json::JStr("pending_confirm")),
+  ])
+  let _ = fs::write_file(w, voice_path, (wb_core::cfg_json_pretty(voice_job) + "\n").to_bytes())
+
+  let store = match wb_core::store_open(w, wb_core::path_join(home, "assistant.db")) {
+    Ok(s) => s
+    Err(e) => {
+      td.close(w)
+      panic(wb_core::core_error_message(e))
+    }
+  }
+  let now_rfc = "2026-12-21T09:05:00+08:00"
+  let inv_job_id = match wb_core::insert_invoice_job_if_new(
+    store,
+    wb_core::NewInvoiceJob::{
+      source_sha256: "abcdef1234567890",
+      item_index: 0L,
+      invoice_code: "011001",
+      invoice_number: "123456",
+      invoice_date: "2026-12-20",
+      source_msg_id: "msg_1",
+      file_path: "/tmp/q.pdf",
+      doc_kind: "pdf_text",
+      reimburse_mode: None,
+      expense_type: "常用报销",
+      expense_content: "办公用品",
+      payment_method: "个人银行卡",
+      target_folder: "",
+      buyer_name: "Acme Corp",
+      buyer_tax_id: "",
+      seller_name: "Vendor Demo",
+      seller_tax_id: "",
+      item_content: "测试",
+      amount_cents: Some(10000L),
+      currency: "CNY",
+      has_invoice: true,
+      needs_manual_amount: false,
+      remarks: "",
+      batch_id: "",
+      etc_group_id: "",
+      excel_writeback_status: "pending",
+      status: "classified_pending",
+      approval_instance_code: "",
+      card_message_id: "",
+      error_msg: "",
+      created_at: now_rfc,
+      updated_at: now_rfc,
+    },
+  ) {
+    Ok(Some(id)) => id
+    _ => {
+      td.close(w)
+      panic("failed to insert invoice job")
+    }
+  }
+
+  let batch_rec = json::JObj([
+    json::field(
+      "batch",
+      json::JObj([
+        json::field("batch_id", json::JStr("batch_quiet_01")),
+        json::field("job_ids", json::JArr([json::JInt(inv_job_id)])),
+      ]),
+    ),
+    json::field("card_message_id", json::JStr("")),
+    json::field("status", json::JStr("pending_delivery")),
+  ])
+  let _ = wb_core::set_kv(store, "inv_batch_card:batch_quiet_01", json::stringify(batch_rec))
+
+  let deliveries = [
+    wb_core::FlushedDelivery::{
+      dedup_key: "voice-confirm-vj_quiet_01",
+      open_message_id: "om_voice_flushed_01",
+      is_interactive: true,
+    },
+    wb_core::FlushedDelivery::{
+      dedup_key: "inv-card-" + inv_job_id.to_string() + "-abcdef12",
+      open_message_id: "om_inv_flushed_01",
+      is_interactive: true,
+    },
+    wb_core::FlushedDelivery::{
+      dedup_key: "inv-batch-card-batch_quiet_01",
+      open_message_id: "om_batch_flushed_01",
+      is_interactive: true,
+    },
+    // Non-interactive delivery must be ignored
+    wb_core::FlushedDelivery::{
+      dedup_key: "voice-confirm-vj_quiet_01",
+      open_message_id: "om_should_not_overwrite",
+      is_interactive: false,
+    },
+  ]
+
+  bind_flushed_interactive_cards(w, home, store, deliveries, now_rfc)
+
+  let v_raw = match fs::read_to_string(w, voice_path) {
+    Ok(s) => s
+    Err(e) => { td.close(w); panic(e.message) }
+  }
+  let v_json = match json::parse(v_raw) {
+    Ok(v) => v
+    Err(e) => { td.close(w); panic(e) }
+  }
+  if wb_core::json_opt_str(v_json, "card_message_id", "") != "om_voice_flushed_01" {
+    td.close(w)
+    panic("voice card_message_id mismatch")
+  }
+
+  let inv_after = match wb_core::get_invoice_job(store, inv_job_id) {
+    Ok(Some(row)) => row
+    _ => { td.close(w); panic("missing invoice job") }
+  }
+  if inv_after.status != "card_sent" || inv_after.card_message_id != "om_inv_flushed_01" {
+    td.close(w)
+    panic("invoice job not updated to card_sent: " + inv_after.status + " / " + inv_after.card_message_id)
+  }
+
+  let b_raw = match wb_core::get_kv(store, "inv_batch_card:batch_quiet_01") {
+    Ok(Some(s)) => s
+    _ => { td.close(w); panic("missing batch kv") }
+  }
+  let b_json = match json::parse(b_raw) {
+    Ok(v) => v
+    Err(e) => { td.close(w); panic(e) }
+  }
+  if wb_core::json_opt_str(b_json, "status", "") != "card_sent" ||
+    wb_core::json_opt_str(b_json, "card_message_id", "") != "om_batch_flushed_01" {
+    td.close(w)
+    panic("batch card not updated: " + b_raw)
+  }
+
+  // Second pass must NOT overwrite already-bound records
+  let second_pass = [
+    wb_core::FlushedDelivery::{
+      dedup_key: "voice-confirm-vj_quiet_01",
+      open_message_id: "om_overwrite_attempt",
+      is_interactive: true,
+    },
+    wb_core::FlushedDelivery::{
+      dedup_key: "inv-card-" + inv_job_id.to_string() + "-abcdef12",
+      open_message_id: "om_overwrite_attempt",
+      is_interactive: true,
+    },
+    wb_core::FlushedDelivery::{
+      dedup_key: "inv-batch-card-batch_quiet_01",
+      open_message_id: "om_overwrite_attempt",
+      is_interactive: true,
+    },
+  ]
+  bind_flushed_interactive_cards(w, home, store, second_pass, now_rfc)
+
+  let v_raw2 = match fs::read_to_string(w, voice_path) { Ok(s) => s; Err(e) => { td.close(w); panic(e.message) } }
+  let v_json2 = match json::parse(v_raw2) { Ok(v) => v; Err(e) => { td.close(w); panic(e) } }
+  if wb_core::json_opt_str(v_json2, "card_message_id", "") != "om_voice_flushed_01" {
+    td.close(w)
+    panic("voice card_message_id was overwritten")
+  }
+  let inv_after2 = match wb_core::get_invoice_job(store, inv_job_id) {
+    Ok(Some(row)) => row
+    _ => { td.close(w); panic("missing invoice job") }
+  }
+  if inv_after2.card_message_id != "om_inv_flushed_01" {
+    td.close(w)
+    panic("invoice card_message_id was overwritten")
+  }
+  let b_raw2 = match wb_core::get_kv(store, "inv_batch_card:batch_quiet_01") {
+    Ok(Some(s)) => s
+    _ => { td.close(w); panic("missing batch kv") }
+  }
+  let b_json2 = match json::parse(b_raw2) { Ok(v) => v; Err(e) => { td.close(w); panic(e) } }
+  if wb_core::json_opt_str(b_json2, "card_message_id", "") != "om_batch_flushed_01" {
+    td.close(w)
+    panic("batch card_message_id was overwritten")
+  }
+
+  td.close(w)
+}
+
+test "scheduler_paused_offline_and_subprocess_failure_recording" (w : World) {
+  let td = cmdtest::temp_dir(w, "wb_sched_tick")
+  let home = td.path
+  match init_home(w, home, true) {
+    Ok(_) => ()
+    Err(e) => { td.close(w); panic(wb_core::core_error_message(e)) }
+  }
+
+  // 1. Offline tick skips work and marks health.json offline
+  let off_rep = match run_tick_with_options(w, home, true, Some(false), true) {
+    Ok(r) => r
+    Err(e) => { td.close(w); panic(wb_core::core_error_message(e)) }
+  }
+  if !off_rep.offline || off_rep.paused || off_rep.outcomes.length() != 0 {
+    td.close(w)
+    panic("expected offline=true with 0 outcomes")
+  }
+  let h_off = match wb_core::read_health_or_quarantine(w, wb_core::path_join(home, "health.json")) {
+    Ok(h) => h
+    Err(e) => { td.close(w); panic(wb_core::core_error_message(e)) }
+  }
+  if h_off.network_online || h_off.offline_since.trim().length() == 0 {
+    td.close(w)
+    panic("health.json should record network_online=false and offline_since")
+  }
+
+  // 2. Paused config returns paused=true
+  let cfg = match wb_core::Config::load_snapshot(w, home) {
+    Ok(c) => c
+    Err(e) => { td.close(w); panic(wb_core::core_error_message(e)) }
+  }
+  cfg.global.paused = true
+  let _ = cfg.save_atomic(w, home)
+  let paused_rep = match run_tick_with_options(w, home, true, Some(true), true) {
+    Ok(r) => r
+    Err(e) => { td.close(w); panic(wb_core::core_error_message(e)) }
+  }
+  if !paused_rep.paused || paused_rep.offline {
+    td.close(w)
+    panic("expected paused=true")
+  }
+
+  // 3. Subprocess dispatch: enable collect_dev + collect_feishu, verify GH_TOKEN scoping and redacted failure recording
+  cfg.global.paused = false
+  match cfg.tasks.get("job_digest_and_health") {
+    Some(t) => t.enabled = false
+    None => ()
+  }
+  match cfg.tasks.get("collect_dev") {
+    Some(t) => t.enabled = true
+    None => ()
+  }
+  match cfg.tasks.get("collect_feishu") {
+    Some(t) => t.enabled = true
+    None => ()
+  }
+  let _ = cfg.save_atomic(w, home)
+
+  let fake_bin = wb_core::path_join(home, "fake-runner.sh")
+  let gh_log = wb_core::path_join(home, "gh_env.log")
+  let script = "#!/bin/sh\n" +
+    "task=\"\"\n" +
+    "while [ $# -gt 0 ]; do\n" +
+    "  if [ \"$1\" = \"--task\" ]; then shift; task=\"$1\"; fi\n" +
+    "  shift || true\n" +
+    "done\n" +
+    "printf '%s:%s\\n' \"$task\" \"${GH_TOKEN:-NONE}\" >> '" + gh_log + "'\n" +
+    "if [ \"$task\" = \"collect_dev\" ]; then\n" +
+    "  printf '{\"task_id\":\"collect_dev\",\"status\":\"ok\",\"fetched_count\":1,\"inserted_count\":1,\"skipped_count\":0,\"redacted_count\":0,\"llm_calls\":0,\"est_tokens\":0,\"summary\":\"dev ok\",\"coverage_range\":\"\",\"error_summary\":\"\"}\\n'\n" +
+    "  exit 0\n" +
+    "fi\n" +
+    "echo 'boom call 13800138000' >&2\n" +
+    "exit 2\n"
+  let _ = fs::write_file(w, fake_bin, script.to_bytes())
+  let _ = wb_core::chmod_path(fake_bin, 448)
+
+  let prev_bin = env_get(w, "ASSISTANT_CORE_BIN")
+  let prev_gh = env_get(w, "GH_TOKEN")
+  let _ = os::env_set(w, "ASSISTANT_CORE_BIN", fake_bin)
+  let _ = os::env_set(w, "GH_TOKEN", "ghp_test_token_1234567890")
+
+  let run_res = run_tick_with_options(w, home, true, Some(true), false)
+
+  match prev_bin {
+    Some(v) => { let _ = os::env_set(w, "ASSISTANT_CORE_BIN", v) }
+    None => { let _ = os::env_unset(w, "ASSISTANT_CORE_BIN") }
+  }
+  match prev_gh {
+    Some(v) => { let _ = os::env_set(w, "GH_TOKEN", v) }
+    None => { let _ = os::env_unset(w, "GH_TOKEN") }
+  }
+
+  let rep = match run_res {
+    Ok(r) => r
+    Err(e) => { td.close(w); panic(wb_core::core_error_message(e)) }
+  }
+  if rep.failed_tasks != 1 || rep.outcomes.length() != 2 {
+    td.close(w)
+    panic("expected 2 outcomes and 1 failure, got " + rep.outcomes.length().to_string() + " / " + rep.failed_tasks.to_string())
+  }
+  let log_text = match fs::read_to_string(w, gh_log) { Ok(s) => s; Err(_) => "" }
+  if !log_text.contains("collect_dev:ghp_test_token_1234567890") {
+    td.close(w)
+    panic("collect_dev should receive GH_TOKEN, got: " + log_text)
+  }
+  if !log_text.contains("collect_feishu:NONE") {
+    td.close(w)
+    panic("collect_feishu must NOT receive GH_TOKEN, got: " + log_text)
+  }
+  // Verify redacted failure recorded in runs & health.json
+  let store = match wb_core::store_open(w, wb_core::path_join(home, "assistant.db")) {
+    Ok(s) => s
+    Err(e) => { td.close(w); panic(wb_core::core_error_message(e)) }
+  }
+  let runs = match wb_core::list_runs(store, Some("collect_feishu"), 5) {
+    Ok(rs) => rs
+    Err(e) => { td.close(w); panic(wb_core::core_error_message(e)) }
+  }
+  if runs.length() == 0 || runs[0].status != "fail" || runs[0].error_summary.contains("13800138000") || !runs[0].error_summary.contains("[PHONE_") {
+    td.close(w)
+    panic("expected redacted failure run for collect_feishu")
+  }
+  let h_after = match wb_core::read_health_or_quarantine(w, wb_core::path_join(home, "health.json")) {
+    Ok(h) => h
+    Err(e) => { td.close(w); panic(wb_core::core_error_message(e)) }
+  }
+  match h_after.sources.get("collect_feishu") {
+    Some(sh) => {
+      if sh.status != "fail" || sh.consecutive_fails < 1 {
+        td.close(w)
+        panic("health.json source fail count not incremented")
+      }
+    }
+    None => { td.close(w); panic("missing collect_feishu source in health.json") }
+  }
+
+  td.close(w)
+}
+
+test "scheduler_utf8_truncation_and_outcome_stdout_parsing" {
+  // Multi-byte UTF-8: each CJK char is 3 bytes
+  let cjk = "发票报销测试"
+  let t = truncate_utf8(cjk, 7)
+  if t != "发票" {
+    panic("expected valid UTF-8 boundary truncation to '发票', got '" + t + "'")
+  }
+  let multi_line = "some log line\n{\"task_id\":\"collect_dev\",\"status\":\"ok\",\"summary\":\"last line\"}\n"
+  match parse_task_outcome_stdout(multi_line.to_bytes()) {
+    Ok(o) => {
+      if o.task_id != wb_tasks::CollectDev || o.status != "ok" || o.summary != "last line" {
+        panic("bad parsed outcome")
+      }
+    }
+    Err(e) => panic("failed to parse last-line outcome: " + wb_core::core_error_message(e))
+  }
+}

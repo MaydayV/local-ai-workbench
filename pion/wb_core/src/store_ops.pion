@@ -1,0 +1,205 @@
+fn scrub(s : String) -> SqlArg { Txt(redact(s).text) }
+
+fn scrub_optional(s : Option[String]) -> SqlArg {
+  let v = s.unwrap_or("").trim()
+  if v.is_empty() { OptTxt(None) } else { scrub(v) }
+}
+
+fn note_arg(note : Option[String]) -> SqlArg {
+  match note { Some(s) => Txt(s.trim()), None => OptTxt(None) }
+}
+
+pub fn insert_item(store : Store, event_id : Option[Int64], channel : String, chat : String, priority : String,
+  kind : String, relation : String, title : String, summary : String, source : String, provenance : String, occurred_at : String) -> Result[Int64, CoreError] {
+  insert_item_full(store,event_id,channel,chat,priority,kind,relation,title,summary,source,provenance,occurred_at,"","","","")
+}
+
+pub fn insert_item_full(store : Store, event_id : Option[Int64], channel : String, chat : String, priority : String,
+  kind : String, relation : String, title : String, summary : String, source : String, provenance : String, occurred_at : String,
+  entity : String, action : String, owner : String, due : String) -> Result[Int64, CoreError] {
+  insert_store(store,"INSERT INTO items ( event_id, channel, chat_id, priority, kind, relation, title, summary, source_ref, " +
+    "provenance, status, occurred_at, created_at, updated_at, entity, action_needed, owner, due ) " +
+    "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'open', ?11, strftime('%Y-%m-%dT%H:%M:%fZ','now'), " +
+    "strftime('%Y-%m-%dT%H:%M:%fZ','now'), ?12, ?13, ?14, ?15)",
+    [OptNum(event_id), Txt(channel), Txt(chat), Txt(priority), Txt(kind), Txt(relation), scrub(title), scrub(summary),
+      Txt(source), Txt(provenance), Txt(occurred_at), scrub(entity), scrub(action), scrub(owner), scrub(due)])
+}
+
+pub fn list_open_items(store : Store, limit : Int) -> Result[Array[ItemRow], CoreError] {
+  select_store(store,"SELECT " + ITEMS_COLS + " FROM items WHERE status='open' ORDER BY priority,COALESCE(unixepoch(occurred_at),0) DESC,id DESC LIMIT ?",
+    [row_limit(limit)],read_items)
+}
+
+pub fn get_item_by_id(store : Store, id : Int64) -> Result[Option[ItemRow], CoreError] {
+  Ok(first_row(select_store(store,"SELECT " + ITEMS_COLS + " FROM items WHERE id=?",[Num(id)],read_items)?))
+}
+
+pub fn list_due_snoozed_items(store : Store, now : String, limit : Int) -> Result[Array[ItemRow], CoreError] {
+  valid_time(now)?
+  select_store(store,"SELECT " + ITEMS_COLS + " FROM items WHERE status='open' AND snoozed_until!='' AND unixepoch(snoozed_until)<=unixepoch(?) ORDER " +
+    "BY unixepoch(snoozed_until),id LIMIT ?",
+    [Txt(now), row_limit(limit)],read_items)
+}
+
+pub fn clear_item_snooze_if_matches(store : Store, id : Int64, expected : String, now : String) -> Result[Bool, CoreError] {
+  if id <= 0L || expected.trim().is_empty() { return Ok(false) }
+  valid_time(now)?
+  change(store,"UPDATE items SET snoozed_until = '', updated_at = ?1 WHERE id = ?2 AND status = 'open' AND snoozed_until = ?3",
+    [Txt(now), Num(id), Txt(expected.trim())])
+}
+
+fn check_status(status : Option[String], item : Bool) -> Result[SqlArg, CoreError] {
+  if status is Some(raw) {
+    let v = raw.trim()
+    let allowed = if item { ["open","done","ignored"] } else { ["todo","doing","overdue","open","done","cancelled"] }
+    if !allowed.contains(v) { return Err(InvalidInput("invalid status")) }
+    return Ok(Txt(v))
+  }
+  Ok(OptTxt(None))
+}
+
+pub fn update_item_status_and_note(store : Store, id : Int64, status : Option[String], note : Option[String], snooze : Option[String], now : String) -> Result[ItemRow, CoreError] {
+  if id <= 0L || (status.is_none() && note.is_none() && snooze.is_none()) { return Err(InvalidInput("invalid item update")) }
+  valid_time(now)?
+  let st = check_status(status,true)?
+  let sn = snooze.unwrap_or("").trim()
+  if !sn.is_empty() { valid_time(sn)? }
+  write_store(store, fn(db : SqliteDb) -> Result[ItemRow, CoreError] {
+    required_row(query(db,"UPDATE items SET status=coalesce(?1,status),resolution_note=coalesce(substr(?2,1,4000),resolution_note)," +
+      "snoozed_until=coalesce(?3,CASE WHEN ?1 IN ('done','ignored') THEN '' ELSE snoozed_until END)," +
+      "updated_at=?4 WHERE id=?5 RETURNING " + ITEMS_COLS,
+      [st,note_arg(note),note_arg(snooze), Txt(now), Num(id)],read_items)?)
+  })
+}
+
+pub fn insert_promise(store : Store, direction : String, text : String, counterpart : String, owner : String, due : String, source : String) -> Result[Int64, CoreError] {
+  insert_promise_with_status(store,direction,"todo",text,counterpart,owner,due,source)
+}
+
+pub fn insert_promise_with_status(store : Store, direction : String, status : String, text : String, counterpart : String, owner : String, due : String, source : String) -> Result[Int64, CoreError] {
+  insert_store(store,"INSERT INTO promises ( direction, status, text, counterpart, owner, due, source_ref, created_at, " +
+    "updated_at ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, strftime('%Y-%m-%dT%H:%M:%fZ','now'), " +
+    "strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
+    [Txt(direction), Txt(status), scrub(text), scrub(counterpart), scrub(owner), scrub(due), Txt(source)])
+}
+
+pub fn list_promises(store : Store, status : Option[String], limit : Int) -> Result[Array[PromiseRow], CoreError] {
+  list_promises_filtered(store,None,status,limit)
+}
+
+pub fn list_promises_filtered(store : Store, direction : Option[String], status : Option[String], limit : Int) -> Result[Array[PromiseRow], CoreError] {
+  let (a,b) = match ascii_lower(direction.unwrap_or("").trim()) {
+    "i_owe" | "outbound" => (Txt("i_owe"), Txt("outbound"))
+    "they_owe" | "inbound" => (Txt("they_owe"), Txt("inbound"))
+    other => (filter_text(Some(other)), OptTxt(None))
+  }
+  select_store(store,"SELECT " + PROMISES_COLS + " FROM promises WHERE (?1 IS NULL OR direction IN (?1,?2)) AND (?3 IS NULL OR status=?3) " +
+    "ORDER BY COALESCE(unixepoch(created_at),0) DESC,id DESC LIMIT ?4",
+    [a,b, filter_text(status), row_limit(limit)],read_promises)
+}
+
+pub fn get_promise_by_id(store : Store, id : Int64) -> Result[Option[PromiseRow], CoreError] {
+  Ok(first_row(select_store(store,"SELECT " + PROMISES_COLS + " FROM promises WHERE id=?",[Num(id)],read_promises)?))
+}
+
+pub fn update_promise_status_and_note(store : Store, id : Int64, status : Option[String], note : Option[String], now : String) -> Result[PromiseRow, CoreError] {
+  if id <= 0L || (status.is_none() && note.is_none()) { return Err(InvalidInput("invalid promise update")) }
+  valid_time(now)?
+  let st = check_status(status,false)?
+  write_store(store, fn(db : SqliteDb) -> Result[PromiseRow, CoreError] {
+    required_row(query(db,"UPDATE promises SET status=coalesce(?,status),resolution_note=coalesce(substr(?,1,4000),resolution_note)," +
+      "updated_at=? WHERE id=? RETURNING " + PROMISES_COLS,
+      [st,note_arg(note), Txt(now), Num(id)],read_promises)?)
+  })
+}
+
+pub fn list_recent_resolved_notes(store : Store, limit : Int) -> Result[Array[(String,String,String,String)], CoreError] {
+  select_store(store,"SELECT kind_tag, label, status, resolution_note FROM ( SELECT 'item' AS kind_tag, title AS label, status," +
+    " resolution_note, updated_at FROM items WHERE trim(resolution_note) != '' UNION ALL SELECT 'promise' AS " +
+    "kind_tag, text AS label, status, resolution_note, updated_at FROM promises " +
+    "WHERE trim(resolution_note) != '' ) ORDER BY COALESCE(unixepoch(updated_at), 0) DESC, updated_at DESC " +
+    "LIMIT ?1",
+    [row_limit(limit)],fn(st : SqliteStmt) -> (String,String,String,String) {
+      (stmt_col_text(st,0),stmt_col_text(st,1),stmt_col_text(st,2),stmt_col_text(st,3))
+  })
+}
+
+fn compact_note(raw : String) -> String {
+  raw.replace(" ","").replace("\t","").replace("\n","").replace("\r","").replace("　","")
+}
+
+fn progress_note(db : SqliteDb, old : String, update : String, now : String) -> Result[String, CoreError] {
+  let clean = redact(update.trim()).text
+  if clean.is_empty() || compact_note(old).contains(compact_note(clean)) { return Ok(old) }
+  let prefix = if old.trim().is_empty() { "" } else { old.trim() + "\n" }
+  let stamp = now.slice(5,10) + " " + now.slice(11,16)
+  let combined = prefix + "[进展 " + stamp + "] " + clean
+  if char_count(combined) <= 2000 { return Ok(combined) }
+  let first = combined.split("\n")[0]
+  required_row(query(db,"SELECT substr(?1,1,400)||char(10)||'…'||char(10)||substr(?2,-(1997-min(400,length(?1))))",
+    [Txt(first), Txt(combined)],read_string)?)
+}
+
+pub fn merge_item_progress(store : Store, id : Int64, status : Option[String], update : String, action : Option[String], owner : Option[String], due : Option[String], now : String) -> Result[Option[ItemRow], CoreError] {
+  if id <= 0L { return Ok(None) }
+  valid_time(now)?
+  let st = check_status(status,true)?
+  write_store(store, fn(db : SqliteDb) -> Result[Option[ItemRow], CoreError] {
+    let old = first_row(query(db,"SELECT summary FROM items WHERE id=?",[Num(id)],read_string)?)
+    if old.is_none() { return Ok(None) }
+    let note = progress_note(db,old.unwrap_or(""),update,now)?
+    Ok(first_row(query(db,"UPDATE items SET status=coalesce(?1,status),snoozed_until=CASE WHEN ?1 IN ('done','ignored') THEN '' " +
+      "ELSE snoozed_until END,summary=?2,action_needed=coalesce(?3,action_needed),owner=coalesce(?4,owner)," +
+      "due=coalesce(?5,due),updated_at=?6 WHERE id=?7 RETURNING " + ITEMS_COLS,
+      [st, Txt(note),scrub_optional(action),scrub_optional(owner),scrub_optional(due), Txt(now), Num(id)],read_items)?))
+  })
+}
+
+pub fn merge_promise_progress(store : Store, id : Int64, status : Option[String], update : String, due : Option[String], now : String) -> Result[Option[PromiseRow], CoreError] {
+  if id <= 0L { return Ok(None) }
+  valid_time(now)?
+  let st = check_status(status,false)?
+  write_store(store, fn(db : SqliteDb) -> Result[Option[PromiseRow], CoreError] {
+    let old = first_row(query(db,"SELECT resolution_note FROM promises WHERE id=?",[Num(id)],read_string)?)
+    if old.is_none() { return Ok(None) }
+    let note = progress_note(db,old.unwrap_or(""),update,now)?
+    Ok(first_row(query(db,"UPDATE promises SET status=coalesce(?,status),resolution_note=?,due=coalesce(?,due),updated_at=? WHERE id=? RETURNING " + PROMISES_COLS,
+      [st, Txt(note),scrub_optional(due), Txt(now), Num(id)],read_promises)?))
+  })
+}
+
+pub fn upsert_recurring_issue(store : Store, bucket : String, vendor : String, symptom : String, fix : String, seen : String) -> Result[Unit, CoreError] {
+  upsert_recurring_issue_with_ref(store,bucket,vendor,symptom,fix,"",seen)
+}
+
+pub fn upsert_recurring_issue_with_ref(store : Store, bucket : String, vendor : String, symptom : String, fix : String, source : String, seen : String) -> Result[Unit, CoreError] {
+  let _ = change(store,"INSERT INTO recurring_issues ( bucket, model_or_vendor, symptom, root_cause_or_fix, occurrence_count, " +
+    "last_seen_at, created_at, updated_at, source_ref ) " +
+    "VALUES (?1, ?2, ?3, ?4, 1, ?5, strftime('%Y-%m-%dT%H:%M:%fZ','now'), strftime('%Y-%m-%dT%H:%M:%fZ'," +
+    "'now'), ?6) ON CONFLICT(bucket, model_or_vendor, symptom) DO UPDATE " +
+    "SET occurrence_count = recurring_issues.occurrence_count + 1, root_cause_or_fix = CASE WHEN " +
+    "excluded.root_cause_or_fix != '' THEN excluded.root_cause_or_fix ELSE recurring_issues.root_cause_or_fix " +
+    "END, source_ref = CASE WHEN excluded.source_ref != '' THEN excluded.source_ref ELSE " +
+    "recurring_issues.source_ref END, last_seen_at = excluded.last_seen_at, updated_at = excluded.updated_at",
+    [Txt(bucket), scrub(vendor), scrub(symptom), scrub(fix), Txt(seen), Txt(source)])?
+  Ok(())
+}
+
+pub fn list_issues(store : Store, bucket : Option[String], limit : Int) -> Result[Array[RecurringIssueRow], CoreError] {
+  select_store(store,"SELECT " + RECURRING_ISSUES_COLS + " FROM recurring_issues WHERE (?1 IS NULL OR bucket=?1) " +
+    "ORDER BY occurrence_count DESC,COALESCE(unixepoch(last_seen_at),0) DESC,id DESC LIMIT ?2",
+    [filter_text(bucket), row_limit(limit)],read_recurring_issues)
+}
+
+pub fn update_recurring_issue_fix(store : Store, id : Int64, fix : String, now : String) -> Result[RecurringIssueRow, CoreError] {
+  if id <= 0L { return Err(InvalidInput("invalid issue id")) }
+  valid_time(now)?
+  write_store(store, fn(db : SqliteDb) -> Result[RecurringIssueRow, CoreError] {
+    required_row(query(db,"UPDATE recurring_issues SET root_cause_or_fix=substr(?,1,4000),updated_at=? WHERE id=? RETURNING " + RECURRING_ISSUES_COLS,
+      [Txt(fix.trim()), Txt(now), Num(id)],read_recurring_issues)?)
+  })
+}
+
+pub fn delete_recurring_issue(store : Store, id : Int64) -> Result[Bool, CoreError] {
+  change(store,"DELETE FROM recurring_issues WHERE id=?",[Num(id)])
+}

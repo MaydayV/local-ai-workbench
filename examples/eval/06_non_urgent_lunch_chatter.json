@@ -1,0 +1,8 @@
+{
+  "id": "eval_06_non_urgent_lunch_chatter",
+  "category": "non_urgent",
+  "channel": "wechat",
+  "sender": "Colleague A",
+  "text": "Anyone joining coffee downstairs at 3pm?",
+  "expected_priority": "P3"
+}

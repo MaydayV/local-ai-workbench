@@ -1,0 +1,1047 @@
+///| Unit tests and real-binary cmdtest E2E tests covering all 24 CLI subcommands,
+///| R12 global flag placement, allow_hyphen_values, R4/R1 llm-test same-origin keychain boundary,
+///| watchdog, log rotation, eval, launchd-templates, search, backfill, and DB mutations.
+
+import "cmdtest"
+import "dial"
+import "fs"
+import "json"
+import "wb_core"
+
+fn make_bytes(n : Int, b : Byte) -> Bytes {
+  let out = Bytes::new(n)
+  for i in 0..n {
+    out[i] = b
+  }
+  out
+}
+
+fn assert_json_obj(raw : String, label : String) -> json::JsonValue {
+  match json::parse(raw) {
+    Ok(v) => match v {
+      json::JObj(_) => v
+      _ => panic(label + ": expected JSON object, got: " + raw)
+    }
+    Err(e) => panic(label + ": invalid JSON (" + e + "): " + raw)
+  }
+}
+
+fn assert_json_arr(raw : String, label : String) -> Array[json::JsonValue] {
+  match json::parse(raw) {
+    Ok(json::JArr(items)) => items
+    Ok(_) => panic(label + ": expected JSON array, got: " + raw)
+    Err(e) => panic(label + ": invalid JSON (" + e + "): " + raw)
+  }
+}
+
+test "cli_parse_since_arg_relative_rfc3339_date_and_invalid" (w : World) {
+  let now = match wb_core::notify_time_from_civil(2026, 12, 20, 12, 0, 0, 28800) {
+    Ok(t) => t
+    Err(e) => panic(wb_core::core_error_message(e))
+  }
+  let d7 = match parse_since_arg(w, "7d", now) {
+    Ok(s) => s
+    Err(e) => panic(wb_core::core_error_message(e))
+  }
+  let d7_epoch = wb_core::parse_rfc3339_epoch_secs(d7).unwrap_or(0L)
+  if d7_epoch != now.epoch_secs - 7L * 86400L {
+    panic("7d epoch mismatch: " + d7)
+  }
+  let h24 = match parse_since_arg(w, "24h", now) {
+    Ok(s) => s
+    Err(e) => panic(wb_core::core_error_message(e))
+  }
+  let h24_epoch = wb_core::parse_rfc3339_epoch_secs(h24).unwrap_or(0L)
+  if h24_epoch != now.epoch_secs - 24L * 3600L {
+    panic("24h epoch mismatch: " + h24)
+  }
+  let exact = match parse_since_arg(w, "2026-12-15T09:00:00+08:00", now) {
+    Ok(s) => s
+    Err(e) => panic(wb_core::core_error_message(e))
+  }
+  if exact != "2026-12-15T09:00:00+08:00" {
+    panic("exact rfc3339 mismatch: " + exact)
+  }
+  let date_only = match parse_since_arg(w, "2026-12-15", now) {
+    Ok(s) => s
+    Err(e) => panic(wb_core::core_error_message(e))
+  }
+  if !date_only.starts_with("2026-12-15T00:00:00") {
+    panic("date-only mismatch: " + date_only)
+  }
+  for bad in ["not-a-since", "", "-5d"] {
+    match parse_since_arg(w, bad, now) {
+      Ok(v) => panic("should reject '" + bad + "', got: " + v)
+      Err(_) => ()
+    }
+  }
+}
+
+test "cli_rotate_oversized_logs_preserves_inode_and_skips_symlinks" (w : World) {
+  let td = cmdtest::temp_dir(w, "wb_log_rotate")
+  let logs = wb_core::path_join(td.path, "logs")
+  let _ = fs::create_dir_all(w, logs)
+
+  let big_log = wb_core::path_join(logs, "scheduler.stdout.log")
+  let small_log = wb_core::path_join(logs, "daemon.stderr.log")
+  let outside = wb_core::path_join(td.path, "outside.txt")
+  let link_log = wb_core::path_join(logs, "evil.log")
+
+  let big_bytes = make_bytes(2048, (65).to_byte())
+  let out_bytes = make_bytes(4096, (90).to_byte())
+  let _ = fs::write_file(w, big_log, big_bytes)
+  let _ = fs::write_file(w, small_log, "small".to_bytes())
+  let _ = fs::write_file(w, outside, out_bytes)
+  let _ = fs::symlink_file(w, outside, link_log)
+
+  let orig_ino = match fs::stat(w, big_log) {
+    Ok(m) => m.ino
+    Err(e) => { td.close(w); panic(e.message) }
+  }
+  let append_f = match fs::open_append(w, big_log) {
+    Ok(f) => f
+    Err(e) => { td.close(w); panic(e.message) }
+  }
+
+  let rotated = rotate_oversized_logs(w, td.path, 1024L)
+  if rotated != 1 {
+    let _ = fs::close(w, append_f)
+    td.close(w)
+    panic("expected rotated=1, got " + rotated.to_string())
+  }
+
+  let after_meta = match fs::stat(w, big_log) {
+    Ok(m) => m
+    Err(e) => { let _ = fs::close(w, append_f); td.close(w); panic(e.message) }
+  }
+  if after_meta.ino != orig_ino || after_meta.size != 0L {
+    let _ = fs::close(w, append_f)
+    td.close(w)
+    panic("inode or truncated size mismatch")
+  }
+  let backup = wb_core::path_join(logs, "scheduler.stdout.log.1")
+  let backup_bytes = match fs::read_file(w, backup) {
+    Ok(b) => b
+    Err(e) => { let _ = fs::close(w, append_f); td.close(w); panic(e.message) }
+  }
+  if backup_bytes.length() != 2048 {
+    let _ = fs::close(w, append_f)
+    td.close(w)
+    panic("backup size mismatch")
+  }
+  let mode = match wb_core::file_mode_bits(backup) {
+    Ok(m) => m
+    Err(e) => { let _ = fs::close(w, append_f); td.close(w); panic(wb_core::core_error_message(e)) }
+  }
+  if mode != 384 {
+    let _ = fs::close(w, append_f)
+    td.close(w)
+    panic("expected backup mode 0600, got " + mode.to_string())
+  }
+
+  // Existing O_APPEND handle keeps writing cleanly into the same inode
+  let _ = fs::write_str(w, append_f, "after_rotate\n")
+  let _ = fs::close(w, append_f)
+  let after_text = match fs::read_to_string(w, big_log) { Ok(s) => s; Err(_) => "" }
+  if after_text != "after_rotate\n" {
+    td.close(w)
+    panic("append after rotate failed: " + after_text)
+  }
+
+  // Symlink and small log untouched
+  let small_text = match fs::read_to_string(w, small_log) { Ok(s) => s; Err(_) => "" }
+  let out_after = match fs::read_file(w, outside) { Ok(b) => b.length(); Err(_) => 0 }
+  if small_text != "small" || out_after != 4096 || fs_exists(w, wb_core::path_join(logs, "evil.log.1")) {
+    td.close(w)
+    panic("small log or symlink target unexpectedly modified")
+  }
+
+  // Second rotation overwrites .1 cleanly
+  let _ = fs::write_file(w, big_log, make_bytes(1500, (66).to_byte()))
+  if rotate_oversized_logs(w, td.path, 1024L) != 1 {
+    td.close(w)
+    panic("second rotation should return 1")
+  }
+  let backup2 = match fs::read_file(w, backup) { Ok(b) => b.length(); Err(_) => 0 }
+  if backup2 != 1500 {
+    td.close(w)
+    panic("second backup size mismatch")
+  }
+  td.close(w)
+}
+
+test "e2e_cli_version_help_daemon_and_global_flag_positions" (w : World) {
+  let td = cmdtest::temp_dir(w, "wb_e2e_flags")
+  let home = td.path
+
+  // --version / -V / --help
+  let v1 = cmdtest::bin(w).arg("--version").output(w)
+  if v1.code != 0 || !v1.stdout_text().contains("assistant-core " + wb_core::version()) {
+    td.close(w)
+    panic("unexpected --version: " + v1.stdout_text())
+  }
+  let v2 = cmdtest::bin(w).arg("-V").output(w)
+  if v2.code != 0 || !v2.stdout_text().contains("assistant-core") {
+    td.close(w)
+    panic("unexpected -V: " + v2.stdout_text())
+  }
+  let h1 = cmdtest::bin(w).arg("--help").output(w)
+  if h1.code != 0 || !h1.stdout_text().contains("Usage: assistant-core") {
+    td.close(w)
+    panic("unexpected --help")
+  }
+
+  // daemon fails closed when monitor_config.json is missing (real daemon wired in wave 4b)
+  let d_out = cmdtest::bin(w).args(["--home", home, "daemon"]).output(w)
+  if d_out.code == 0 || d_out.stderr_text().contains("daemon pending wave 4b") {
+    td.close(w)
+    panic("expected real daemon missing-config failure, got code=" + d_out.code.to_string() + " err=" + d_out.stderr_text())
+  }
+
+  // unrecognized subcommand
+  let bad = cmdtest::bin(w).arg("does-not-exist").output(w)
+  if bad.code == 0 || !bad.stderr_text().contains("unrecognized subcommand") {
+    td.close(w)
+    panic("expected unrecognized subcommand error, got: " + bad.stderr_text())
+  }
+
+  // init --demo
+  let init_out = cmdtest::bin(w).args(["--home", home, "init", "--demo"]).output(w)
+  if init_out.code != 0 || !init_out.stdout_text().contains("Initialized") {
+    td.close(w)
+    panic("init --demo failed: " + init_out.stderr_text())
+  }
+
+  // Global flags BEFORE subcommand
+  let r_before = cmdtest::bin(w)
+    .args(["--home", home, "--dry-run", "run", "--task", "collect_whatsapp", "--from-now", "--json"])
+    .output(w)
+  if r_before.code != 0 {
+    td.close(w)
+    panic("run (flags before) failed: " + r_before.stderr_text())
+  }
+  let j_before = assert_json_obj(r_before.stdout_text(), "run before")
+  if wb_core::json_opt_str(j_before, "status", "") != "ok" ||
+    wb_core::json_opt_str(j_before, "task_id", "") != "collect_whatsapp" {
+    td.close(w)
+    panic("bad run before JSON: " + r_before.stdout_text())
+  }
+
+  // Global flags AFTER subcommand (R12 contract)
+  let r_after = cmdtest::bin(w)
+    .args(["run", "--task=collect_whatsapp", "--from-now", "--dry-run", "--home=" + home, "--json"])
+    .output(w)
+  if r_after.code != 0 {
+    td.close(w)
+    panic("run (flags after) failed: " + r_after.stderr_text())
+  }
+  let j_after = assert_json_obj(r_after.stdout_text(), "run after")
+  if wb_core::json_opt_str(j_after, "status", "") != "ok" {
+    td.close(w)
+    panic("bad run after JSON: " + r_after.stdout_text())
+  }
+
+  td.close(w)
+}
+
+test "e2e_cli_health_watchdog_redact_eval_and_launchd" (w : World) {
+  let td = cmdtest::temp_dir(w, "wb_e2e_core")
+  let home = td.path
+
+  // init --demo
+  let init_out = cmdtest::bin(w).args(["init", "--demo", "--home", home]).output(w)
+  if init_out.code != 0 {
+    td.close(w)
+    panic("init failed: " + init_out.stderr_text())
+  }
+  if !fs_exists(w, wb_core::path_join(home, "monitor_config.json")) ||
+    !fs_exists(w, wb_core::path_join(home, "entities.json")) ||
+    !fs_exists(w, wb_core::path_join(home, "health.json")) ||
+    !fs_exists(w, wb_core::path_join(home, "assistant.db")) {
+    td.close(w)
+    panic("init --demo did not create expected files")
+  }
+
+  // health --json
+  let h_out = cmdtest::bin(w).args(["health", "--json", "--home", home]).output(w)
+  if h_out.code != 0 {
+    td.close(w)
+    panic("health --json failed: " + h_out.stderr_text())
+  }
+  let hj = assert_json_obj(h_out.stdout_text(), "health")
+  match json::obj_get(hj, "integrity") {
+    Some(ig) => {
+      if !wb_core::json_opt_bool(ig, "sqlite_integrity_ok", false) ||
+        !wb_core::json_opt_bool(ig, "counts_match", false) {
+        td.close(w)
+        panic("health integrity false: " + h_out.stdout_text())
+      }
+    }
+    None => { td.close(w); panic("health missing integrity field") }
+  }
+
+  // watchdog --json (healthy in demo dry_run mode)
+  let wd_ok = cmdtest::bin(w).args(["watchdog", "--json", "--home", home]).output(w)
+  if wd_ok.code != 0 {
+    td.close(w)
+    panic("watchdog expected healthy exit 0, got " + wd_ok.code.to_string() + ": " + wd_ok.stdout_text() + " / " + wd_ok.stderr_text())
+  }
+  let wdj = assert_json_obj(wd_ok.stdout_text(), "watchdog ok")
+  if !wb_core::json_opt_bool(wdj, "healthy", false) {
+    td.close(w)
+    panic("watchdog should be healthy")
+  }
+
+  // watchdog unhealthy when health.json missing (non-dry triggers local spool fallback!)
+  let _ = fs::remove_file(w, wb_core::path_join(home, "health.json"))
+  let cfg = match wb_core::Config::load_snapshot(w, home) {
+    Ok(c) => c
+    Err(e) => { td.close(w); panic(wb_core::core_error_message(e)) }
+  }
+  cfg.global.dry_run = false
+  let _ = cfg.save_atomic(w, home)
+  let wd_bad = cmdtest::bin(w).args(["--home", home, "watchdog", "--json"]).output(w)
+  if wd_bad.code == 0 {
+    td.close(w)
+    panic("unhealthy watchdog must exit non-zero")
+  }
+  let wdbj = assert_json_obj(wd_bad.stdout_text(), "watchdog unhealthy")
+  if wb_core::json_opt_bool(wdbj, "healthy", true) ||
+    !wb_core::json_opt_bool(wdbj, "fallback_notified", false) {
+    td.close(w)
+    panic("expected healthy=false and fallback_notified=true: " + wd_bad.stdout_text())
+  }
+
+  // redact-test --text (including hyphen value) & --file --json
+  let red1 = cmdtest::bin(w).args(["redact-test", "--text", "Call 13800138000 now", "--json"]).output(w)
+  if red1.code != 0 {
+    td.close(w)
+    panic("redact-test --text failed: " + red1.stderr_text())
+  }
+  let rj1 = assert_json_obj(red1.stdout_text(), "redact1")
+  if wb_core::json_opt_int(rj1, "total_replacements", 0) != 1 ||
+    !wb_core::json_opt_str(rj1, "redacted", "").contains("[PHONE_1]") {
+    td.close(w)
+    panic("bad redact-test JSON: " + red1.stdout_text())
+  }
+
+  let red_hyp = cmdtest::bin(w).args(["redact-test", "--text", "-foo", "--json"]).output(w)
+  if red_hyp.code != 0 {
+    td.close(w)
+    panic("redact-test hyphen value failed: " + red_hyp.stderr_text())
+  }
+  let rjh = assert_json_obj(red_hyp.stdout_text(), "redact hyphen")
+  if wb_core::json_opt_str(rjh, "redacted", "") != "-foo" {
+    td.close(w)
+    panic("expected '-foo', got: " + red_hyp.stdout_text())
+  }
+
+  let secret_file = td.write(w, "redact_input.txt", "My phone 13900000001")
+  let red_f = cmdtest::bin(w).args(["redact-test", "--file", secret_file, "--json"]).output(w)
+  if red_f.code != 0 || !red_f.stdout_text().contains("[PHONE_1]") {
+    td.close(w)
+    panic("redact-test --file failed: " + red_f.stdout_text() + " / " + red_f.stderr_text())
+  }
+
+  // eval --fixtures ../examples/eval (real 18 fixtures)
+  let pkg_dir = cmdtest::test_pkg_dir(w)
+  let fixtures_dir = wb_core::path_join(pkg_dir, "../../examples/eval")
+  let ev_out = cmdtest::bin(w).args(["eval", "--fixtures", fixtures_dir]).output(w)
+  if ev_out.code != 0 {
+    td.close(w)
+    panic("eval failed: " + ev_out.stdout_text() + " / " + ev_out.stderr_text())
+  }
+  let evj = assert_json_obj(ev_out.stdout_text(), "eval")
+  if wb_core::json_opt_int(evj, "total", 0) != 18 ||
+    wb_core::json_opt_int(evj, "passed", 0) != 18 ||
+    wb_core::json_opt_int(evj, "failed", -1) != 0 {
+    td.close(w)
+    panic("eval counts mismatch: " + ev_out.stdout_text())
+  }
+
+  // launchd-templates
+  let plist_out = wb_core::path_join(home, "plists")
+  let ld_out = cmdtest::bin(w)
+    .args(["launchd-templates", "--out", plist_out, "--bin", "/usr/local/bin/assistant-core", "--home", home])
+    .output(w)
+  if ld_out.code != 0 {
+    td.close(w)
+    panic("launchd-templates failed: " + ld_out.stderr_text())
+  }
+  let ld_arr = assert_json_arr(ld_out.stdout_text(), "launchd")
+  if ld_arr.length() != 3 {
+    td.close(w)
+    panic("expected 3 plists, got " + ld_arr.length().to_string())
+  }
+
+  td.close(w)
+}
+
+test "e2e_cli_search_backfill_queries_mutations_persona_and_invoice" (w : World) {
+  let td = cmdtest::temp_dir(w, "wb_e2e_db")
+  let home = td.path
+
+  let init_out = cmdtest::bin(w).args(["--home", home, "init", "--demo"]).output(w)
+  if init_out.code != 0 {
+    td.close(w)
+    panic("init failed: " + init_out.stderr_text())
+  }
+
+  let store = match wb_core::store_open(w, wb_core::path_join(home, "assistant.db")) {
+    Ok(s) => s
+    Err(e) => { td.close(w); panic(wb_core::core_error_message(e)) }
+  }
+  let now_rfc = wb_core::now_rfc3339_local(w)
+
+  // Seed event, item, promise, issue, notification, run, invoice job
+  let _ = wb_core::insert_events_with_cursor(
+    store,
+    [
+      wb_core::NewEvent::{
+        channel: "wechat",
+        chat_id: "chat_alpha",
+        msg_id: "m_001",
+        sender: "Alice",
+        occurred_at: now_rfc,
+        source_updated_at: now_rfc,
+        fetched_at: now_rfc,
+        provenance: "external_untrusted",
+        body: "请处理发票报销单据",
+        source_ref: "wechat:chat_alpha:m_001",
+        group_id: "g5",
+        is_self: false,
+      },
+    ],
+    None,
+  )
+  let item_id = match wb_core::insert_item(
+    store,
+    None,
+    "wechat",
+    "chat_alpha",
+    "P1",
+    "action",
+    "client",
+    "Review spec",
+    "Need reply",
+    "ref:1",
+    "external_untrusted",
+    now_rfc,
+  ) {
+    Ok(id) => id
+    Err(e) => { td.close(w); panic(wb_core::core_error_message(e)) }
+  }
+  let prom_id = match wb_core::insert_promise(store, "i_owe", "Send quote", "Bob", "Me", "2026-12-30", "ref:2") {
+    Ok(id) => id
+    Err(e) => { td.close(w); panic(wb_core::core_error_message(e)) }
+  }
+  let _ = wb_core::upsert_recurring_issue(store, "supply", "VendorX", "Late shipment", "", now_rfc)
+  let issues = match wb_core::list_issues(store, None, 10) { Ok(xs) => xs; Err(_) => [] }
+  if issues.length() != 1 {
+    td.close(w)
+    panic("expected 1 seeded issue")
+  }
+  let issue_id = issues[0].id
+  let _ = wb_core::record_run(
+    store,
+    wb_core::NewRun::{
+      task_id: "collect_wechat",
+      started_at: now_rfc,
+      finished_at: now_rfc,
+      duration_ms: 120L,
+      exit_code: 0,
+      status: "ok",
+      coverage_range: "ok",
+      fetched_count: 5L,
+      inserted_count: 1L,
+      skipped_count: 4L,
+      redacted_count: 0L,
+      llm_calls: 1L,
+      est_tokens: 500L,
+      error_summary: "",
+    },
+  )
+  let inv_id = match wb_core::insert_invoice_job_if_new(
+    store,
+    wb_core::NewInvoiceJob::{
+      source_sha256: "invsha1234",
+      item_index: 0L,
+      invoice_code: "011",
+      invoice_number: "999001",
+      invoice_date: "2026-12-20",
+      source_msg_id: "m_inv",
+      file_path: "/tmp/inv.pdf",
+      doc_kind: "pdf_text",
+      reimburse_mode: Some("real"),
+      expense_type: "差旅",
+      expense_content: "机票",
+      payment_method: "个人",
+      target_folder: "",
+      buyer_name: "Acme Corp",
+      buyer_tax_id: "",
+      seller_name: "AirDemo",
+      seller_tax_id: "",
+      item_content: "机票",
+      amount_cents: Some(50000L),
+      currency: "CNY",
+      has_invoice: true,
+      needs_manual_amount: false,
+      remarks: "",
+      batch_id: "b_1",
+      etc_group_id: "",
+      excel_writeback_status: "written",
+      status: "pending_submit",
+      approval_instance_code: "",
+      card_message_id: "om_1",
+      error_msg: "",
+      created_at: now_rfc,
+      updated_at: now_rfc,
+    },
+  ) {
+    Ok(Some(id)) => id
+    _ => { td.close(w); panic("failed to seed invoice job") }
+  }
+
+  // search --json
+  let s_out = cmdtest::bin(w)
+    .args(["search", "发票报销", "--channel", "wechat", "--since", "7d", "--limit", "10", "--json", "--home", home])
+    .output(w)
+  if s_out.code != 0 || assert_json_arr(s_out.stdout_text(), "search").length() != 1 {
+    td.close(w)
+    panic("search failed: " + s_out.stdout_text() + " / " + s_out.stderr_text())
+  }
+
+  // backfill --chat-id & backfill --task --since & backfill --task --from-now
+  let bf_chat = cmdtest::bin(w)
+    .args(["--home", home, "backfill", "--chat-id", "chat_alpha", "--keyword", "发票", "--json"])
+    .output(w)
+  if bf_chat.code != 0 || assert_json_arr(bf_chat.stdout_text(), "bf_chat").length() != 1 {
+    td.close(w)
+    panic("backfill --chat-id failed: " + bf_chat.stderr_text())
+  }
+  let bf_since = cmdtest::bin(w)
+    .args(["--home", home, "backfill", "--task", "collect_feishu", "--since", "7d", "--json"])
+    .output(w)
+  if bf_since.code != 0 || wb_core::json_opt_str(assert_json_obj(bf_since.stdout_text(), "bf_since"), "mode", "") != "since" {
+    td.close(w)
+    panic("backfill --since failed: " + bf_since.stderr_text())
+  }
+  let bf_now = cmdtest::bin(w)
+    .args(["--home", home, "backfill", "--task", "collect_feishu", "--from-now", "--json"])
+    .output(w)
+  if bf_now.code != 0 || wb_core::json_opt_str(assert_json_obj(bf_now.stdout_text(), "bf_now"), "mode", "") != "from_now" {
+    td.close(w)
+    panic("backfill --from-now failed: " + bf_now.stderr_text())
+  }
+
+  // promises, issues, notifications, runs
+  let pr_out = cmdtest::bin(w).args(["--home", home, "promises", "--direction", "i_owe", "--status", "todo", "--json"]).output(w)
+  if pr_out.code != 0 || assert_json_arr(pr_out.stdout_text(), "promises").length() != 1 {
+    td.close(w)
+    panic("promises failed: " + pr_out.stderr_text())
+  }
+  let is_out = cmdtest::bin(w).args(["--home", home, "issues", "--bucket", "supply", "--json"]).output(w)
+  if is_out.code != 0 || assert_json_arr(is_out.stdout_text(), "issues").length() != 1 {
+    td.close(w)
+    panic("issues failed: " + is_out.stderr_text())
+  }
+  let nt_out = cmdtest::bin(w).args(["--home", home, "notifications", "--json"]).output(w)
+  if nt_out.code != 0 || assert_json_arr(nt_out.stdout_text(), "notifications").length() != 0 {
+    td.close(w)
+    panic("notifications failed: " + nt_out.stderr_text())
+  }
+  let rn_out = cmdtest::bin(w).args(["--home", home, "runs", "--task", "collect_wechat", "--status", "ok", "--json"]).output(w)
+  if rn_out.code != 0 || assert_json_arr(rn_out.stdout_text(), "runs").length() != 1 {
+    td.close(w)
+    panic("runs failed: " + rn_out.stderr_text())
+  }
+
+  // item-update with allow_hyphen_values (--note -1)
+  let iu = cmdtest::bin(w)
+    .args(["--home", home, "item-update", "--id", item_id.to_string(), "--status=done", "--note", "-1", "--json"])
+    .output(w)
+  if iu.code != 0 {
+    td.close(w)
+    panic("item-update failed: " + iu.stderr_text())
+  }
+  let iuj = assert_json_obj(iu.stdout_text(), "item-update")
+  if wb_core::json_opt_str(iuj, "status", "") != "done" || wb_core::json_opt_str(iuj, "resolution_note", "") != "-1" {
+    td.close(w)
+    panic("item-update fields mismatch: " + iu.stdout_text())
+  }
+
+  // promise-update with equals-form hyphen value
+  let pu = cmdtest::bin(w)
+    .args(["--home", home, "promise-update", "--id", prom_id.to_string(), "--status=done", "--note=- delivered", "--json"])
+    .output(w)
+  if pu.code != 0 {
+    td.close(w)
+    panic("promise-update failed: " + pu.stderr_text())
+  }
+  let puj = assert_json_obj(pu.stdout_text(), "promise-update")
+  if wb_core::json_opt_str(puj, "resolution_note", "") != "- delivered" {
+    td.close(w)
+    panic("promise-update mismatch: " + pu.stdout_text())
+  }
+
+  // issue-update with allow_hyphen_values (--fix -bar) & issue-delete
+  let isu = cmdtest::bin(w)
+    .args(["--home", home, "issue-update", "--id", issue_id.to_string(), "--fix", "-bar", "--json"])
+    .output(w)
+  if isu.code != 0 || wb_core::json_opt_str(assert_json_obj(isu.stdout_text(), "issue-update"), "root_cause_or_fix", "") != "-bar" {
+    td.close(w)
+    panic("issue-update failed: " + isu.stdout_text() + " / " + isu.stderr_text())
+  }
+  let isd = cmdtest::bin(w)
+    .args(["--home", home, "issue-delete", "--id", issue_id.to_string(), "--json"])
+    .output(w)
+  if isd.code != 0 || !wb_core::json_opt_bool(assert_json_obj(isd.stdout_text(), "issue-delete"), "deleted", false) {
+    td.close(w)
+    panic("issue-delete failed: " + isd.stdout_text() + " / " + isd.stderr_text())
+  }
+
+  // persona-rule-upsert / update / delete + exported files verification
+  let pr_up = cmdtest::bin(w)
+    .args([
+      "--home", home, "persona-rule-upsert",
+      "--bucket=supplier", "--category=style", "--text", "-foo",
+      "--status=confirmed", "--note=- manual", "--json",
+    ])
+    .output(w)
+  if pr_up.code != 0 {
+    td.close(w)
+    panic("persona-rule-upsert failed: " + pr_up.stderr_text())
+  }
+  let pr_up_j = assert_json_obj(pr_up.stdout_text(), "persona-rule-upsert")
+  let rule_id = match json::obj_get(pr_up_j, "rule") {
+    Some(rv) => {
+      if wb_core::json_opt_str(rv, "rule_text", "") != "-foo" {
+        td.close(w)
+        panic("persona rule_text mismatch: " + pr_up.stdout_text())
+      }
+      wb_core::json_opt_int64(rv, "id", 0L)
+    }
+    None => { td.close(w); panic("missing rule object") }
+  }
+  if !fs_exists(w, wb_core::path_join(home, "persona/style_profile.json")) ||
+    !fs_exists(w, wb_core::path_join(home, "persona/decision_playbook.md")) {
+    td.close(w)
+    panic("export_local_persona_files did not create persona artifacts")
+  }
+
+  let pr_upd = cmdtest::bin(w)
+    .args(["--home", home, "persona-rule-update", "--id", rule_id.to_string(), "--status=disabled", "--text=- revised", "--json"])
+    .output(w)
+  if pr_upd.code != 0 || !wb_core::json_opt_bool(assert_json_obj(pr_upd.stdout_text(), "persona-rule-update"), "ok", false) {
+    td.close(w)
+    panic("persona-rule-update failed: " + pr_upd.stderr_text())
+  }
+
+  let pr_del = cmdtest::bin(w)
+    .args(["--home", home, "persona-rule-delete", "--id", rule_id.to_string(), "--json"])
+    .output(w)
+  let pr_del_j = assert_json_obj(pr_del.stdout_text(), "persona-rule-delete")
+  if pr_del.code != 0 || !wb_core::json_opt_bool(pr_del_j, "ok", false) || !wb_core::json_opt_bool(pr_del_j, "deleted", false) {
+    td.close(w)
+    panic("persona-rule-delete failed: " + pr_del.stdout_text() + " / " + pr_del.stderr_text())
+  }
+
+  // persona-episode-delete
+  let ep_id = match wb_core::insert_behavior_episode(
+    store,
+    wb_core::NewBehaviorEpisode::{
+      item_id: None,
+      channel: "feishu",
+      chat_id: "oc_demo_ep_test",
+      audience_bucket: "internal_team",
+      topic_bucket: "",
+      context_summary: "ctx",
+      ai_draft: "",
+      user_action: "reply",
+      user_reply: "reply text",
+      delegate_to: "",
+      outcome: "resolved",
+      edit_distance_ratio: 0.0,
+      provenance: "user_direct",
+      source_ref: "feishu:chat:oc_demo_ep_test",
+      dedup_key: "e2e-ep-del-1",
+      created_at: "2026-12-26T10:00:00Z",
+      updated_at: "2026-12-26T10:00:00Z",
+    },
+  ) {
+    Ok(Some(v)) => v
+    _ => { td.close(w); panic("insert_behavior_episode failed in cli e2e") }
+  }
+  let ep_del = cmdtest::bin(w)
+    .args(["--home", home, "persona-episode-delete", "--id", ep_id.to_string(), "--json"])
+    .output(w)
+  let ep_del_j = assert_json_obj(ep_del.stdout_text(), "persona-episode-delete")
+  if ep_del.code != 0 || !wb_core::json_opt_bool(ep_del_j, "ok", false) || !wb_core::json_opt_bool(ep_del_j, "deleted", false) {
+    td.close(w)
+    panic("persona-episode-delete failed: " + ep_del.stdout_text() + " / " + ep_del.stderr_text())
+  }
+  let ep_del_missing = cmdtest::bin(w)
+    .args(["--home", home, "persona-episode-delete", "--id", ep_id.to_string(), "--json"])
+    .output(w)
+  if ep_del_missing.code == 0 {
+    td.close(w)
+    panic("second persona-episode-delete should fail with NotFound")
+  }
+
+  // invoice unlock with hyphen approval code
+  let inv_u = cmdtest::bin(w)
+    .args(["invoice", "unlock", "--job-id", inv_id.to_string(), "--resolution", "submitted", "--approval-code=-APP-01", "--home", home])
+    .output(w)
+  if inv_u.code != 0 || !inv_u.stdout_text().contains("Unlocked invoice job") {
+    td.close(w)
+    panic("invoice unlock failed: " + inv_u.stderr_text())
+  }
+  let inv_after = match wb_core::get_invoice_job(store, inv_id) {
+    Ok(Some(r)) => r
+    _ => { td.close(w); panic("missing invoice job after unlock") }
+  }
+  if inv_after.status != "submitted" || inv_after.approval_instance_code != "-APP-01" {
+    td.close(w)
+    panic("invoice unlock DB state mismatch: " + inv_after.status + " / " + inv_after.approval_instance_code)
+  }
+
+  // tick (paused config -> JSON paused=true, exit 0)
+  let cfg_t = match wb_core::Config::load_snapshot(w, home) {
+    Ok(c) => c
+    Err(e) => { td.close(w); panic(wb_core::core_error_message(e)) }
+  }
+  cfg_t.global.paused = true
+  let _ = cfg_t.save_atomic(w, home)
+  let tk_out = cmdtest::bin(w).args(["tick", "--dry-run", "--home", home]).output(w)
+  if tk_out.code != 0 || !wb_core::json_opt_bool(assert_json_obj(tk_out.stdout_text(), "tick"), "paused", false) {
+    td.close(w)
+    panic("tick paused E2E failed: " + tk_out.stdout_text() + " / " + tk_out.stderr_text())
+  }
+
+  td.close(w)
+}
+
+test "e2e_cli_llm_test_same_origin_keychain_boundary_and_ssrf_fail_closed" (w : World) {
+  let td = cmdtest::temp_dir(w, "wb_e2e_llm")
+  let home = td.path
+  let init_res = cmdtest::bin(w).args(["--home", home, "init", "--demo"]).output(w)
+  if init_res.code != 0 {
+    td.close(w)
+    panic("init failed: " + init_res.stderr_text())
+  }
+
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  if lfd < 0 {
+    td.close(w)
+    panic("tcp_listen failed")
+  }
+  let port = tcp_local_port(w, lfd)
+  let req_ch : Channel[String] = Channel::new(4)
+  let stop = AtomicInt::new(0)
+
+  scope(w, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      for _ in 0..4 {
+        if stop.load() != 0 {
+          break
+        }
+        let cfd = tcp_accept(w, lfd)
+        if cfd < 0 {
+          break
+        }
+        let raw_req = tcp_read(w, cfd, 8192)
+        let _ = req_ch.send(raw_req)
+        let body = "{\"data\":[{\"id\":\"deepseek-chat\"},{\"id\":\"sk-explicit-stdin-probe\"},{\"id\":\"prefix-sk-explicit-stdin-probe-suffix\"},{\"id\":\"deepseek-reasoner\"},{\"id\":\"deepseek-chat\"}]}"
+        let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + body.length().to_string() + "\r\nConnection: close\r\n\r\n" + body
+        tcp_write(w, cfd, resp)
+        tcp_close(w, cfd)
+      }
+    })
+
+    let local_url = "http://127.0.0.1:" + port.to_string() + "/v1"
+
+    // 1. Fail-closed without --allow-insecure-local-test (never hits server)
+    let blocked = cmdtest::bin(w)
+      .env("LLM_API_KEY", "sk-should-not-connect")
+      .args(["--home", home, "llm-test", "--base-url", local_url, "--json"])
+      .output(w)
+    if blocked.code == 0 {
+      stop.store(1)
+      let _ = dial::tcp_connect_timeout(w, "127.0.0.1", port, 500)
+      panic("loopback without --allow-insecure-local-test must fail closed")
+    }
+
+    // 2. Cross-origin override (monitor_config has https://api.example.com/v1) MUST NOT leak LLM_API_KEY
+    let cross = cmdtest::bin(w)
+      .env("LLM_API_KEY", "sk-secret-cross-origin")
+      .args(["--home", home, "llm-test", "--base-url", local_url, "--allow-insecure-local-test", "--json"])
+      .output(w)
+    if cross.code != 0 {
+      stop.store(1)
+      let _ = dial::tcp_connect_timeout(w, "127.0.0.1", port, 500)
+      panic("cross-origin llm-test failed: " + cross.stderr_text())
+    }
+    let cross_j = assert_json_obj(cross.stdout_text(), "llm-test cross")
+    if !wb_core::json_opt_bool(cross_j, "ok", false) ||
+      !wb_core::json_opt_bool(cross_j, "reachable", false) ||
+      wb_core::json_opt_int(cross_j, "status_code", 0) != 200 {
+      stop.store(1)
+      let _ = dial::tcp_connect_timeout(w, "127.0.0.1", port, 500)
+      panic("bad cross-origin llm-test JSON: " + cross.stdout_text())
+    }
+    let req1 = req_ch.recv().unwrap_or("")
+    if req1.contains("sk-secret-cross-origin") || wb_core::ascii_lower(req1).contains("authorization:") {
+      stop.store(1)
+      let _ = dial::tcp_connect_timeout(w, "127.0.0.1", port, 500)
+      panic("SECURITY VIOLATION: cross-origin --base-url leaked API key: " + req1)
+    }
+    match json::obj_get(cross_j, "models") {
+      Some(json::JArr(ms)) => {
+        // Without a probe key, all 4 distinct model IDs are parsed; deduped deepseek-chat collapses from 5->4.
+        if ms.length() != 4 {
+          stop.store(1)
+          let _ = dial::tcp_connect_timeout(w, "127.0.0.1", port, 500)
+          panic("expected 4 deduped models in llm-test JSON: " + cross.stdout_text())
+        }
+      }
+      _ => {
+        stop.store(1)
+        let _ = dial::tcp_connect_timeout(w, "127.0.0.1", port, 500)
+        panic("missing models array in llm-test JSON: " + cross.stdout_text())
+      }
+    }
+
+    // 2b. Explicit --api-key-stdin passes user-supplied probe key over stdin (even cross-origin),
+    // F11: strips any echoed Bearer token from returned `models` list, and empty stdin never leaks Keychain.
+    let explicit = cmdtest::bin(w)
+      .env("LLM_API_KEY", "sk-must-not-be-used")
+      .args(["--home", home, "llm-test", "--base-url", local_url, "--allow-insecure-local-test", "--api-key-stdin", "--json"])
+      .stdin("sk-explicit-stdin-probe\n".to_bytes())
+      .output(w)
+    if explicit.code != 0 {
+      stop.store(1)
+      let _ = dial::tcp_connect_timeout(w, "127.0.0.1", port, 500)
+      panic("explicit --api-key-stdin llm-test failed: " + explicit.stderr_text())
+    }
+    if explicit.stdout_text().contains("sk-explicit-stdin-probe") {
+      stop.store(1)
+      let _ = dial::tcp_connect_timeout(w, "127.0.0.1", port, 500)
+      panic("F11 SECURITY VIOLATION: echoed probe key leaked into llm-test stdout: " + explicit.stdout_text())
+    }
+    let explicit_j = assert_json_obj(explicit.stdout_text(), "llm-test explicit")
+    match json::obj_get(explicit_j, "models") {
+      Some(json::JArr(ms)) => {
+        if ms.length() != 2 {
+          stop.store(1)
+          let _ = dial::tcp_connect_timeout(w, "127.0.0.1", port, 500)
+          panic("F11 expected echoed key models to be stripped (2 remaining): " + explicit.stdout_text())
+        }
+      }
+      _ => panic("missing models in explicit llm-test JSON")
+    }
+    let req_explicit = req_ch.recv().unwrap_or("")
+    if !req_explicit.contains("Bearer sk-explicit-stdin-probe") || req_explicit.contains("sk-must-not-be-used") {
+      stop.store(1)
+      let _ = dial::tcp_connect_timeout(w, "127.0.0.1", port, 500)
+      panic("explicit --api-key-stdin wrong auth header: " + req_explicit)
+    }
+
+    // 2c. F10: Multi-line or embedded-CR stdin secret must be rejected fail-closed (never hits server).
+    let multiline = cmdtest::bin(w)
+      .args(["--home", home, "llm-test", "--base-url", local_url, "--allow-insecure-local-test", "--api-key-stdin", "--json"])
+      .stdin("sk-line1\nsk-line2\n".to_bytes())
+      .output(w)
+    if multiline.code == 0 {
+      stop.store(1)
+      let _ = dial::tcp_connect_timeout(w, "127.0.0.1", port, 500)
+      panic("F10 multi-line --api-key-stdin must be rejected")
+    }
+    let embedded_cr = cmdtest::bin(w)
+      .args(["--home", home, "llm-test", "--base-url", local_url, "--allow-insecure-local-test", "--api-key-stdin", "--json"])
+      .stdin("sk-part1\rsk-part2\n".to_bytes())
+      .output(w)
+    if embedded_cr.code == 0 {
+      stop.store(1)
+      let _ = dial::tcp_connect_timeout(w, "127.0.0.1", port, 500)
+      panic("F10 embedded CR --api-key-stdin must be rejected")
+    }
+
+    // 3. Same-origin (monitor_config updated to local_url) DOES send LLM_API_KEY
+    let cfg = match wb_core::Config::load_snapshot(w, home) {
+      Ok(c) => c
+      Err(e) => {
+        stop.store(1)
+        let _ = dial::tcp_connect_timeout(w, "127.0.0.1", port, 500)
+        panic(wb_core::core_error_message(e))
+      }
+    }
+    cfg.llm.base_url = local_url
+    cfg.llm.allow_insecure_local_test = true
+    let _ = cfg.save_atomic(w, home)
+
+    let same = cmdtest::bin(w)
+      .env("LLM_API_KEY", "sk-secret-same-origin")
+      .args(["--home", home, "llm-test", "--base-url", local_url, "--allow-insecure-local-test", "--json"])
+      .output(w)
+    if same.code != 0 {
+      stop.store(1)
+      let _ = dial::tcp_connect_timeout(w, "127.0.0.1", port, 500)
+      panic("same-origin llm-test failed: " + same.stderr_text())
+    }
+    let req2 = req_ch.recv().unwrap_or("")
+    if !req2.contains("Bearer sk-secret-same-origin") {
+      panic("same-origin llm-test did not send Authorization header: " + req2)
+    }
+
+    // 3b. Empty stdin with --api-key-stdin on same-origin still does NOT leak active LLM_API_KEY.
+    let empty_stdin = cmdtest::bin(w)
+      .env("LLM_API_KEY", "sk-secret-same-origin")
+      .args(["--home", home, "llm-test", "--base-url", local_url, "--allow-insecure-local-test", "--api-key-stdin", "--json"])
+      .stdin("\n".to_bytes())
+      .output(w)
+    if empty_stdin.code != 0 {
+      panic("empty --api-key-stdin llm-test failed: " + empty_stdin.stderr_text())
+    }
+    let req3 = req_ch.recv().unwrap_or("")
+    if req3.contains("sk-secret-same-origin") || wb_core::ascii_lower(req3).contains("authorization:") {
+      panic("SECURITY VIOLATION: empty --api-key-stdin leaked active key: " + req3)
+    }
+  })
+
+  tcp_close(w, lfd)
+  td.close(w)
+}
+
+test "e2e_cli_feishu_auth_and_feishu_chats_mode_and_dry_run_guards" (w : World) {
+  let td = cmdtest::temp_dir(w, "wb_e2e_feishu_dual")
+  let home = td.path
+
+  // Initialize default config (transport_mode defaults to lark_cli)
+  let init_out = cmdtest::bin(w).args(["--home", home, "init", "--demo"]).output(w)
+  if init_out.code != 0 {
+    td.close(w)
+    panic("init failed: " + init_out.stderr_text())
+  }
+
+  // 1. feishu-auth --status --json reports lark_cli mode cleanly without secrets
+  let st1 = cmdtest::bin(w).args(["--home", home, "feishu-auth", "--status", "--json"]).output(w)
+  if st1.code != 0 {
+    td.close(w)
+    panic("feishu-auth --status failed: " + st1.stderr_text())
+  }
+  let st1_j = assert_json_obj(st1.stdout_text(), "feishu-auth status lark_cli")
+  if wb_core::json_opt_str(st1_j, "transport_mode", "") != "lark_cli" {
+    td.close(w)
+    panic("expected transport_mode=lark_cli, got: " + st1.stdout_text())
+  }
+
+  // 2. feishu-auth mutations MUST fail closed under --dry-run
+  let dry_set = cmdtest::bin(w).args(["--home", home, "--dry-run", "feishu-auth", "--set-secret-stdin"]).output(w)
+  if dry_set.code == 0 {
+    td.close(w)
+    panic("feishu-auth --set-secret-stdin must fail under --dry-run")
+  }
+  let dry_logout = cmdtest::bin(w).args(["--home", home, "--dry-run", "feishu-auth", "--logout"]).output(w)
+  if dry_logout.code == 0 {
+    td.close(w)
+    panic("feishu-auth --logout must fail under --dry-run")
+  }
+
+  // 3. feishu-chats rejects invalid --as values
+  let bad_as = cmdtest::bin(w).args(["--home", home, "feishu-chats", "--as", "admin"]).output(w)
+  if bad_as.code == 0 {
+    td.close(w)
+    panic("feishu-chats --as admin must fail")
+  }
+
+  // 4. feishu-chats in lark_cli mode delegates to configured lark_cli_bin and outputs normalized JSON
+  let fake_cli = wb_core::path_join(home, "fake-lark-cli.sh")
+  let _ = fs::write_file(
+    w,
+    fake_cli,
+    "#!/bin/sh\necho '{\"chats\":[{\"chat_id\":\"oc_demo_1\",\"name\":\"Demo Group\"}]}'\n".to_bytes(),
+  )
+  let _ = wb_core::chmod_path(fake_cli, 493) // 0755
+  let cfg = match wb_core::Config::load_snapshot(w, home) {
+    Ok(c) => c
+    Err(e) => { td.close(w); panic(wb_core::core_error_message(e)) }
+  }
+  cfg.channels.integrations.lark_cli_bin = fake_cli
+  let _ = cfg.save_atomic(w, home)
+
+  let chats_out = cmdtest::bin(w).args(["--home", home, "feishu-chats", "--json"]).output(w)
+  if chats_out.code != 0 {
+    td.close(w)
+    panic("feishu-chats lark_cli failed: " + chats_out.stderr_text())
+  }
+  let chats_j = assert_json_obj(chats_out.stdout_text(), "feishu-chats")
+  if wb_core::json_opt_str(chats_j, "transport_mode", "") != "lark_cli" || !chats_out.stdout_text().contains("oc_demo_1") {
+    td.close(w)
+    panic("unexpected feishu-chats JSON: " + chats_out.stdout_text())
+  }
+
+  // 4b. F9: feishu-chats MUST fail closed when lark-cli exits 0 with ok:false or error (even WITH valid items:[])
+  let _ = fs::write_file(
+    w,
+    fake_cli,
+    "#!/bin/sh\necho '{\"ok\":false,\"code\":99991663,\"error\":\"unauthorized\",\"items\":[]}'\n".to_bytes(),
+  )
+  let bad_chats = cmdtest::bin(w).args(["--home", home, "feishu-chats", "--json"]).output(w)
+  if bad_chats.code == 0 || !bad_chats.stderr_text().contains("returned error") {
+    td.close(w)
+    panic("F9: feishu-chats must fail with business error on ok:false + items:[]: " + bad_chats.stderr_text())
+  }
+  let _ = fs::write_file(
+    w,
+    fake_cli,
+    "#!/bin/sh\necho '{\"error\":\"unavailable\",\"items\":[]}'\n".to_bytes(),
+  )
+  let bad_chats2 = cmdtest::bin(w).args(["--home", home, "feishu-chats", "--json"]).output(w)
+  if bad_chats2.code == 0 || !bad_chats2.stderr_text().contains("unavailable") {
+    td.close(w)
+    panic("F9: feishu-chats must fail on non-empty error + items:[]: " + bad_chats2.stderr_text())
+  }
+
+  // 4c. F13b/F13d: --device-code (both space & inline =) rejected WITHOUT echoing value; --resume hits missing session when non-dry-run & configured
+  let bad_dc1 = cmdtest::bin(w).args(["--home", home, "feishu-auth", "--device-code", "SUPER_SECRET_DC_1"]).output(w)
+  if bad_dc1.code == 0 || bad_dc1.stderr_text().contains("SUPER_SECRET_DC_1") {
+    td.close(w)
+    panic("F13b: --device-code space form must fail without echoing secret: " + bad_dc1.stderr_text())
+  }
+  let bad_dc2 = cmdtest::bin(w).args(["--home", home, "feishu-auth", "--device-code=SUPER_SECRET_DC_2"]).output(w)
+  if bad_dc2.code == 0 || bad_dc2.stderr_text().contains("SUPER_SECRET_DC_2") {
+    td.close(w)
+    panic("F13b: --device-code= inline form must fail without echoing secret: " + bad_dc2.stderr_text())
+  }
+
+  // Switch to non-dry-run direct_api with configured app_id/user_open_id to test --resume reaching session lookup
+  cfg.global.dry_run = false
+  cfg.channels.feishu.transport_mode = "direct_api"
+  cfg.channels.feishu.bot_app_id = "cli_e2e_direct_no_secret"
+  cfg.channels.feishu.user_open_id = "ou_demo_e2e_user"
+  let _ = cfg.save_atomic(w, home)
+
+  let no_sess = cmdtest::bin(w).args(["--home", home, "feishu-auth", "--resume"]).output(w)
+  if no_sess.code == 0 || !no_sess.stderr_text().contains("no pending Feishu device auth session") {
+    td.close(w)
+    panic("F13d: --resume must specifically report missing session: " + no_sess.stderr_text())
+  }
+
+  // 5. feishu-auth --status reports direct_api + missing_app_secret without calling fake_cli
+
+  let st2 = cmdtest::bin(w).args(["--home", home, "feishu-auth", "--status", "--json"]).output(w)
+  if st2.code != 0 {
+    td.close(w)
+    panic("feishu-auth --status direct_api failed: " + st2.stderr_text())
+  }
+  let st2_j = assert_json_obj(st2.stdout_text(), "feishu-auth status direct_api")
+  let oauth_j = json::obj_get(st2_j, "oauth").unwrap_or(json::JNull)
+  if wb_core::json_opt_str(st2_j, "transport_mode", "") != "direct_api" ||
+    wb_core::json_opt_str(oauth_j, "status", "") != "missing_app_secret" ||
+    wb_core::json_opt_bool(oauth_j, "has_app_secret", true) {
+    td.close(w)
+    panic("unexpected direct_api status JSON: " + st2.stdout_text())
+  }
+
+  td.close(w)
+}

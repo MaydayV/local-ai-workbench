@@ -1,0 +1,201 @@
+///| collect_wechat integration tests (part 1) against the strict loopback MCP mock.
+///| Ports of tasks/tests/batch1_wechat_tests.rs: strict mock, pagination + null fields +
+///| redacted source_ref, tag blacklist (fail-closed), empty whitelist, no-thrash idle runs.
+
+import "json"
+
+let CW_NOW_0915 : String = "2026-12-23T09:15:00+08:00"
+
+test "strict_mock_rejects_fabricated_tools" (w : World) {
+  cw_t_with_mock(w, "acct_demo_001", "inst_demo", 1, fn(mk : CwMock) -> Unit {
+    let url = cw_t_url(mk)
+    let init = #|{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{}}}
+    let (st0, _, sid) = cw_t_post(w, url, None, init)
+    assert(st0 == 200 && sid == "sess_strict_001", "initialize must return the session id")
+    for fabricated in ["messages.list", "attachments.get", "messages.send"] {
+      let body = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"" + fabricated + "\",\"arguments\":{}}}"
+      let (_, txt, _) = cw_t_post(w, url, Some(sid), body)
+      assert(txt.contains("-32601"), "mock must reject fabricated tool " + fabricated + ": " + txt)
+    }
+  })
+}
+
+/// Multi-page conversations.list + multi-page messages.query with an EMPTY page 1 (`has_more: true`),
+/// JSON `null` fields everywhere, and a redacted `source_ref` / `meta_json`.
+test "pagination_empty_page1_null_fields_and_redacted_source_ref" (w : World) {
+  let home = cw_t_tmpdir(w, "pagination")
+  cw_t_with_mock(w, "acct_demo_001", "inst_page", 1, fn(mk : CwMock) -> Unit {
+    cw_t_conv(mk, "", #|{"instance_id":"inst_page","login_generation":1,"conversations":[{"conversation_id":"50000000001@chatroom","display_name":"Acme Vendor 13800138000","type":"group","last_message_at":null,"last_message_preview":null,"unread_count":null}],"has_more":true,"next_cursor":"conv_p2"}
+    )
+    cw_t_conv(mk, "conv_p2", #|{"instance_id":"inst_page","login_generation":1,"conversations":[{"conversation_id":"50000000002@chatroom","display_name":null,"type":null,"is_dm":null,"tags":null,"last_message_at":"2026-12-23T09:00:00+08:00","last_message_preview":"Page 2 chat preview","unread_count":2}],"has_more":false,"next_cursor":null}
+    )
+    cw_t_msgs(mk, "50000000001@chatroom", "", #|{"messages":[],"has_more":true,"next_cursor":"msg_p2"}
+    )
+    cw_t_msgs(mk, "50000000001@chatroom", "msg_p2", #|{"messages":[{"message_ref":"m_null_1","sender_name":null,"sender_id":"wxid_demo_sender","created_at":"2026-12-23T08:50:00+08:00","text":null,"body":null,"content":"Message from page 2","attachments":null,"attachment_name":null}],"has_more":true,"next_cursor":"msg_p3"}
+    )
+    cw_t_msgs(mk, "50000000001@chatroom", "msg_p3", #|{"messages":[{"message_ref":"m_page3_1","sender_name":"Acme Rep","created_at":"2026-12-23T08:55:00+08:00","text":"Message from page 3"}],"has_more":false}
+    )
+    cw_t_msgs(mk, "50000000002@chatroom", "", #|{"messages":[{"message_ref":"m_c2_1","sender_name":"Engineer","created_at":"2026-12-23T09:00:00+08:00","body":"Chat 2 from conversations page 2"}],"has_more":false}
+    )
+
+    let cfg = cw_t_config(cw_t_url(mk), true)
+    cfg.channels.wechat.wave1_chat_ids = ["50000000001@chatroom", "50000000002@chatroom"]
+    let store = cw_t_store(w, home)
+    let out = cw_t_run_ok(w, cw_t_ctx(home, cfg, store, true, CW_NOW_0915))
+    assert(out.inserted_count == 3, "must collect across all conv/msg pages, got " + out.inserted_count.to_string())
+
+    let p2 = cw_t_search(store, "Message from page 2")
+    assert(p2.length() == 1, "page 2 message")
+    assert(p2[0].source_ref == "wechat:50000000001@chatroom:Acme Vendor [PHONE_1]", "redacted source_ref: " + p2[0].source_ref)
+    assert(!p2[0].source_ref.contains("13800138000"), "phone must be redacted")
+    assert(cw_t_search(store, "Message from page 3").length() == 1, "page 3 message")
+    assert(cw_t_search(store, "Chat 2 from conversations page 2").length() == 1, "chat 2 message")
+
+    let cur = cw_t_cursor(store)
+    assert(!cur.meta_json.contains("13800138000"), "chat_name in meta_json must also be redacted")
+
+    // messages.query switched from recent_count (page 1) to cursor (page 2+).
+    let mut c1 : Array[json::JsonValue] = []
+    for i in cw_t_calls_of(mk, "messages.query") {
+      let a = cw_t_call_args(mk, i)
+      if cw_t_arg_str(a, "conversation_id") == Some("50000000001@chatroom") {
+        c1.push(a)
+      }
+    }
+    assert(c1.length() == 3, "three message pages for chat 1")
+    assert(json::obj_get(c1[0], "recent_count") is Some(_) && json::obj_get(c1[0], "cursor") is None, "page 1 uses recent_count")
+    assert(cw_t_arg_str(c1[1], "cursor") == Some("msg_p2") && json::obj_get(c1[1], "recent_count") is None, "page 2 uses cursor")
+    assert(cw_t_arg_str(c1[2], "cursor") == Some("msg_p3"), "page 3 cursor")
+  })
+  cw_t_cleanup(w, home)
+}
+
+/// `tags.list` + `tags.members` (both paginated) block a `家人`-tagged DM even when it is also named in a
+/// work group, prevent a DM bypass through `wave1_chat_ids`, and FAIL CLOSED on tag errors.
+test "tags_blacklist_blocks_family_dm_and_fails_closed_on_tag_errors" (w : World) {
+  let home = cw_t_tmpdir(w, "tags")
+  let home_err = cw_t_tmpdir(w, "tags-err")
+  cw_t_with_mock(w, "acct_demo_001", "inst_tags", 1, fn(mk : CwMock) -> Unit {
+    cw_t_tags(mk, "", #|{"tags":[{"tag_id":"tag_vip","name":"VIP客户"}],"has_more":true,"next_cursor":"tags_p2"}
+    )
+    cw_t_tags(mk, "tags_p2", #|{"tags":[{"id":"tag_family","tag_name":"家人"}],"has_more":false}
+    )
+    cw_t_members(mk, "tag_family", "", #|{"members":[{"contact_id":"wxid_demo_other_relative"}],"has_more":true,"next_cursor":"mem_p2"}
+    )
+    cw_t_members(mk, "tag_family", "mem_p2", #|{"members":[{"wxid":"wxid_demo_family"}],"has_more":false}
+    )
+    cw_t_conv(mk, "", #|{"instance_id":"inst_tags","login_generation":1,"conversations":[{"conversation_id":"50000000001@chatroom","display_name":"Acme Work Group","type":"group","last_message_at":"2026-12-23T09:00:00+08:00","last_message_preview":"Group update","unread_count":1},{"conversation_id":"wxid_demo_family","display_name":"Family Colleague","type":"","last_message_at":"2026-12-23T09:01:00+08:00","last_message_preview":"Private family chat","unread_count":1},{"conversation_id":"wxid_demo_partner","display_name":"Acme Partner","type":"contact","last_message_at":"2026-12-23T09:02:00+08:00","last_message_preview":"Partner work msg","unread_count":1},{"conversation_id":"wxid_demo_smuggled_in_wave1","display_name":"Unwhitelisted DM","type":"","last_message_at":"2026-12-23T09:03:00+08:00","last_message_preview":"Must never scan","unread_count":1}],"has_more":false}
+    )
+    cw_t_msgs(mk, "50000000001@chatroom", "", #|{"messages":[{"message_ref":"grp_m1","sender_name":"Family Colleague","sender_id":"wxid_demo_family","created_at":"2026-12-23T09:00:00+08:00","text":"Work group message allowed"}],"has_more":false}
+    )
+    cw_t_msgs(mk, "wxid_demo_partner", "", #|{"messages":[{"message_ref":"dm_m1","sender_name":"Acme Partner","created_at":"2026-12-23T09:02:00+08:00","text":"Allowed work DM"}],"has_more":false}
+    )
+    cw_t_msgs(mk, "wxid_demo_family", "", #|{"messages":[{"message_ref":"fam_m1","sender_name":"Family Colleague","created_at":"2026-12-23T09:01:00+08:00","text":"PRIVATE_SECRET_MUST_NEVER_BE_READ"}],"has_more":false}
+    )
+
+    // Part A: family DM blocked, smuggled DM blocked, work group + partner DM allowed.
+    let cfg = cw_t_config(cw_t_url(mk), true)
+    cfg.channels.wechat.wave1_chat_ids = ["50000000001@chatroom", "wxid_demo_smuggled_in_wave1"]
+    cfg.channels.wechat.whitelist_dm_ids = ["wxid_demo_family", "wxid_demo_partner"]
+    cfg.channels.wechat.excluded_tags = ["家人"]
+    let store = cw_t_store(w, home)
+    let out = cw_t_run_ok(w, cw_t_ctx(home, cfg, store, true, CW_NOW_0915))
+    assert(out.inserted_count == 2, "family/smuggled DMs must be excluded: " + out.inserted_count.to_string())
+    let mut queried : Array[String] = cw_t_queried(mk, "messages.query")
+    for c in cw_t_queried(mk, "messages.count") {
+      queried.push(c)
+    }
+    assert(queried.contains("50000000001@chatroom") && queried.contains("wxid_demo_partner"), "allowed chats queried")
+    assert(!queried.contains("wxid_demo_family"), "family DM must never be queried")
+    assert(!queried.contains("wxid_demo_smuggled_in_wave1"), "smuggled DM must never be queried")
+    assert(cw_t_search(store, "PRIVATE_SECRET_MUST_NEVER_BE_READ").length() == 0, "secret never stored")
+
+    // Part B: tags.list errors -> FAIL CLOSED, 0 messages queried.
+    cw_t_calls_clear(mk)
+    cw_t_set(mk, "err|tags_list", "tag database unavailable")
+    let cfg_err = cw_t_config(cw_t_url(mk), true)
+    cfg_err.channels.wechat.wave1_chat_ids = ["50000000001@chatroom"]
+    cfg_err.channels.wechat.whitelist_dm_ids = ["wxid_demo_partner"]
+    cfg_err.channels.wechat.excluded_tags = ["家人"]
+    let store_err = cw_t_store(w, home_err)
+    let ctx_err = cw_t_ctx(home_err, cfg_err, store_err, true, CW_NOW_0915)
+    cw_t_run_err(w, ctx_err)
+    assert(cw_t_count_tool(mk, "messages.query") == 0 && cw_t_count_tool(mk, "messages.count") == 0, "no message queried when tags.list fails closed")
+
+    // Part C: tags.members errors -> FAIL CLOSED, 0 messages queried.
+    cw_t_calls_clear(mk)
+    cw_t_unset(mk, "err|tags_list")
+    cw_t_set(mk, "err|tags_members", "tag members lookup failed")
+    cw_t_run_err(w, ctx_err)
+    assert(cw_t_count_tool(mk, "messages.query") == 0 && cw_t_count_tool(mk, "messages.count") == 0, "no message queried when tags.members fails closed")
+  })
+  cw_t_cleanup(w, home)
+  cw_t_cleanup(w, home_err)
+}
+
+/// Empty whitelist fails closed: `skipped`, zero MCP requests, zero fetches.
+test "empty_whitelist_fails_closed_with_zero_fetches" (w : World) {
+  let home = cw_t_tmpdir(w, "empty-wl")
+  cw_t_with_mock(w, "acct_demo_001", "inst_empty", 1, fn(mk : CwMock) -> Unit {
+    cw_t_conv(mk, "", #|{"instance_id":"inst_empty","login_generation":1,"conversations":[{"conversation_id":"50000000099@chatroom","display_name":"Unregistered Chat","type":"group","last_message_at":"2026-12-23T09:00:00+08:00","last_message_preview":"Should never be read","unread_count":5}],"has_more":false}
+    )
+    let cfg = cw_t_config(cw_t_url(mk), true)
+    let store = cw_t_store(w, home)
+    let out = cw_t_run_ok(w, cw_t_ctx(home, cfg, store, true, CW_NOW_0915))
+    assert(out.status == "skipped", "status skipped, got " + out.status)
+    assert(out.fetched_count == 0 && out.inserted_count == 0, "nothing fetched")
+    assert(cw_t_call_count(mk) == 0, "empty whitelist must fail closed before making any MCP calls")
+  })
+  cw_t_cleanup(w, home)
+}
+
+/// Zero false-positive thrash on large chats (5000 real msgs vs 2 queried) AND zero extra
+/// `messages.query` / `messages.count` calls on steady-state idle runs (+ same-second collision).
+test "unchanged_chat_avoids_thrash_and_takes_zero_extra_calls" (w : World) {
+  let home = cw_t_tmpdir(w, "thrash")
+  cw_t_with_mock(w, "acct_demo_001", "inst_thrash", 1, fn(mk : CwMock) -> Unit {
+    cw_t_conv(mk, "", #|{"instance_id":"inst_thrash","login_generation":1,"conversations":[{"conversation_id":"50000000001@chatroom","display_name":"Large Active Group","type":"group","last_message_at":"2026-12-23T09:00:00+08:00","last_message_preview":"Latest status ok","unread_count":0},{"conversation_id":"50000000002@chatroom","display_name":"Count-Bearing Group","type":"group","last_message_at":"2026-12-23T09:00:00+08:00","last_message_preview":"All quiet","unread_count":0,"message_count":1200}],"has_more":false}
+    )
+    cw_t_count(mk, "50000000001@chatroom", 5000)
+    cw_t_msgs(mk, "50000000001@chatroom", "", #|{"messages":[{"message_ref":"t_m1","sender_name":"A","created_at":"2026-12-23T08:59:00+08:00","text":"Hi 1"},{"message_ref":"t_m2","sender_name":"B","created_at":"2026-12-23T09:00:00+08:00","text":"Latest status ok"}],"has_more":false}
+    )
+    cw_t_msgs(mk, "50000000002@chatroom", "", #|{"messages":[{"message_ref":"t_c2_1","sender_name":"C","created_at":"2026-12-23T09:00:00+08:00","text":"All quiet"}],"has_more":false}
+    )
+
+    let cfg = cw_t_config(cw_t_url(mk), false)
+    cfg.channels.wechat.wave1_chat_ids = ["50000000001@chatroom", "50000000002@chatroom"]
+    let store = cw_t_store(w, home)
+    let ctx = cw_t_ctx(home, cfg, store, false, CW_NOW_0915)
+
+    // Run 1: initial fetch of both chats.
+    let out1 = cw_t_run_ok(w, ctx)
+    assert(out1.inserted_count == 3, "run 1 inserts 3")
+    cw_t_calls_clear(mk)
+
+    // Run 2 (unchanged): chat 2 (message_count=1200) makes 0 query + 0 count; chat 1 calibrates
+    // the real count (5000) with ONE messages.count and 0 messages.query (no thrash).
+    let out2 = cw_t_run_ok(w, ctx)
+    assert(out2.inserted_count == 0, "run 2 inserts nothing")
+    assert(cw_t_count_tool(mk, "messages.query") == 0, "must NOT thrash messages.query when count(5000) != len(2)")
+    let counts = cw_t_calls_of(mk, "messages.count")
+    assert(counts.length() == 1, "exactly one messages.count")
+    assert(cw_t_arg_str(cw_t_call_args(mk, counts[0]), "conversation_id") == Some("50000000001@chatroom"), "count for chat 1")
+    cw_t_calls_clear(mk)
+
+    // Run 3 (steady state): only accounts.list + conversations.list.
+    let out3 = cw_t_run_ok(w, ctx)
+    assert(out3.inserted_count == 0, "run 3 inserts nothing")
+    let tools = cw_t_tools(mk)
+    assert(tools.length() == 2 && tools[0] == "accounts.list" && tools[1] == "conversations.list", "steady-state makes no query/count calls: " + tools.join(","))
+    cw_t_calls_clear(mk)
+
+    // Run 4 (same-second collision): ctx.now == last_message_at second and the real count bumps 5000 -> 5001.
+    cw_t_count(mk, "50000000001@chatroom", 5001)
+    cw_t_msgs(mk, "50000000001@chatroom", "", #|{"messages":[{"message_ref":"t_m3_same_sec","sender_name":"B","created_at":"2026-12-23T09:00:00+08:00","text":"Latest status ok"}],"has_more":false}
+    )
+    let ctx_same_sec = cw_t_ctx(home, cfg, store, false, "2026-12-23T09:00:00+08:00")
+    let out4 = cw_t_run_ok(w, ctx_same_sec)
+    assert(out4.inserted_count == 1, "same-second collision must detect the count increment and fetch the new message")
+  })
+  cw_t_cleanup(w, home)
+}

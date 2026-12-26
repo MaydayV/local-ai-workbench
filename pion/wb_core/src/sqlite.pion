@@ -1,0 +1,376 @@
+///| Direct libsqlite3 bindings via Pion extern "C" (R5, R6).
+///| Connections are !Send (never shared across threads); each thread/operation opens its own.
+
+extern "C" fn sq3_libversion() -> Ptr = "sqlite3_libversion"
+extern "C" fn sq3_threadsafe() -> Int = "sqlite3_threadsafe"
+extern "C" fn sq3_open_v2(filename : Ptr, pp_db : Ptr, flags : Int, z_vfs : Ptr) -> Int = "sqlite3_open_v2"
+extern "C" fn sq3_close_v2(db : Ptr) -> Int = "sqlite3_close_v2"
+extern "C" fn sq3_busy_timeout(db : Ptr, ms : Int) -> Int = "sqlite3_busy_timeout"
+extern "C" fn sq3_exec(db : Ptr, sql : Ptr, cb : Ptr, arg : Ptr, errmsg : Ptr) -> Int = "sqlite3_exec"
+extern "C" fn sq3_prepare_v2(db : Ptr, sql : Ptr, n_byte : Int, pp_stmt : Ptr, pz_tail : Ptr) -> Int = "sqlite3_prepare_v2"
+extern "C" fn sq3_bind_text(stmt : Ptr, idx : Int, text : Ptr, n : Int, destructor : Ptr) -> Int = "sqlite3_bind_text"
+extern "C" fn sq3_bind_int64(stmt : Ptr, idx : Int, v : Int64) -> Int = "sqlite3_bind_int64"
+extern "C" fn sq3_bind_double(stmt : Ptr, idx : Int, v : Double) -> Int = "sqlite3_bind_double"
+extern "C" fn sq3_bind_null(stmt : Ptr, idx : Int) -> Int = "sqlite3_bind_null"
+extern "C" fn sq3_step(stmt : Ptr) -> Int = "sqlite3_step"
+extern "C" fn sq3_reset(stmt : Ptr) -> Int = "sqlite3_reset"
+extern "C" fn sq3_clear_bindings(stmt : Ptr) -> Int = "sqlite3_clear_bindings"
+extern "C" fn sq3_column_type(stmt : Ptr, col : Int) -> Int = "sqlite3_column_type"
+extern "C" fn sq3_column_text(stmt : Ptr, col : Int) -> Ptr = "sqlite3_column_text"
+extern "C" fn sq3_column_bytes(stmt : Ptr, col : Int) -> Int = "sqlite3_column_bytes"
+extern "C" fn sq3_column_int64(stmt : Ptr, col : Int) -> Int64 = "sqlite3_column_int64"
+extern "C" fn sq3_column_double(stmt : Ptr, col : Int) -> Double = "sqlite3_column_double"
+extern "C" fn sq3_finalize(stmt : Ptr) -> Int = "sqlite3_finalize"
+extern "C" fn sq3_errmsg(db : Ptr) -> Ptr = "sqlite3_errmsg"
+extern "C" fn sq3_free(p : Ptr) -> Unit = "sqlite3_free"
+extern "C" fn sq3_last_insert_rowid(db : Ptr) -> Int64 = "sqlite3_last_insert_rowid"
+extern "C" fn sq3_changes(db : Ptr) -> Int = "sqlite3_changes"
+
+pub let SQLITE_OK : Int = 0
+pub let SQLITE_BUSY : Int = 5
+pub let SQLITE_LOCKED : Int = 6
+pub let SQLITE_ROW : Int = 100
+pub let SQLITE_DONE : Int = 101
+
+pub let SQLITE_OPEN_READONLY : Int = 1
+pub let SQLITE_OPEN_READWRITE : Int = 2
+pub let SQLITE_OPEN_CREATE : Int = 4
+pub let SQLITE_OPEN_URI : Int = 64
+pub let SQLITE_OPEN_NOMUTEX : Int = 32768
+pub let SQLITE_OPEN_FULLMUTEX : Int = 65536
+
+pub let SQLITE_INTEGER : Int = 1
+pub let SQLITE_FLOAT : Int = 2
+pub let SQLITE_TEXT : Int = 3
+pub let SQLITE_BLOB : Int = 4
+pub let SQLITE_NULL : Int = 5
+
+pub struct SqliteDb {
+  handle : Ptr
+}
+
+pub struct SqliteStmt {
+  handle : Ptr
+  db : Ptr
+}
+
+pub fn sqlite_libversion() -> String {
+  unsafe { cstr_to_str(sq3_libversion()) }
+}
+
+pub fn sqlite_threadsafe() -> Int {
+  unsafe { sq3_threadsafe() }
+}
+
+fn sq3_transient() -> Ptr {
+  unsafe { ptr_offset(ptr_null(), -1L) }
+}
+
+unsafe fn sq3_err(db : Ptr, what : String, rc : Int) -> CoreError {
+  let msg = if ptr_is_null(db) {
+    "null db"
+  } else {
+    cstr_to_str(sq3_errmsg(db))
+  }
+  Db(what + " failed (rc=" + rc.to_string() + "): " + msg)
+}
+
+pub fn sqlite_open_rw(path : String) -> Result[SqliteDb, CoreError] {
+  let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
+  sqlite_open_flags(path, flags)
+}
+
+pub fn sqlite_open_ro(path : String) -> Result[SqliteDb, CoreError] {
+  let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX
+  sqlite_open_flags(path, flags)
+}
+
+pub fn sqlite_open_flags(path : String, flags : Int) -> Result[SqliteDb, CoreError] {
+  let pp = unsafe { ptr_alloc(8L) }
+  let rc = unsafe { sq3_open_v2(path.as_cstr(), pp, flags, ptr_null()) }
+  let h = unsafe { ptr_read_ptr(pp, 0L) }
+  unsafe { ptr_free(pp) }
+  if rc != SQLITE_OK {
+    let err = if { ptr_is_null(h) } {
+      Db("sqlite3_open_v2(" + path + ") out of memory (rc=" + rc.to_string() + ")")
+    } else {
+      let e = unsafe { sq3_err(h, "sqlite3_open_v2(" + path + ")", rc) }
+      let _ = unsafe { sq3_close_v2(h) }
+      e
+    }
+    return Err(err)
+  }
+  Ok(SqliteDb::{ handle: h })
+}
+
+pub fn sqlite_busy_timeout(db : SqliteDb, ms : Int) -> Result[Unit, CoreError] {
+  let rc = unsafe { sq3_busy_timeout(db.handle, ms) }
+  if rc != SQLITE_OK {
+    return Err(unsafe { sq3_err(db.handle, "sqlite3_busy_timeout", rc) })
+  }
+  Ok(())
+}
+
+pub fn sqlite_close(db : SqliteDb) -> Result[Unit, CoreError] {
+  let rc = unsafe { sq3_close_v2(db.handle) }
+  if rc != SQLITE_OK {
+    return Err(unsafe { sq3_err(db.handle, "sqlite3_close_v2", rc) })
+  }
+  Ok(())
+}
+
+pub fn sqlite_exec(db : SqliteDb, sql : String) -> Result[Unit, CoreError] {
+  let errp = unsafe { ptr_alloc(8L) }
+  let rc = unsafe { sq3_exec(db.handle, sql.as_cstr(), ptr_null(), ptr_null(), errp) }
+  let em = unsafe { ptr_read_ptr(errp, 0L) }
+  unsafe { ptr_free(errp) }
+  if rc != SQLITE_OK {
+    let msg = if { ptr_is_null(em) } {
+      "unknown error"
+    } else {
+      let s = unsafe { cstr_to_str(em) }
+      unsafe { sq3_free(em) }
+      s
+    }
+    return Err(Db("sqlite3_exec failed (rc=" + rc.to_string() + "): " + msg))
+  }
+  Ok(())
+}
+
+pub fn sqlite_prepare(db : SqliteDb, sql : String) -> Result[SqliteStmt, CoreError] {
+  let pp = unsafe { ptr_alloc(8L) }
+  let rc = unsafe { sq3_prepare_v2(db.handle, sql.as_cstr(), sql.length(), pp, ptr_null()) }
+  let h = unsafe { ptr_read_ptr(pp, 0L) }
+  unsafe { ptr_free(pp) }
+  if rc != SQLITE_OK {
+    return Err(unsafe { sq3_err(db.handle, "sqlite3_prepare_v2", rc) })
+  }
+  Ok(SqliteStmt::{ handle: h, db: db.handle })
+}
+
+pub fn stmt_bind_text(st : SqliteStmt, idx : Int, v : String) -> Result[Unit, CoreError] {
+  let rc = unsafe { sq3_bind_text(st.handle, idx, v.as_cstr(), v.length(), sq3_transient()) }
+  if rc != SQLITE_OK {
+    return Err(unsafe { sq3_err(st.db, "sqlite3_bind_text", rc) })
+  }
+  Ok(())
+}
+
+pub fn stmt_bind_opt_text(st : SqliteStmt, idx : Int, v : Option[String]) -> Result[Unit, CoreError] {
+  match v {
+    Some(s) => stmt_bind_text(st, idx, s)
+    None => stmt_bind_null(st, idx)
+  }
+}
+
+pub fn stmt_bind_int64(st : SqliteStmt, idx : Int, v : Int64) -> Result[Unit, CoreError] {
+  let rc = unsafe { sq3_bind_int64(st.handle, idx, v) }
+  if rc != SQLITE_OK {
+    return Err(unsafe { sq3_err(st.db, "sqlite3_bind_int64", rc) })
+  }
+  Ok(())
+}
+
+pub fn stmt_bind_opt_int64(st : SqliteStmt, idx : Int, v : Option[Int64]) -> Result[Unit, CoreError] {
+  match v {
+    Some(n) => stmt_bind_int64(st, idx, n)
+    None => stmt_bind_null(st, idx)
+  }
+}
+
+pub fn stmt_bind_double(st : SqliteStmt, idx : Int, v : Double) -> Result[Unit, CoreError] {
+  let rc = unsafe { sq3_bind_double(st.handle, idx, v) }
+  if rc != SQLITE_OK {
+    return Err(unsafe { sq3_err(st.db, "sqlite3_bind_double", rc) })
+  }
+  Ok(())
+}
+
+pub fn stmt_bind_null(st : SqliteStmt, idx : Int) -> Result[Unit, CoreError] {
+  let rc = unsafe { sq3_bind_null(st.handle, idx) }
+  if rc != SQLITE_OK {
+    return Err(unsafe { sq3_err(st.db, "sqlite3_bind_null", rc) })
+  }
+  Ok(())
+}
+
+pub fn stmt_step(st : SqliteStmt) -> Result[Bool, CoreError] {
+  let rc = unsafe { sq3_step(st.handle) }
+  if rc == SQLITE_ROW {
+    Ok(true)
+  } else if rc == SQLITE_DONE {
+    Ok(false)
+  } else {
+    Err(unsafe { sq3_err(st.db, "sqlite3_step", rc) })
+  }
+}
+
+pub fn stmt_reset(st : SqliteStmt) -> Result[Unit, CoreError] {
+  let rc = unsafe { sq3_reset(st.handle) }
+  if rc != SQLITE_OK {
+    return Err(unsafe { sq3_err(st.db, "sqlite3_reset", rc) })
+  }
+  let _ = unsafe { sq3_clear_bindings(st.handle) }
+  Ok(())
+}
+
+pub fn stmt_finalize(st : SqliteStmt) -> Unit {
+  let _ = unsafe { sq3_finalize(st.handle) }
+}
+
+pub fn stmt_col_type(st : SqliteStmt, col : Int) -> Int {
+  unsafe { sq3_column_type(st.handle, col) }
+}
+
+pub fn stmt_col_is_null(st : SqliteStmt, col : Int) -> Bool {
+  stmt_col_type(st, col) == SQLITE_NULL
+}
+
+pub fn stmt_col_text(st : SqliteStmt, col : Int) -> String {
+  if stmt_col_is_null(st, col) {
+    return ""
+  }
+  let p = unsafe { sq3_column_text(st.handle, col) }
+  if { ptr_is_null(p) } {
+    return ""
+  }
+  let n = unsafe { sq3_column_bytes(st.handle, col) }
+  if n <= 0 {
+    return ""
+  }
+  let sb = StringBuilder::with_capacity(n)
+  for i in 0..n {
+    let b = unsafe { ptr_read_u8(p, i.to_int64()) }
+    sb.write_byte(b.to_byte())
+  }
+  sb.to_string()
+}
+
+pub fn stmt_col_opt_text(st : SqliteStmt, col : Int) -> Option[String] {
+  if stmt_col_is_null(st, col) {
+    None
+  } else {
+    Some(stmt_col_text(st, col))
+  }
+}
+
+pub fn stmt_col_int64(st : SqliteStmt, col : Int) -> Int64 {
+  unsafe { sq3_column_int64(st.handle, col) }
+}
+
+pub fn stmt_col_opt_int64(st : SqliteStmt, col : Int) -> Option[Int64] {
+  if stmt_col_is_null(st, col) {
+    None
+  } else {
+    Some(stmt_col_int64(st, col))
+  }
+}
+
+pub fn stmt_col_double(st : SqliteStmt, col : Int) -> Double {
+  unsafe { sq3_column_double(st.handle, col) }
+}
+
+pub fn sqlite_last_insert_rowid(db : SqliteDb) -> Int64 {
+  unsafe { sq3_last_insert_rowid(db.handle) }
+}
+
+pub fn sqlite_changes(db : SqliteDb) -> Int {
+  unsafe { sq3_changes(db.handle) }
+}
+
+pub fn sqlite_query_int64(db : SqliteDb, sql : String) -> Result[Int64, CoreError] {
+  let st = sqlite_prepare(db, sql)?
+  let has = stmt_step(st)
+  match has {
+    Ok(true) => {
+      let v = stmt_col_int64(st, 0)
+      stmt_finalize(st)
+      Ok(v)
+    }
+    Ok(false) => {
+      stmt_finalize(st)
+      Ok(0L)
+    }
+    Err(e) => {
+      stmt_finalize(st)
+      Err(e)
+    }
+  }
+}
+
+pub fn sqlite_query_text(db : SqliteDb, sql : String) -> Result[String, CoreError] {
+  let st = sqlite_prepare(db, sql)?
+  let has = stmt_step(st)
+  match has {
+    Ok(true) => {
+      let v = stmt_col_text(st, 0)
+      stmt_finalize(st)
+      Ok(v)
+    }
+    Ok(false) => {
+      stmt_finalize(st)
+      Ok("")
+    }
+    Err(e) => {
+      stmt_finalize(st)
+      Err(e)
+    }
+  }
+}
+
+test "sqlite_fts5_trigram_and_wal_support" {
+  let db = match sqlite_open_rw(":memory:") {
+    Ok(d) => d
+    Err(e) => panic(core_error_message(e))
+  }
+  match sqlite_exec(
+    db,
+    "CREATE TABLE docs (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL); CREATE VIRTUAL TABLE docs_fts USING fts5(body, content='docs', content_rowid='id', tokenize='trigram'); CREATE TRIGGER docs_ai AFTER INSERT ON docs BEGIN INSERT INTO docs_fts(rowid, body) VALUES (new.id, new.body); END;",
+  ) {
+    Ok(_) => ()
+    Err(e) => panic(core_error_message(e))
+  }
+  let ins = match sqlite_prepare(db, "INSERT INTO docs (body) VALUES (?)") {
+    Ok(s) => s
+    Err(e) => panic(core_error_message(e))
+  }
+  let _ = stmt_bind_text(ins, 1, "本地AI工作台发票报销流程测试")
+  let _ = stmt_step(ins)
+  stmt_finalize(ins)
+  let cnt = match sqlite_query_int64(db, "SELECT COUNT(*) FROM docs_fts WHERE docs_fts MATCH '\"发票报销\"'") {
+    Ok(n) => n
+    Err(e) => panic(core_error_message(e))
+  }
+  let _ = sqlite_close(db)
+  if cnt != 1L {
+    panic("expected fts5 trigram match count 1, got " + cnt.to_string())
+  }
+}
+
+test "sqlite_embedded_nul_text_roundtrip" {
+  let db = match sqlite_open_rw(":memory:") {
+    Ok(d) => d
+    Err(e) => panic(core_error_message(e))
+  }
+  let _ = sqlite_exec(db, "CREATE TABLE t (body TEXT NOT NULL);")
+  let sb = StringBuilder::new()
+  sb.write_string("head")
+  sb.write_byte(0.to_byte())
+  sb.write_string("tail_13800138000")
+  let payload = sb.to_string()
+  let ins = match sqlite_prepare(db, "INSERT INTO t (body) VALUES (?)") {
+    Ok(s) => s
+    Err(e) => panic(core_error_message(e))
+  }
+  let _ = stmt_bind_text(ins, 1, payload)
+  let _ = stmt_step(ins)
+  stmt_finalize(ins)
+  let got = match sqlite_query_text(db, "SELECT body FROM t LIMIT 1") {
+    Ok(s) => s
+    Err(e) => panic(core_error_message(e))
+  }
+  let _ = sqlite_close(db)
+  if got.length() != payload.length() || got != payload {
+    panic("embedded NUL truncated: got len=" + got.length().to_string() + " want=" + payload.length().to_string())
+  }
+}

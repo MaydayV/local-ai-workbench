@@ -1,0 +1,62 @@
+///| Core error taxonomy matching core/src/error.rs.
+
+pub enum CoreError {
+  ConfigInvalid(String)
+  CorruptState(String)
+  Keychain(String)
+  Redact(String)
+  SsrfBlocked(String)
+  CircuitBreakerOpen(String)
+  Llm(String)
+  Db(String)
+  Io(String)
+  Json(String)
+  Proc(String)
+  Notify(String)
+  LockBusy(String)
+  NotFound(String)
+  InvalidInput(String)
+  Internal(String)
+}
+
+pub fn core_error_message(err : CoreError) -> String {
+  match err {
+    ConfigInvalid(s) => "invalid configuration: " + s
+    CorruptState(s) => "corrupt state file quarantined: " + s
+    Keychain(s) => "keychain error: " + s
+    Redact(s) => "redaction invariant violated: " + s
+    SsrfBlocked(s) => "SSRF or insecure endpoint blocked: " + s
+    CircuitBreakerOpen(s) => "LLM circuit breaker open: " + s
+    Llm(s) => "LLM error: " + s
+    Db(s) => "database error: " + s
+    Io(s) => "I/O error: " + s
+    Json(s) => "JSON error: " + s
+    Proc(s) => "subprocess error: " + s
+    Notify(s) => "notification error: " + s
+    LockBusy(s) => "lock busy: " + s
+    NotFound(s) => "not found: " + s
+    InvalidInput(s) => "invalid input: " + s
+    Internal(s) => "internal error: " + s
+  }
+}
+
+pub fn core_error_kind(err : CoreError) -> String {
+  match err {
+    ConfigInvalid(_) => "ConfigInvalid"
+    CorruptState(_) => "CorruptState"
+    Keychain(_) => "Keychain"
+    Redact(_) => "Redact"
+    SsrfBlocked(_) => "SsrfBlocked"
+    CircuitBreakerOpen(_) => "CircuitBreakerOpen"
+    Llm(_) => "Llm"
+    Db(_) => "Db"
+    Io(_) => "Io"
+    Json(_) => "Json"
+    Proc(_) => "Proc"
+    Notify(_) => "Notify"
+    LockBusy(_) => "LockBusy"
+    NotFound(_) => "NotFound"
+    InvalidInput(_) => "InvalidInput"
+    Internal(_) => "Internal"
+  }
+}

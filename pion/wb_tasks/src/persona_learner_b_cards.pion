@@ -1,0 +1,242 @@
+///| Persona learner part B: Feishu Card 2.0 builders for reply drafts and persona rule confirmation
+///| (tasks/src/persona_learner.rs `audience_bucket_display_zh` .. `build_persona_rule_confirm_card_json`).
+///|
+///| DIFF: Rust `json!` objects are BTreeMap-backed (alphabetical keys on the wire); here the objects
+///| keep the declaration order of the Rust source. All key names/values are identical.
+
+import "json"
+import "wb_core"
+
+pub fn audience_bucket_display_zh(bucket : String) -> String {
+  let b = wb_core::notify_trim(bucket)
+  if b == "internal_team" {
+    "内部团队"
+  } else if b == "management" {
+    "管理层"
+  } else if b == "supplier" {
+    "供应商"
+  } else if b == "overseas_client" {
+    "海外客户"
+  } else if b == "domestic_client_sales" {
+    "国内客户与商务"
+  } else if b == "all" {
+    "全部场景"
+  } else {
+    "其他场景"
+  }
+}
+
+pub fn plb_rule_category_display_zh(category : String) -> String {
+  let c = wb_core::notify_trim(category)
+  if c == "decision" {
+    "决策习惯"
+  } else if c == "style" {
+    "表达风格"
+  } else {
+    "习惯规则"
+  }
+}
+
+fn plb_plain_text(content : String) -> json::JsonValue {
+  json::JObj([json::field("tag", json::JStr("plain_text")), json::field("content", json::JStr(content))])
+}
+
+/// One `column` holding a callback button; `value` is the callback payload object.
+fn plb_callback_button_column(label : String, btn_type : String, value : json::JsonValue) -> json::JsonValue {
+  json::JObj([
+    json::field("tag", json::JStr("column")),
+    json::field("width", json::JStr("weighted")),
+    json::field("weight", json::JInt(1L)),
+    json::field("elements", json::JArr([
+      json::JObj([
+        json::field("tag", json::JStr("button")),
+        json::field("text", plb_plain_text(label)),
+        json::field("type", json::JStr(btn_type)),
+        json::field("width", json::JStr("fill")),
+        json::field("behaviors", json::JArr([
+          json::JObj([json::field("type", json::JStr("callback")), json::field("value", value)]),
+        ])),
+      ]),
+    ])),
+  ])
+}
+
+fn plb_draft_button_value(
+  item_id : Int64,
+  audience_bucket : String,
+  safe_draft : String,
+  dedup_key : String,
+  callback_token : String,
+  action : String,
+) -> json::JsonValue {
+  json::JObj([
+    json::field("kind", json::JStr("reply_draft")),
+    json::field("action", json::JStr(action)),
+    json::field("item_id", json::JInt(item_id)),
+    json::field("audience_bucket", json::JStr(audience_bucket)),
+    json::field("ai_draft", json::JStr(safe_draft)),
+    json::field("dedup_key", json::JStr(dedup_key)),
+    json::field("callback_token", json::JStr(callback_token)),
+  ])
+}
+
+/// Builds a Feishu Card 2.0 reply draft card with optional source attribution and quote snippet.
+pub fn build_reply_draft_card_json_with_context(
+  item : wb_core::ItemRow,
+  audience_bucket : String,
+  ai_draft : String,
+  dedup_key : String,
+  callback_token : String,
+  card_ctx : Option[ReplyDraftCardContext],
+) -> json::JsonValue {
+  let safe_draft = truncate_chars(wb_core::redact(ai_draft).text, MAX_CARD_DRAFT_CHARS)
+  let safe_title = wb_core::redact(item.title).text
+  let summary_lines : Array[String] = []
+  for line in truncate_chars(wb_core::redact(item.summary).text, 300).split("\n") {
+    let clean = plb_sanitize_card_markdown_line(line)
+    if !clean.is_empty() {
+      summary_lines.push(clean)
+    }
+  }
+  let safe_summary = summary_lines.join("\n")
+
+  let md_sections : Array[String] = []
+  match card_ctx {
+    Some(c) => {
+      let safe_source = plb_sanitize_card_markdown_line(wb_core::redact(wb_core::notify_trim(c.source_label)).text)
+      if !safe_source.is_empty() {
+        md_sections.push("**来源**：" + safe_source)
+      }
+      let safe_quote = wb_core::redact(wb_core::notify_trim(c.quote_snippet)).text
+      if !wb_core::notify_trim(safe_quote).is_empty() {
+        md_sections.push("**原话摘录**：\n" + plb_format_card_blockquote(safe_quote))
+      }
+    }
+    None => ()
+  }
+  md_sections.push("**事项摘要**：" + safe_summary)
+  md_sections.push("**建议回复草稿**：\n" + plb_format_card_blockquote(safe_draft))
+  let md_content = md_sections.join("\n\n")
+
+  let adopt = plb_callback_button_column(
+    "✅ 直接采纳",
+    "primary",
+    plb_draft_button_value(item.id, audience_bucket, safe_draft, dedup_key, callback_token, "draft_adopt"),
+  )
+  let delegate = plb_callback_button_column(
+    "↪️ 转交他人",
+    "default",
+    plb_draft_button_value(item.id, audience_bucket, safe_draft, dedup_key, callback_token, "draft_delegate"),
+  )
+  let ignore = plb_callback_button_column(
+    "🚫 忽略",
+    "default",
+    plb_draft_button_value(item.id, audience_bucket, safe_draft, dedup_key, callback_token, "draft_ignore"),
+  )
+
+  json::JObj([
+    json::field("schema", json::JStr("2.0")),
+    json::field("config", json::JObj([json::field("update_multi", json::JBool(true))])),
+    json::field("header", json::JObj([
+      json::field("template", json::JStr("indigo")),
+      json::field("title", plb_plain_text("🤖 AI 回复草稿 · " + safe_title)),
+      json::field("subtitle", plb_plain_text("对象：" + audience_bucket_display_zh(audience_bucket) + " · 事项 #" + item.id.to_string())),
+    ])),
+    json::field("body", json::JObj([
+      json::field("direction", json::JStr("vertical")),
+      json::field("vertical_spacing", json::JStr("8px")),
+      json::field("elements", json::JArr([
+        json::JObj([json::field("tag", json::JStr("markdown")), json::field("content", json::JStr(md_content))]),
+        json::JObj([json::field("tag", json::JStr("hr"))]),
+        json::JObj([
+          json::field("tag", json::JStr("column_set")),
+          json::field("flex_mode", json::JStr("none")),
+          json::field("horizontal_spacing", json::JStr("8px")),
+          json::field("columns", json::JArr([adopt, delegate, ignore])),
+        ]),
+        json::JObj([
+          json::field("tag", json::JStr("markdown")),
+          json::field("text_size", json::JStr("notation")),
+          json::field(
+            "content",
+            json::JStr("<font color='grey'>也可直接回复本消息（引用回复本卡片），写下你的修改版回复或处理意见，AI 分身会自动记录并回执确认。</font>"),
+          ),
+        ]),
+      ])),
+    ])),
+  ])
+}
+
+/// Builds a Feishu Card 2.0 reply draft card without extra source/quote context.
+pub fn build_reply_draft_card_json(
+  item : wb_core::ItemRow,
+  audience_bucket : String,
+  ai_draft : String,
+  dedup_key : String,
+  callback_token : String,
+) -> json::JsonValue {
+  build_reply_draft_card_json_with_context(item, audience_bucket, ai_draft, dedup_key, callback_token, None)
+}
+
+fn plb_rule_button_value(rule_id : Int64, dedup_key : String, callback_token : String, action : String) -> json::JsonValue {
+  json::JObj([
+    json::field("kind", json::JStr("persona_rule_confirm")),
+    json::field("action", json::JStr(action)),
+    json::field("rule_id", json::JInt(rule_id)),
+    json::field("dedup_key", json::JStr(dedup_key)),
+    json::field("callback_token", json::JStr(callback_token)),
+  ])
+}
+
+/// Builds a Feishu Card 2.0 persona rule confirmation card with confirm/reject buttons.
+pub fn build_persona_rule_confirm_card_json(
+  rule : wb_core::PersonaRuleRow,
+  dedup_key : String,
+  callback_token : String,
+) -> json::JsonValue {
+  let safe_rule = wb_core::redact(rule.rule_text).text
+  let safe_note = wb_core::redact(rule.source_note).text
+  let confirm = plb_callback_button_column(
+    "✅ 确认生效",
+    "primary",
+    plb_rule_button_value(rule.id, dedup_key, callback_token, "rule_confirm"),
+  )
+  let reject = plb_callback_button_column(
+    "❌ 拒绝（不再推荐）",
+    "danger",
+    plb_rule_button_value(rule.id, dedup_key, callback_token, "rule_reject"),
+  )
+
+  json::JObj([
+    json::field("schema", json::JStr("2.0")),
+    json::field("config", json::JObj([json::field("update_multi", json::JBool(true))])),
+    json::field("header", json::JObj([
+      json::field("template", json::JStr("purple")),
+      json::field("title", plb_plain_text("🧠 候选偏好规则确认 · #" + rule.id.to_string())),
+      json::field(
+        "subtitle",
+        plb_plain_text(
+          "对象：" + audience_bucket_display_zh(rule.audience_bucket) + " · 类型：" + plb_rule_category_display_zh(rule.category) +
+          " · 证据 " + rule.evidence_count.to_string() + " 次",
+        ),
+      ),
+    ])),
+    json::field("body", json::JObj([
+      json::field("direction", json::JStr("vertical")),
+      json::field("vertical_spacing", json::JStr("8px")),
+      json::field("elements", json::JArr([
+        json::JObj([
+          json::field("tag", json::JStr("markdown")),
+          json::field("content", json::JStr("**规则内容**：" + safe_rule + "\n\n**来源说明**：" + safe_note)),
+        ]),
+        json::JObj([json::field("tag", json::JStr("hr"))]),
+        json::JObj([
+          json::field("tag", json::JStr("column_set")),
+          json::field("flex_mode", json::JStr("none")),
+          json::field("horizontal_spacing", json::JStr("8px")),
+          json::field("columns", json::JArr([confirm, reject])),
+        ]),
+      ])),
+    ])),
+  ])
+}

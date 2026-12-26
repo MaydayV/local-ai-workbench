@@ -1,0 +1,1313 @@
+///| Core daemon runtime, state management, health/heartbeat sync, network
+///| online/offline transitions, due snooze + invoice reconciliation sweeps,
+///| background task execution, and graceful SIGINT/SIGTERM lifecycle matching
+///| cli/src/daemon.rs.
+
+import "dial"
+import "fs"
+import "json"
+import "os"
+import "proc"
+import "thread"
+import "wb_core"
+import "wb_tasks"
+
+pub let DAEMON_CACHE_TTL_MS : Int64 = 2592000000L // 30 days
+pub let DAEMON_EVENT_DEDUP_TTL_MS : Int64 = 600000L // 10 min
+pub let DAEMON_CACHE_MAX_ENTRIES : Int = 2048
+pub let DAEMON_HEARTBEAT_INTERVAL_MS : Int64 = 120000L // 120s
+pub let DAEMON_NETWORK_CHECK_INTERVAL_MS : Int64 = 20000L // 20s
+pub let DAEMON_SNOOZE_SWEEP_INTERVAL_MS : Int64 = 60000L // 60s
+pub let DAEMON_EVENT_EXECUTOR_DRAIN_MS : Int64 = 5000L // 5s
+pub let DAEMON_MAX_IPC_CONNS : Int = 16
+
+pub struct BoundedTtlCache {
+  pub ttl_ms : Int64
+  pub max_entries : Int
+  pub entries : Array[(String, Int64)]
+}
+
+pub fn bounded_ttl_cache_new(ttl_ms : Int64, max_entries : Int) -> BoundedTtlCache {
+  let cap = if max_entries < 1 { 1 } else { max_entries }
+  BoundedTtlCache::{ ttl_ms: ttl_ms, max_entries: cap, entries: [] }
+}
+
+pub fn bounded_ttl_cache_insert_if_fresh(cache : BoundedTtlCache, key : String, now_ms : Int64) -> Bool {
+  // Prune expired prefix entries
+  let mut first_valid = 0
+  let n = cache.entries.length()
+  while first_valid < n {
+    let ts = cache.entries[first_valid].1
+    if now_ms - ts > cache.ttl_ms {
+      first_valid += 1
+    } else {
+      break
+    }
+  }
+  if first_valid > 0 {
+    let kept : Array[(String, Int64)] = []
+    for i in first_valid..n {
+      kept.push(cache.entries[i])
+    }
+    cache.entries.clear()
+    for e in kept {
+      cache.entries.push(e)
+    }
+  }
+  for e in cache.entries {
+    if e.0 == key {
+      return false
+    }
+  }
+  if cache.entries.length() >= cache.max_entries {
+    let drop_n = cache.entries.length() - cache.max_entries + 1
+    let kept : Array[(String, Int64)] = []
+    for i in drop_n..cache.entries.length() {
+      kept.push(cache.entries[i])
+    }
+    cache.entries.clear()
+    for e in kept {
+      cache.entries.push(e)
+    }
+  }
+  cache.entries.push((key, now_ms))
+  true
+}
+
+pub fn bounded_ttl_cache_remove(cache : BoundedTtlCache, key : String) -> Bool {
+  let before = cache.entries.length()
+  let kept : Array[(String, Int64)] = []
+  for e in cache.entries {
+    if e.0 != key {
+      kept.push(e)
+    }
+  }
+  if kept.length() == before {
+    return false
+  }
+  cache.entries.clear()
+  for e in kept {
+    cache.entries.push(e)
+  }
+  true
+}
+
+pub fn bounded_ttl_cache_len(cache : BoundedTtlCache) -> Int {
+  cache.entries.length()
+}
+
+pub struct SubscriberStatus {
+  pub mut pid : Int
+  pub mut connected : Bool
+  pub mut started_ms : Int64
+}
+
+pub fn subscriber_status_default() -> SubscriberStatus {
+  SubscriberStatus::{ pid: 0, connected: false, started_ms: 0L }
+}
+
+pub struct LarkEventState {
+  pub mut generation : Int64
+  pub mut admitting : Bool
+  pub mut pending_mode_drain : Bool
+  pub mut active_bin : String
+  pub mut active_mode : String
+  pub mut active_app_id : String
+  pub mut active_user_open_id : String
+  pub mut active_approval_code : String
+  pub card : SubscriberStatus
+  pub im : SubscriberStatus
+  pub approval : SubscriberStatus
+  pub mut connected_since_ms : Int64
+  pub mut last_reconnect_at : String
+  pub dedup_cache : BoundedTtlCache
+}
+
+pub fn lark_event_state_new() -> LarkEventState {
+  LarkEventState::{
+    generation: 0L,
+    admitting: true,
+    pending_mode_drain: false,
+    active_bin: "",
+    active_mode: "",
+    active_app_id: "",
+    active_user_open_id: "",
+    active_approval_code: "",
+    card: subscriber_status_default(),
+    im: subscriber_status_default(),
+    approval: subscriber_status_default(),
+    connected_since_ms: 0L,
+    last_reconnect_at: "",
+    dedup_cache: bounded_ttl_cache_new(DAEMON_EVENT_DEDUP_TTL_MS, DAEMON_CACHE_MAX_ENTRIES),
+  }
+}
+
+pub fn lark_event_clear_subscribers(le : LarkEventState) -> Unit {
+  le.card.pid = 0
+  le.card.connected = false
+  le.card.started_ms = 0L
+  le.im.pid = 0
+  le.im.connected = false
+  le.im.started_ms = 0L
+  le.approval.pid = 0
+  le.approval.connected = false
+  le.approval.started_ms = 0L
+  le.connected_since_ms = 0L
+}
+
+pub fn lark_event_required_connected(le : LarkEventState, approval_required : Bool) -> Bool {
+  le.im.connected && le.card.connected && (!approval_required || le.approval.connected)
+}
+
+pub fn lark_event_refresh_aggregate(le : LarkEventState, approval_required : Bool, now_ms : Int64) -> Unit {
+  if lark_event_required_connected(le, approval_required) {
+    if le.connected_since_ms == 0L {
+      le.connected_since_ms = now_ms
+    }
+  } else {
+    le.connected_since_ms = 0L
+  }
+}
+
+pub fn lark_event_primary_pid(le : LarkEventState) -> Int {
+  if le.card.pid > 0 {
+    le.card.pid
+  } else if le.im.pid > 0 {
+    le.im.pid
+  } else if le.approval.pid > 0 {
+    le.approval.pid
+  } else {
+    0
+  }
+}
+
+pub fn lark_event_uptime_sec(le : LarkEventState, now_ms : Int64) -> Int64 {
+  if le.connected_since_ms <= 0L {
+    return 0L
+  }
+  let diff = (now_ms - le.connected_since_ms) / 1000L
+  if diff < 0L { 0L } else { diff }
+}
+
+pub struct RunningTaskEntry {
+  pub run_id : Int64
+  pub mut cancelled : Bool
+  pub mut child_pid : Int
+}
+
+pub struct DaemonState {
+  pub assistant_home : String
+  pub mut config_json : String
+  pub mut paused : Bool
+  pub mut network_online : Bool
+  pub mut offline_since : String
+  pub cli_dry_run : Bool
+  pub mut dry_run : Bool
+  pub mut lark_cli_bin : String
+  pub mut feishu_transport_mode : String
+  pub mut feishu_bot_app_id : String
+  pub mut feishu_user_open_id : String
+  pub mut invoice_approval_code : String
+  pub monitored_chat_ids : Array[String]
+  pub started_at : String
+  pub lark_event : LarkEventState
+  pub voice_cache : BoundedTtlCache
+  pub mut next_run_id : Int64
+  pub running_tasks : Map[String, RunningTaskEntry]
+}
+
+pub fn daemon_state_is_paused_or_offline(st : DaemonState) -> Bool {
+  st.paused || !st.network_online
+}
+
+pub fn daemon_state_approval_required() -> Bool {
+  // Optional best-effort subscriber; reconcile_pending_submit polls authoritatively.
+  false
+}
+
+pub struct DaemonConfigSnap {
+  pub config_json : String
+  pub paused : Bool
+  pub global_dry_run : Bool
+  pub lark_cli_bin : String
+  pub feishu_transport_mode : String
+  pub feishu_bot_app_id : String
+  pub feishu_user_open_id : String
+  pub invoice_approval_code : String
+  pub monitored_chat_ids : ImmArray[String]
+}
+
+pub fn daemon_config_snap(cfg : wb_core::Config) -> DaemonConfigSnap {
+  let chats : Array[String] = []
+  for c in cfg.channels.feishu.monitored_chat_ids {
+    chats.push(c)
+  }
+  DaemonConfigSnap::{
+    config_json: json::stringify(cfg.to_json()),
+    paused: cfg.global.paused,
+    global_dry_run: cfg.global.dry_run,
+    lark_cli_bin: cfg.channels.integrations.lark_cli_bin,
+    feishu_transport_mode: cfg.channels.feishu.transport_mode,
+    feishu_bot_app_id: cfg.channels.feishu.bot_app_id,
+    feishu_user_open_id: cfg.channels.feishu.user_open_id,
+    invoice_approval_code: cfg.channels.invoice.approval_code,
+    monitored_chat_ids: chats.to_imm(),
+  }
+}
+
+pub fn daemon_state_apply_snap(st : DaemonState, snap : DaemonConfigSnap) -> Unit {
+  st.config_json = snap.config_json
+  st.paused = snap.paused
+  st.dry_run = st.cli_dry_run || snap.global_dry_run
+  st.lark_cli_bin = snap.lark_cli_bin
+  st.feishu_transport_mode = snap.feishu_transport_mode
+  st.feishu_bot_app_id = snap.feishu_bot_app_id
+  st.feishu_user_open_id = snap.feishu_user_open_id
+  st.invoice_approval_code = snap.invoice_approval_code
+  st.monitored_chat_ids.clear()
+  for c in snap.monitored_chat_ids {
+    st.monitored_chat_ids.push(c)
+  }
+}
+
+pub struct DaemonHealthSnapshot {
+  pub assistant_home : String
+  pub paused : Bool
+  pub network_online : Bool
+  pub offline_since : String
+  pub started_at : String
+  pub lark_event_pid : Int
+  pub lark_event_connected : Bool
+  pub card_connected : Bool
+  pub im_connected : Bool
+  pub approval_connected : Bool
+  pub lark_event_uptime_sec : Int64
+  pub last_reconnect_at : String
+}
+
+pub fn daemon_state_health_snapshot(st : DaemonState, now_ms : Int64) -> DaemonHealthSnapshot {
+  let req = daemon_state_approval_required()
+  DaemonHealthSnapshot::{
+    assistant_home: st.assistant_home,
+    paused: st.paused,
+    network_online: st.network_online,
+    offline_since: st.offline_since,
+    started_at: st.started_at,
+    lark_event_pid: lark_event_primary_pid(st.lark_event),
+    lark_event_connected: lark_event_required_connected(st.lark_event, req),
+    card_connected: st.lark_event.card.connected,
+    im_connected: st.lark_event.im.connected,
+    approval_connected: st.lark_event.approval.connected,
+    lark_event_uptime_sec: lark_event_uptime_sec(st.lark_event, now_ms),
+    last_reconnect_at: st.lark_event.last_reconnect_at,
+  }
+}
+
+pub struct FeishuAuthIpcState {
+  pub mut in_flight : Bool
+  pub mut last_start_ms : Int64
+  pub mut outcome_app_id : String
+  pub mut outcome_user_open_id : String
+  pub mut outcome_session_id : String
+  pub mut last_outcome : String
+  pub mut last_error : String
+}
+
+pub struct DaemonContext {
+  pub state : Mutex[DaemonState]
+  pub config_io_lock : Mutex[Int]
+  pub supervisor_lock : Mutex[Int]
+  pub health_write_lock : Mutex[Int]
+  pub supervisor_threads : Mutex[Array[thread::Thread]]
+  pub supervisor_stops : Mutex[Array[Channel[Int]]]
+  pub event_executor : KeyedSerialExecutor
+  pub shutdown_flag : AtomicInt
+  pub voice_rescan_needed : AtomicInt
+  pub active_ipc_conns : Mutex[Int]
+  pub net_probe_in_flight : Mutex[Bool]
+  pub active_bg_tasks : AtomicInt
+  pub feishu_auth_state : Mutex[FeishuAuthIpcState]
+  pub feishu_cred_store : wb_core::FeishuCredStore
+  pub feishu_endpoints : wb_core::FeishuEndpoints
+  pub dirty_chat_retry_ids : Mutex[Array[String]]
+}
+
+pub fn daemon_context_new(
+  w : World,
+  assistant_home : String,
+  config : wb_core::Config,
+  cli_dry_run : Bool,
+  initial_online : Bool,
+) -> DaemonContext {
+  daemon_context_new_with_feishu(
+    w,
+    assistant_home,
+    config,
+    cli_dry_run,
+    initial_online,
+    wb_core::feishu_cred_store_keychain(),
+    wb_core::feishu_endpoints_default(),
+  )
+}
+
+pub fn daemon_context_new_with_feishu(
+  w : World,
+  assistant_home : String,
+  config : wb_core::Config,
+  cli_dry_run : Bool,
+  initial_online : Bool,
+  feishu_cred_store : wb_core::FeishuCredStore,
+  feishu_endpoints : wb_core::FeishuEndpoints,
+) -> DaemonContext {
+  let started_at = wb_core::now_rfc3339_local(w)
+  let offline_since = if initial_online { "" } else { started_at }
+  let snap = daemon_config_snap(config)
+  let state_mutex = Mutex::new(DaemonState::{
+    assistant_home: assistant_home,
+    config_json: snap.config_json,
+    paused: snap.paused,
+    network_online: initial_online,
+    offline_since: offline_since,
+    cli_dry_run: cli_dry_run,
+    dry_run: cli_dry_run || snap.global_dry_run,
+    lark_cli_bin: snap.lark_cli_bin,
+    feishu_transport_mode: snap.feishu_transport_mode,
+    feishu_bot_app_id: snap.feishu_bot_app_id,
+    feishu_user_open_id: snap.feishu_user_open_id,
+    invoice_approval_code: snap.invoice_approval_code,
+    monitored_chat_ids: [],
+    started_at: started_at,
+    lark_event: lark_event_state_new(),
+    voice_cache: bounded_ttl_cache_new(DAEMON_CACHE_TTL_MS, DAEMON_CACHE_MAX_ENTRIES),
+    next_run_id: 1L,
+    running_tasks: Map::new(),
+  })
+  state_mutex.with_lock(fn(st : DaemonState) -> Unit {
+    for c in snap.monitored_chat_ids {
+      st.monitored_chat_ids.push(c)
+    }
+  })
+  DaemonContext::{
+    state: state_mutex,
+    config_io_lock: Mutex::new(0),
+    supervisor_lock: Mutex::new(0),
+    health_write_lock: Mutex::new(0),
+    supervisor_threads: Mutex::new([]),
+    supervisor_stops: Mutex::new([]),
+    event_executor: keyed_serial_executor_new(),
+    shutdown_flag: AtomicInt::new(0),
+    voice_rescan_needed: AtomicInt::new(0),
+    active_ipc_conns: Mutex::new(0),
+    net_probe_in_flight: Mutex::new(false),
+    active_bg_tasks: AtomicInt::new(0),
+    feishu_auth_state: Mutex::new(FeishuAuthIpcState::{
+      in_flight: false,
+      last_start_ms: 0L,
+      outcome_app_id: "",
+      outcome_user_open_id: "",
+      outcome_session_id: "",
+      last_outcome: "",
+      last_error: "",
+    }),
+    feishu_cred_store: feishu_cred_store,
+    feishu_endpoints: feishu_endpoints,
+    dirty_chat_retry_ids: Mutex::new([]),
+  }
+}
+
+pub fn daemon_decode_config(config_json : String) -> Result[wb_core::Config, wb_core::CoreError] {
+  match json::parse(config_json) {
+    Ok(v) => match wb_core::Config::from_json(v) {
+      Ok(c) => Ok(c)
+      Err(e) => Err(wb_core::ConfigInvalid("daemon config decode: " + e))
+    }
+    Err(e) => Err(wb_core::Json("daemon config json: " + e))
+  }
+}
+
+pub fn daemon_build_llm_client(w : World, cfg : wb_core::Config) -> Option[wb_core::LlmClient] {
+  let api_key = match wb_core::get_llm_api_key(w) {
+    Ok(k) => Some(k)
+    Err(_) => None
+  }
+  wb_core::llm_client_from_optional_key(wb_core::llm_settings_from_config(cfg), api_key)
+}
+
+pub fn daemon_task_dry_run_enabled(cfg : wb_core::Config, tid : wb_tasks::TaskId) -> Bool {
+  if cfg.global.dry_run {
+    return true
+  }
+  match cfg.tasks.get(wb_tasks::task_id_as_str(tid)) {
+    Some(tc) => tc.dry_run
+    None => false
+  }
+}
+
+pub fn daemon_open_store_for_home(w : World, home : String) -> Result[wb_core::Store, wb_core::CoreError] {
+  let db_path = wb_core::path_join(home, "assistant.db")
+  match wb_core::store_open_runtime(w, db_path) {
+    Ok(s) => Ok(s)
+    Err(err) => {
+      match err {
+        wb_core::Db(_) => mark_db_integrity_failed(w, home)
+        _ => ()
+      }
+      Err(err)
+    }
+  }
+}
+
+pub fn probe_db_integrity_if_exists(w : World, assistant_home : String) -> Bool {
+  let db_path = wb_core::path_join(assistant_home, "assistant.db")
+  if !fs_exists(w, db_path) {
+    return true
+  }
+  match wb_core::store_open_runtime(w, db_path) {
+    Ok(store) => match wb_core::check_integrity(store) {
+      Ok(rep) => rep.sqlite_integrity_ok && rep.fts_integrity_ok && rep.counts_match
+      Err(_) => false
+    }
+    Err(_) => false
+  }
+}
+
+pub fn mark_db_integrity_failed(w : World, assistant_home : String) -> Unit {
+  let now_rfc = wb_core::now_rfc3339_local(w)
+  let _ = wb_core::update_health_locked(w, assistant_home, fn(health : wb_core::HealthState) -> Unit {
+    health.updated_at = now_rfc
+    health.checks.db_integrity_ok = false
+  })
+}
+
+pub fn write_daemon_health_snapshot(w : World, snap : DaemonHealthSnapshot) -> Result[Unit, wb_core::CoreError] {
+  let now_str = wb_core::now_rfc3339_local(w)
+  let fd_count = wb_core::count_open_fds()
+  let rss_bytes = wb_core::rusage_maxrss_bytes()
+  let rss_mb = wb_core::rss_bytes_to_mb(rss_bytes)
+  let my_pid = os::pid(w)
+
+  let _ = wb_core::update_health_locked(w, snap.assistant_home, fn(health : wb_core::HealthState) -> Unit {
+    if health.updated_at.trim().length() == 0 {
+      health.checks.db_integrity_ok = probe_db_integrity_if_exists(w, snap.assistant_home)
+    }
+    health.updated_at = now_str
+    health.global_paused = snap.paused
+    health.network_online = snap.network_online
+    health.offline_since = snap.offline_since
+    health.daemon.pid = my_pid
+    health.daemon.started_at = snap.started_at
+    health.daemon.lark_event_pid = snap.lark_event_pid
+    health.daemon.lark_event_connected = snap.lark_event_connected
+    health.daemon.lark_event_subscribers.clear()
+    health.daemon.lark_event_subscribers.set("card_action", snap.card_connected)
+    health.daemon.lark_event_subscribers.set("im_message", snap.im_connected)
+    health.daemon.lark_event_subscribers.set("approval_status", snap.approval_connected)
+    health.daemon.lark_event_uptime_sec = snap.lark_event_uptime_sec
+    health.daemon.last_reconnect_at = snap.last_reconnect_at
+    health.daemon.last_heartbeat_at = now_str
+    health.daemon.rss_mb = rss_mb
+    health.daemon.fd_count = fd_count
+    health.resources.rss_mb = rss_mb
+    health.resources.open_fds = fd_count
+  })?
+
+  // Atomic 0600 daemon_heartbeat.json for lightweight liveness probes
+  let hb_json = json::JObj([
+    json::field("pid", json::JInt(my_pid.to_int64())),
+    json::field("started_at", json::JStr(snap.started_at)),
+    json::field("last_heartbeat_at", json::JStr(now_str)),
+    json::field("paused", json::JBool(snap.paused)),
+    json::field("network_online", json::JBool(snap.network_online)),
+    json::field("offline_since", json::JStr(snap.offline_since)),
+    json::field("lark_event_pid", json::JInt(snap.lark_event_pid.to_int64())),
+    json::field("lark_event_connected", json::JBool(snap.lark_event_connected)),
+    json::field("rss_mb", json::JFloat(rss_mb)),
+    json::field("fd_count", json::JInt(fd_count.to_int64())),
+  ])
+  let hb_path = wb_core::path_join(snap.assistant_home, "daemon_heartbeat.json")
+  let _ = wb_core::atomic_write_private_str(w, hb_path, json::stringify(hb_json) + "\n", 384)
+  Ok(())
+}
+
+pub fn sync_daemon_health(w : World, ctx : DaemonContext) -> Result[Unit, wb_core::CoreError] {
+  ctx.health_write_lock.with_lock(fn(_ : Int) -> Result[Unit, wb_core::CoreError] {
+    let now_ms = clock_now_ms(w)
+    let snap = ctx.state.with_lock(fn(st : DaemonState) -> DaemonHealthSnapshot {
+      daemon_state_health_snapshot(st, now_ms)
+    })
+    write_daemon_health_snapshot(w, snap)
+  })
+}
+
+pub fn validate_ipc_socket_parent(w : World, sock_path : String, assistant_home : String) -> Result[Unit, wb_core::CoreError] {
+  let parent = wb_core::path_parent(sock_path)
+  if parent.length() == 0 || parent == "." {
+    return Err(wb_core::ConfigInvalid("ipc_socket_path missing parent dir"))
+  }
+  let meta = match fs::lstat(w, parent) {
+    Ok(m) => m
+    Err(e) => return Err(wb_core::Io("lstat(" + parent + "): " + e.message))
+  }
+  match meta.kind {
+    fs::Dir => ()
+    _ => return Err(wb_core::ConfigInvalid("ipc_socket_path parent must be a real directory: " + parent))
+  }
+  let inside_home = match (wb_core::normalize_and_resolve_path(w, parent), wb_core::normalize_and_resolve_path(w, assistant_home)) {
+    (Some(p), Some(ah)) => wb_core::cfg_path_starts_with(p, ah)
+    _ => false
+  }
+  if !inside_home {
+    let mode = meta.mode & 511
+    if (mode & 18) != 0 {
+      return Err(wb_core::ConfigInvalid("ipc_socket_path parent outside ASSISTANT_HOME must not be group/world writable: " + parent))
+    }
+  }
+  Ok(())
+}
+
+fn daemon_check_network_online(w : World, cfg : wb_core::Config) -> Bool {
+  match env_get(w, "WORKBENCH_TEST_FORCE_ONLINE") {
+    Some(v) => {
+      let t = v.trim()
+      if t == "1" || t == "true" { return true }
+      if t == "0" || t == "false" { return false }
+    }
+    None => ()
+  }
+  cli_is_network_online(w, cfg)
+}
+
+pub fn apply_network_transition(w : World, ctx : DaemonContext, now_online : Bool) -> Unit {
+  let now_rfc = wb_core::now_rfc3339_local(w)
+  let changed = ctx.state.with_lock(fn(st : DaemonState) -> Option[Bool] {
+    if st.network_online == now_online {
+      return None
+    }
+    st.network_online = now_online
+    if now_online {
+      st.offline_since = ""
+    } else {
+      st.offline_since = now_rfc
+    }
+    Some(now_online)
+  })
+  match changed {
+    None => ()
+    Some(true) => {
+      let _ = sync_daemon_health(w, ctx)
+      reconcile_lark_event_supervisor(w, ctx)
+      run_due_snooze_sweep(w, ctx)
+    }
+    Some(false) => {
+      stop_lark_event_supervisor(w, ctx)
+      let _ = sync_daemon_health(w, ctx)
+    }
+  }
+}
+
+pub fn run_due_snooze_sweep(w : World, ctx : DaemonContext) -> Unit {
+  let snap : Option[(String, String)] = ctx.state.with_lock(fn(st : DaemonState) -> Option[(String, String)] {
+    if daemon_state_is_paused_or_offline(st) || st.dry_run {
+      return None
+    }
+    Some((st.assistant_home, st.config_json))
+  })
+  let (home, cfg_json) = match snap {
+    Some(pair) => pair
+    None => return
+  }
+  let cfg = match daemon_decode_config(cfg_json) {
+    Ok(c) => c
+    Err(_) => return
+  }
+  let digest_live = !daemon_task_dry_run_enabled(cfg, wb_tasks::JobDigestAndHealth)
+  let invoice_live = !daemon_task_dry_run_enabled(cfg, wb_tasks::PipelineInvoice)
+  if !digest_live && !invoice_live {
+    return
+  }
+
+  let lock_path = wb_core::resolve_lock_path(w, home, "snooze_sweep.lock")
+  let lk = match wb_core::flock_acquire(w, lock_path, true) {
+    Ok(g) => g
+    Err(_) => return
+  }
+  let store = match daemon_open_store_for_home(w, home) {
+    Ok(s) => s
+    Err(_) => {
+      wb_core::flock_release(lk)
+      return
+    }
+  }
+  let now_rfc = wb_core::now_rfc3339_local(w)
+  let now_epoch = clock_now_ms(w) / 1000L
+  let llm = daemon_build_llm_client(w, cfg)
+  let task_ctx = wb_tasks::TaskContext::{
+    assistant_home: home,
+    config: cfg,
+    store: store,
+    llm: llm,
+    notifier: wb_core::notify_dispatcher_new(),
+    dry_run: false,
+    force_digest: false,
+    daemon_managed: true,
+    now_rfc3339: now_rfc,
+    now_epoch_secs: now_epoch,
+  }
+  if digest_live {
+    match wb_tasks::dispatch_due_snoozed_p0_alerts(w, task_ctx, false) {
+      Ok(_) => ()
+      Err(err) => {
+        match err {
+          wb_core::Db(_) => mark_db_integrity_failed(w, home)
+          _ => ()
+        }
+        io_eprintln(w, "warn: due snooze sweep failed: " + wb_core::redact(wb_core::core_error_message(err)).text)
+      }
+    }
+  }
+  if invoice_live {
+    match wb_tasks::reconcile_deferred_invoice_cards(w, task_ctx, store) {
+      Ok(_) => ()
+      Err(err) => {
+        match err {
+          wb_core::Db(_) => mark_db_integrity_failed(w, home)
+          _ => ()
+        }
+        io_eprintln(w, "warn: reconcile_deferred_invoice_cards failed: " + wb_core::redact(wb_core::core_error_message(err)).text)
+      }
+    }
+    match wb_tasks::reconcile_pending_submit(w, task_ctx, store) {
+      Ok(_) => ()
+      Err(err) => {
+        match err {
+          wb_core::Db(_) => mark_db_integrity_failed(w, home)
+          _ => ()
+        }
+        io_eprintln(w, "warn: reconcile_pending_submit failed: " + wb_core::redact(wb_core::core_error_message(err)).text)
+      }
+    }
+  }
+  wb_core::flock_release(lk)
+}
+
+/// Spawns a background task worker for `tid` (shared by IPC `run` and FSEvents voice watcher).
+let DAEMON_TASK_ALLOWED_ENV_KEYS : ImmArray[String] = [
+  "PATH",
+  "HOME",
+  "LANG",
+  "LC_ALL",
+  "USER",
+  "TMPDIR",
+  "ASSISTANT_HOME",
+  "ASSISTANT_CORE_BIN",
+  "WORKBENCH_KEYCHAIN_GROUP",
+  "WORKBENCH_DISABLE_KEYCHAIN",
+].to_imm()
+
+fn daemon_terminate_task_child(w : World, child : proc::Child) -> Unit {
+  let _ = proc::child_terminate_tree(w, child)
+  match proc::child_wait_timeout(w, child, 3000) {
+    Ok(Some(_)) => ()
+    _ => {
+      let _ = proc::child_kill_tree(w, child)
+      let _ = proc::child_wait_timeout(w, child, 1000)
+    }
+  }
+}
+
+/// Caller has ALREADY reserved `running_tasks[tid_key]` with `run_id`.
+/// Acquires `task_<tid>.lock` ONCE without releasing it before handing the lock FD
+/// to the worker thread, spawns `assistant-core run --task <tid> --daemon-managed`
+/// in its own process group (`new_process_group: true`, `kill_group_on_reap: true`),
+/// records `child_pid > 0` in `running_tasks` BEFORE returning `Ok(())`, and enforces
+/// `timeout_sec`, IPC `kill`, and graceful shutdown `SIGTERM -> 3s -> SIGKILL`.
+pub fn daemon_spawn_task_worker(
+  w : World,
+  ctx : DaemonContext,
+  tid : wb_tasks::TaskId,
+  run_id : Int64,
+  home : String,
+  cfg_json : String,
+  effective_dry_run : Bool,
+  force_digest : Bool,
+  timeout_sec : Int,
+) -> Result[Unit, wb_core::CoreError] {
+  let tid_key = wb_tasks::task_id_as_str(tid)
+  let lock_path = wb_core::resolve_lock_path(w, home, "task_" + tid_key + ".lock")
+  // Acquire task lock once and transfer ownership of the raw FD to the worker thread
+  // so there is zero release-and-reacquire race window (R10/A-F5).
+  let lk_guard = wb_core::flock_acquire(w, lock_path, true)?
+  let lock_fd = wb_core::flock_into_raw_fd(lk_guard)
+
+  let bin_path = match resolve_task_runner_bin(w, false) {
+    Ok(Some(p)) => p
+    Ok(None) => {
+      wb_core::flock_release_raw_fd(lock_fd)
+      return Err(wb_core::Internal("unable to resolve assistant-core binary path"))
+    }
+    Err(e) => {
+      wb_core::flock_release_raw_fd(lock_fd)
+      return Err(e)
+    }
+  }
+
+  let parent_pid = wb_core::get_pid()
+  let ready_ch : Channel[(Int, String)] = Channel::new(1)
+  ctx.active_bg_tasks.fetch_add(1)
+
+  let started_res = thread::start(fn() -> Unit {
+    let argv : Array[String] = [bin_path, "--home", home]
+    if effective_dry_run {
+      argv.push("--dry-run")
+    }
+    argv.push("run")
+    argv.push("--task")
+    argv.push(tid_key)
+    if force_digest {
+      argv.push("--force-digest")
+    }
+    argv.push("--json")
+    argv.push("--daemon-managed")
+
+    let env_map : Map[String, String] = Map::new()
+    for k in DAEMON_TASK_ALLOWED_ENV_KEYS {
+      match env_get(w, k) {
+        Some(v) => env_map.set(k, v)
+        None => ()
+      }
+    }
+    env_map.set("ASSISTANT_HOME", home)
+    env_map.set("WORKBENCH_DAEMON_TASK_PID", parent_pid.to_string())
+    if tid == wb_tasks::CollectDev {
+      match env_get(w, "GH_TOKEN") {
+        Some(tok) => {
+          if tok.trim().length() > 0 {
+            env_map.set("GH_TOKEN", tok)
+          }
+        }
+        None => ()
+      }
+    }
+
+    let sopts = proc::SpawnOptions::{
+      ..proc::spawn_options(),
+      env_set: env_map,
+      clear_env: true,
+      new_process_group: true,
+      kill_group_on_reap: true,
+      stdin: proc::Stdio::Null,
+      stdout: proc::Stdio::Pipe,
+      stderr: proc::Stdio::Pipe,
+    }
+
+    let started_at = wb_core::now_rfc3339_local(w)
+    let t0 = clock_now_ms(w)
+    let child = match proc::start(w, argv, sopts) {
+      Ok(c) => c
+      Err(e) => {
+        ctx.state.with_lock(fn(st : DaemonState) -> Unit {
+          match st.running_tasks.get(tid_key) {
+            Some(entry) => if entry.run_id == run_id { st.running_tasks.remove(tid_key) }
+            None => ()
+          }
+        })
+        wb_core::flock_release_raw_fd(lock_fd)
+        ctx.active_bg_tasks.fetch_add(-1)
+        let _ = ready_ch.send((0, e.message))
+        ready_ch.close()
+        return
+      }
+    }
+
+    let pid = proc::child_pid(child)
+    let already_cancelled = ctx.state.with_lock(fn(st : DaemonState) -> Bool {
+      match st.running_tasks.get(tid_key) {
+        Some(entry) => {
+          if entry.run_id != run_id {
+            true
+          } else {
+            entry.child_pid = pid
+            entry.cancelled
+          }
+        }
+        None => true
+      }
+    })
+    let _ = ready_ch.send((pid, ""))
+    ready_ch.close()
+
+    let eff_timeout_sec = if timeout_sec < 1 { 1 } else if timeout_sec > 2000000 { 2000000 } else { timeout_sec }
+    let deadline_ms = t0 + eff_timeout_sec.to_int64() * 1000L
+    let mut out_eof = false
+    let mut err_eof = false
+    let mut exited = false
+    let mut exit_code = -1
+    let mut was_cancelled = already_cancelled
+    let mut timed_out = false
+    let err_tail = StringBuilder::new()
+    let mut err_tail_bytes = 0
+
+    while !exited {
+      if ctx.shutdown_flag.load() != 0 {
+        was_cancelled = true
+        break
+      }
+      let is_cancelled = ctx.state.with_lock(fn(st : DaemonState) -> Bool {
+        match st.running_tasks.get(tid_key) {
+          Some(entry) => entry.run_id != run_id || entry.cancelled
+          None => true
+        }
+      })
+      if is_cancelled {
+        was_cancelled = true
+        break
+      }
+      if clock_now_ms(w) >= deadline_ms {
+        timed_out = true
+        break
+      }
+
+      if !out_eof {
+        match proc::child_read_stdout_timeout(w, child, 8192, 30) {
+          Ok(proc::ReadChunk::Data(_)) => ()
+          Ok(proc::ReadChunk::Eof) => out_eof = true
+          Ok(proc::ReadChunk::Timeout) => ()
+          Err(_) => out_eof = true
+        }
+      }
+      if !err_eof {
+        match proc::child_read_stderr_timeout(w, child, 8192, 20) {
+          Ok(proc::ReadChunk::Data(b)) => {
+            if err_tail_bytes < 4096 {
+              let s = b.to_string()
+              err_tail.write_string(s)
+              err_tail_bytes += b.length()
+            }
+          }
+          Ok(proc::ReadChunk::Eof) => err_eof = true
+          Ok(proc::ReadChunk::Timeout) => ()
+          Err(_) => err_eof = true
+        }
+      }
+
+      match proc::child_try_wait(w, child) {
+        Ok(Some(st)) => {
+          exited = true
+          exit_code = match st {
+            proc::ExitStatus::Exited(c) => c
+            proc::ExitStatus::Signaled(s) => 128 + s
+          }
+        }
+        _ => {
+          if out_eof && err_eof {
+            sleep_ms(w, 30)
+          }
+        }
+      }
+    }
+
+    if !exited {
+      daemon_terminate_task_child(w, child)
+    }
+    proc::child_close(w, child)
+
+    let elapsed = clock_now_ms(w) - t0
+    let dur = if elapsed < 0L { 0L } else { elapsed }
+    if timed_out && !was_cancelled && ctx.shutdown_flag.load() == 0 {
+      match daemon_decode_config(cfg_json) {
+        Ok(cfg) => {
+          match daemon_open_store_for_home(w, home) {
+            Ok(store) => {
+              let _ = record_scheduler_failure(
+                w,
+                home,
+                store,
+                cfg.global.paused,
+                tid,
+                started_at,
+                dur,
+                -1,
+                "task timed out after " + eff_timeout_sec.to_string() + "s",
+              )
+            }
+            Err(_) => ()
+          }
+        }
+        Err(_) => ()
+      }
+    } else if exited && exit_code != 0 && !was_cancelled && ctx.shutdown_flag.load() == 0 {
+      match daemon_decode_config(cfg_json) {
+        Ok(cfg) => {
+          match daemon_open_store_for_home(w, home) {
+            Ok(store) => {
+              if !child_recorded_run_since(store, tid, started_at) {
+                let raw_err = err_tail.to_string().trim()
+                let msg = if raw_err.length() > 0 {
+                  raw_err
+                } else {
+                  "task subprocess exited with code " + exit_code.to_string()
+                }
+                if looks_like_db_error(msg) {
+                  mark_db_integrity_failed(w, home)
+                }
+                let _ = record_scheduler_failure(
+                  w,
+                  home,
+                  store,
+                  cfg.global.paused,
+                  tid,
+                  started_at,
+                  dur,
+                  exit_code,
+                  msg,
+                )
+              }
+            }
+            Err(err) => {
+              let finished_at = wb_core::now_rfc3339_local(w)
+              let err_msg = wb_core::redact("failed to open assistant.db for daemon task: " + wb_core::core_error_message(err)).text
+              let _ = wb_core::update_health_locked(w, home, fn(health : wb_core::HealthState) -> Unit {
+                health.updated_at = finished_at
+                health.global_paused = cfg.global.paused
+                health.checks.db_integrity_ok = false
+                let entry = match health.sources.get(tid_key) {
+                  Some(e) => e
+                  None => {
+                    let ne = wb_core::source_health_default()
+                    health.sources.set(tid_key, ne)
+                    ne
+                  }
+                }
+                entry.status = "fail"
+                entry.consecutive_fails += 1
+                entry.last_err = err_msg
+              })
+            }
+          }
+        }
+        Err(_) => ()
+      }
+    }
+
+    // Release task lock and clear running_tasks ONLY AFTER child process group is fully reaped.
+    wb_core::flock_release_raw_fd(lock_fd)
+    ctx.state.with_lock(fn(st : DaemonState) -> Unit {
+      match st.running_tasks.get(tid_key) {
+        Some(entry) => if entry.run_id == run_id { st.running_tasks.remove(tid_key) }
+        None => ()
+      }
+    })
+    ctx.active_bg_tasks.fetch_add(-1)
+
+    if tid == wb_tasks::PipelineVoice && ctx.shutdown_flag.load() == 0 {
+      let need_rescan = ctx.voice_rescan_needed.load() != 0
+      if need_rescan {
+        ctx.voice_rescan_needed.store(0)
+        trigger_voice_pipeline_from_watcher(w, ctx)
+      }
+    }
+  })
+
+  match started_res {
+    Ok(th) => {
+      th.detach()
+      match ready_ch.recv() {
+        Some((pid, err_msg)) => {
+          if pid > 0 {
+            Ok(())
+          } else {
+            Err(wb_core::Proc("failed to spawn task subprocess: " + err_msg))
+          }
+        }
+        None => Err(wb_core::Proc("task worker terminated before spawning subprocess"))
+      }
+    }
+    Err(e) => {
+      ready_ch.close()
+      wb_core::flock_release_raw_fd(lock_fd)
+      ctx.active_bg_tasks.fetch_add(-1)
+      Err(wb_core::Internal("failed to spawn task worker thread: " + e.message))
+    }
+  }
+}
+
+fn daemon_read_env_ms(w : World, key : String, min_ms : Int64, def_ms : Int64) -> Int64 {
+  match env_get(w, key) {
+    Some(raw) => match raw.trim().to_int64() {
+      Some(ms) => if ms >= min_ms { ms } else { def_ms }
+      None => def_ms
+    }
+    None => def_ms
+  }
+}
+
+pub fn run_daemon(w : World, assistant_home : String, dry_run : Bool) -> Result[Unit, wb_core::CoreError] {
+  let run_dir = wb_core::path_join(assistant_home, "run")
+  match fs::create_dir_all(w, run_dir) {
+    Ok(_) => ()
+    Err(e) => return Err(wb_core::Io("create_dir_all(" + run_dir + "): " + e.message))
+  }
+  if wb_core::validate_managed_dir_for_chmod(w, run_dir, assistant_home) {
+    wb_core::chmod_path(run_dir, 448)? // 0o700
+  }
+
+  let daemon_lock_path = wb_core::resolve_lock_path(w, assistant_home, "daemon.lock")
+  let daemon_lock = wb_core::flock_acquire(w, daemon_lock_path, true)?
+
+  let config = match wb_core::Config::load_snapshot(w, assistant_home) {
+    Ok(c) => c
+    Err(e) => {
+      wb_core::flock_release(daemon_lock)
+      return Err(e)
+    }
+  }
+  let sock_path = config.ipc_socket_path(w, assistant_home)
+  let sock_parent = wb_core::path_parent(sock_path)
+  if sock_parent.length() > 0 && sock_parent != "." {
+    match fs::create_dir_all(w, sock_parent) {
+      Ok(_) => ()
+      Err(e) => {
+        wb_core::flock_release(daemon_lock)
+        return Err(wb_core::Io("create_dir_all(" + sock_parent + "): " + e.message))
+      }
+    }
+    if wb_core::validate_managed_dir_for_chmod(w, sock_parent, assistant_home) {
+      match wb_core::chmod_path(sock_parent, 448) {
+        Ok(_) => ()
+        Err(e) => {
+          wb_core::flock_release(daemon_lock)
+          return Err(e)
+        }
+      }
+    }
+  }
+
+  match validate_ipc_socket_parent(w, sock_path, assistant_home) {
+    Ok(_) => ()
+    Err(e) => {
+      wb_core::flock_release(daemon_lock)
+      return Err(e)
+    }
+  }
+  match wb_core::prepare_ipc_socket_path(sock_path) {
+    Ok(_) => ()
+    Err(e) => {
+      wb_core::flock_release(daemon_lock)
+      return Err(e)
+    }
+  }
+
+  let _ = os::install_terminate_handler(w)
+
+  let initial_online = daemon_check_network_online(w, config)
+  let ctx = daemon_context_new(w, assistant_home, config, dry_run, initial_online)
+
+  // Ensure voice_inbox/archive exists before binding socket & launching background threads.
+  let voice_dir = wb_core::path_join(assistant_home, "voice_inbox")
+  let archive_dir = wb_core::path_join(voice_dir, "archive")
+  match fs::create_dir_all(w, archive_dir) {
+    Ok(_) => ()
+    Err(e) => {
+      wb_core::flock_release(daemon_lock)
+      return Err(wb_core::Io("create_dir_all(" + archive_dir + "): " + e.message))
+    }
+  }
+
+  // Write initial health.json & daemon_heartbeat.json BEFORE binding ipc.sock.
+  let _ = sync_daemon_health(w, ctx)
+
+  // Tighten umask(0077) around unix_listen BEFORE spawning any background threads so
+  // ipc.sock is created owner-only with zero race window, then tighten to 0600 (A-F4).
+  let prev_umask = wb_core::set_umask(63)
+  let listen_res = dial::unix_listen(w, sock_path, 32)
+  wb_core::set_umask(prev_umask)
+  let listen_fd = match listen_res {
+    Ok(fd) => fd
+    Err(e) => {
+      wb_core::flock_release(daemon_lock)
+      return Err(wb_core::Io("unix_listen(" + sock_path + "): " + e.message))
+    }
+  }
+  match wb_core::chmod_path(sock_path, 384) {
+    Ok(_) => ()
+    Err(e) => {
+      tcp_close(w, listen_fd)
+      let _ = wb_core::prepare_ipc_socket_path(sock_path)
+      wb_core::flock_release(daemon_lock)
+      return Err(e)
+    }
+  }
+  tcp_set_nonblock(w, listen_fd, true)
+
+  // Start Lark long-connection supervisors and FSEvents watcher after socket is bound.
+  reconcile_lark_event_supervisor(w, ctx)
+  let voice_thread = start_voice_watcher_thread(w, ctx, voice_dir, archive_dir)
+
+  let hb_period_ms = daemon_read_env_ms(w, "WORKBENCH_TEST_HEARTBEAT_MS", 50L, DAEMON_HEARTBEAT_INTERVAL_MS)
+  let net_period_ms = daemon_read_env_ms(w, "WORKBENCH_TEST_NET_CHECK_MS", 50L, DAEMON_NETWORK_CHECK_INTERVAL_MS)
+  let snooze_period_ms = daemon_read_env_ms(w, "WORKBENCH_TEST_SNOOZE_SWEEP_MS", 50L, DAEMON_SNOOZE_SWEEP_INTERVAL_MS)
+
+  let mut next_hb_ms = clock_now_ms(w) + hb_period_ms
+  let mut next_net_ms = clock_now_ms(w) + net_period_ms
+  let mut next_snooze_ms = clock_now_ms(w) + snooze_period_ms
+  let mut online_probe_ticks = 0
+
+  while os::terminated_signal(w) == 0 && ctx.shutdown_flag.load() == 0 {
+    match dial::unix_accept(w, listen_fd, 100) {
+      Ok(client_fd) => {
+        let actually_admitted = ctx.active_ipc_conns.replace_with(fn(n : Int) -> (Int, Bool) {
+          if n >= DAEMON_MAX_IPC_CONNS {
+            (n, false)
+          } else {
+            (n + 1, true)
+          }
+        })
+        if !actually_admitted {
+          tcp_close(w, client_fd)
+        } else {
+          match thread::start(fn() -> Unit {
+            let _ = handle_ipc_client(w, client_fd, ctx)
+            tcp_close(w, client_fd)
+            ctx.active_ipc_conns.update(fn(n : Int) -> Int {
+              if n > 0 { n - 1 } else { 0 }
+            })
+          }) {
+            Ok(th) => th.detach()
+            Err(_) => {
+              tcp_close(w, client_fd)
+              ctx.active_ipc_conns.update(fn(n : Int) -> Int {
+                if n > 0 { n - 1 } else { 0 }
+              })
+            }
+          }
+        }
+      }
+      Err(_) => ()
+    }
+
+    if os::terminated_signal(w) != 0 || ctx.shutdown_flag.load() != 0 {
+      break
+    }
+
+    let now_ms = clock_now_ms(w)
+
+    if now_ms >= next_net_ms {
+      next_net_ms = now_ms + net_period_ms
+      let (was_online, cfg_json) = ctx.state.with_lock(fn(st : DaemonState) -> (Bool, String) {
+        (st.network_online, st.config_json)
+      })
+      let should_full_probe = if !was_online {
+        online_probe_ticks = 0
+        true
+      } else {
+        online_probe_ticks += 1
+        (online_probe_ticks % 3 == 0) || !wb_core::has_active_external_interface()
+      }
+      if should_full_probe {
+        let acquired = ctx.net_probe_in_flight.replace_with(fn(busy : Bool) -> (Bool, Bool) {
+          if busy { (true, false) } else { (true, true) }
+        })
+        if acquired {
+          ctx.active_bg_tasks.fetch_add(1)
+          match thread::start(fn() -> Unit {
+            let now_online = match daemon_decode_config(cfg_json) {
+              Ok(cfg) => daemon_check_network_online(w, cfg)
+              Err(_) => was_online
+            }
+            if ctx.shutdown_flag.load() == 0 {
+              apply_network_transition(w, ctx, now_online)
+            }
+            ctx.net_probe_in_flight.set(false)
+            ctx.active_bg_tasks.fetch_add(-1)
+          }) {
+            Ok(th) => th.detach()
+            Err(_) => {
+              ctx.net_probe_in_flight.set(false)
+              ctx.active_bg_tasks.fetch_add(-1)
+            }
+          }
+        }
+      }
+    }
+
+    if now_ms >= next_hb_ms {
+      next_hb_ms = now_ms + hb_period_ms
+      let _ = sync_daemon_health(w, ctx)
+    }
+
+    if now_ms >= next_snooze_ms {
+      next_snooze_ms = now_ms + snooze_period_ms
+      ctx.active_bg_tasks.fetch_add(1)
+      match thread::start(fn() -> Unit {
+        if ctx.shutdown_flag.load() == 0 {
+          run_due_snooze_sweep(w, ctx)
+        }
+        ctx.active_bg_tasks.fetch_add(-1)
+      }) {
+        Ok(th) => th.detach()
+        Err(_) => {
+          ctx.active_bg_tasks.fetch_add(-1)
+        }
+      }
+    }
+  }
+
+  // Graceful shutdown sequence
+  ctx.shutdown_flag.store(1)
+  tcp_close(w, listen_fd)
+
+  match voice_thread {
+    Some(t) => t.join()
+    None => ()
+  }
+  stop_lark_event_supervisor(w, ctx)
+  keyed_serial_executor_drain(w, ctx.event_executor, DAEMON_EVENT_EXECUTOR_DRAIN_MS)
+
+  // Terminate all tracked subprocess task groups (SIGTERM -> 3s -> SIGKILL) and wait for workers to reap & release locks.
+  let kill_pids : Array[Int] = ctx.state.with_lock(fn(st : DaemonState) -> Array[Int] {
+    let pids : Array[Int] = []
+    for k in st.running_tasks.keys() {
+      match st.running_tasks.get(k) {
+        Some(entry) => {
+          entry.cancelled = true
+          if entry.child_pid > 0 {
+            pids.push(entry.child_pid)
+          }
+        }
+        None => ()
+      }
+    }
+    pids
+  })
+  for pid in kill_pids {
+    let _ = proc::pgid_signal(w, pid, 15)
+  }
+  let term_deadline = clock_now_ms(w) + 3200L
+  while clock_now_ms(w) < term_deadline {
+    let bg = ctx.active_bg_tasks.load()
+    let conns = ctx.active_ipc_conns.with_lock(fn(n : Int) -> Int { n })
+    if bg <= 0 && conns <= 0 {
+      break
+    }
+    sleep_ms(w, 20)
+  }
+  if ctx.active_bg_tasks.load() > 0 {
+    for pid in kill_pids {
+      let _ = proc::pgid_signal(w, pid, 9)
+    }
+    let kill_deadline = clock_now_ms(w) + 1500L
+    while clock_now_ms(w) < kill_deadline {
+      let bg = ctx.active_bg_tasks.load()
+      let conns = ctx.active_ipc_conns.with_lock(fn(n : Int) -> Int { n })
+      if bg <= 0 && conns <= 0 {
+        break
+      }
+      sleep_ms(w, 20)
+    }
+  }
+
+  let _ = sync_daemon_health(w, ctx)
+  let _ = wb_core::prepare_ipc_socket_path(sock_path)
+  wb_core::flock_release(daemon_lock)
+  Ok(())
+}

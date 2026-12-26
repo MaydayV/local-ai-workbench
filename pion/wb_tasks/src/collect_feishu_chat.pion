@@ -1,0 +1,464 @@
+import "json"
+import "wb_core"
+
+struct FsChat {
+  id : String
+  bin : String
+  direct_api : Bool
+  dry_run : Bool
+  assistant_home : String
+  app_id : String
+  start : String
+  external : Bool
+  uid : String
+  aliases : ImmArray[String]
+  now : String
+  fetched : String
+  gate : AtomicInt
+}
+
+struct FsResult {
+  id : String
+  events : ImmArray[wb_core::NewEvent]
+  latest : String
+  name : String
+  error : String
+}
+
+fn fs_sender(x : json::JsonValue) -> (String,String) {
+  if x is json::JStr(s) {
+    let t = s.trim()
+    return (t,if t.starts_with("ou_") { t } else { "" })
+  }
+  (col_first([col_str(x,"name"),col_str(x,"id"),col_str(x,"open_id"),col_str(x,"sender_type")]),
+    col_first([col_str(x,"open_id"),col_str(x,"id"),col_str(x,"sender_id")]))
+}
+
+fn fs_sender_self(row : json::JsonValue, uid : String, aliases : ImmArray[String]) -> (String,Bool) {
+  let (display,sid) = fs_sender(col_alias(row,["sender","sender_name"]))
+  let (display2,sid2) = fs_sender(col_get(row,"sender_id"))
+  let open = col_first([col_str(row,"open_id"),col_str(row,"sender_open_id"),sid,sid2,display2])
+  let name = col_first([display,sid,display2,sid2])
+  if !open.is_empty() { return (name,open == uid.trim()) }
+  if !name.is_empty() { for a in aliases { if name == a.trim() { return (name,true) } } }
+  (name,false)
+}
+
+// Lark usually flattens cards. Also accept structured rich text and file names.
+fn fs_text(x : json::JsonValue, depth : Int) -> String {
+  if depth > 12 { return "" }
+  if x is json::JStr(s) { return s }
+  let parts : Array[String] = []
+  if x is json::JObj(fields) {
+    for f in fields {
+      if ["title","text","plain_text","content","body","header","elements","file_name","name","attachments","zh_cn","en_us","alt","value"].contains(f.key) {
+        let s = fs_text(f.value,depth+1)
+        if !s.is_empty() { parts.push(s) }
+      }
+    }
+  }
+  for row in col_arr(x) {
+    let s = fs_text(row,depth+1)
+    if !s.is_empty() { parts.push(s) }
+  }
+  parts.join("\n")
+}
+
+fn fs_chat_body(row : json::JsonValue) -> String {
+  let payload = col_alias(row,["body","content","text","card"])
+  let mut body = fs_text(payload,0)
+  if (payload is json::JStr(_)) && body.trim().starts_with("{") {
+    let parsed = fs_text(col_json(body),0)
+    if !parsed.is_empty() { body = parsed }
+  }
+  let files = fs_text(col_get(row,"attachments"),0)
+  if !files.is_empty() {
+    if !body.is_empty() { body += "\n" }
+    body += files
+  }
+  body
+}
+
+fn fs_chat_page(w : World, p : FsChat, args : Array[String]) -> Result[json::JsonValue,String] {
+  let first = fs_lark(w,p.bin,args)
+  if first is Err(e) {
+    if fs_rate(e) { p.gate.store(4) }
+    if fs_transient(e) {
+      sleep_ms(w,800)
+      let retry = fs_lark(w,p.bin,args)
+      if retry is Err(detail) { if fs_rate(detail) { p.gate.store(4) } }
+      return retry
+    }
+  }
+  first
+}
+
+fn fs_extract_post_text(v : json::JsonValue) -> String {
+  // Feishu post content: {"zh_cn":{"title":"...","content":[[{"tag":"text","text":"..."}]]}} or flat {"title":...,"content":...}
+  let root = if json::obj_get(v, "zh_cn").is_some() {
+    col_get(v, "zh_cn")
+  } else if json::obj_get(v, "en_us").is_some() {
+    col_get(v, "en_us")
+  } else {
+    v
+  }
+  let parts : Array[String] = []
+  let title = col_str(root, "title").trim()
+  if !title.is_empty() { parts.push(title) }
+  let line_parts : Array[String] = []
+  for line_v in col_arr(col_get(root, "content")) {
+    line_parts.clear()
+    for node in col_arr(line_v) {
+      let tag = col_str(node, "tag")
+      if tag == "text" || tag == "a" {
+        let t = col_str(node, "text")
+        if !t.is_empty() { line_parts.push(t) }
+      } else if tag == "at" {
+        let nm = col_first([col_str(node, "user_name"), col_str(node, "user_id")])
+        if !nm.is_empty() { line_parts.push("@" + nm) }
+      } else if tag == "media" || tag == "file" {
+        let fn_s = col_str(node, "file_name").trim()
+        if !fn_s.is_empty() { line_parts.push("[" + fn_s + "]") }
+      } else if tag == "img" {
+        line_parts.push("[image]")
+      }
+    }
+    if !line_parts.is_empty() { parts.push(line_parts.join("")) }
+  }
+  parts.join("\n")
+}
+
+fn fs_extract_card_text(v : json::JsonValue, depth : Int) -> String {
+  if depth > 10 { return "" }
+  let parts : Array[String] = []
+  if v is json::JObj(fields) {
+    for f in fields {
+      // Never leak interactive button callback `value`/`behaviors` or internal `tag`/`token` keys (F7, F12).
+      if f.key == "value" || f.key == "behaviors" || f.key == "token" || f.key == "file_key" || f.key == "image_key" || f.key == "tag" {
+        continue
+      }
+      if f.key == "title" || f.key == "text" || f.key == "content" || f.key == "plain_text" {
+        if f.value is json::JStr(s) {
+          let t = s.trim()
+          if !t.is_empty() { parts.push(t) }
+        } else {
+          let s = fs_extract_card_text(f.value, depth + 1)
+          if !s.is_empty() { parts.push(s) }
+        }
+      } else if f.key == "header" || f.key == "body" || f.key == "elements" || f.key == "fields" || f.key == "columns" {
+        let s = fs_extract_card_text(f.value, depth + 1)
+        if !s.is_empty() { parts.push(s) }
+      }
+    }
+  } else if v is json::JArr(xs) {
+    for item in xs {
+      let s = fs_extract_card_text(item, depth + 1)
+      if !s.is_empty() { parts.push(s) }
+    }
+  }
+  parts.join("\n")
+}
+
+/// Extracts message body from raw Feishu `im/v1/messages` item according to `msg_type` (F7, F12).
+fn fs_direct_msg_body(row : json::JsonValue) -> String {
+  let msg_type = wb_core::ascii_lower(col_str(row, "msg_type").trim())
+  let content_str = col_str(col_get(row, "body"), "content")
+  if content_str.trim().is_empty() {
+    if msg_type == "interactive" { return "[interactive card]" }
+    return fs_chat_body(row)
+  }
+  let parsed = col_json(content_str)
+  if msg_type == "text" {
+    let t = col_str(parsed, "text")
+    if !t.is_empty() { return t }
+    return content_str
+  }
+  if msg_type == "post" {
+    let t = fs_extract_post_text(parsed)
+    if !t.is_empty() { return t }
+  }
+  if msg_type == "interactive" {
+    let t = fs_extract_card_text(parsed, 0)
+    if !t.is_empty() { return t }
+    // F12: Never fall back to raw card JSON dump when card has no extractable text.
+    return "[interactive card]"
+  }
+  if msg_type == "file" || msg_type == "media" || msg_type == "audio" || msg_type == "image" {
+    let fn_s = col_str(parsed, "file_name").trim()
+    if !fn_s.is_empty() { return "[" + msg_type + ": " + fn_s + "]" }
+    return "[" + msg_type + "]"
+  }
+  fs_chat_body(row)
+}
+
+/// Returns true when a Feishu chat message row is a system notification (pin/unpin, recall,
+/// group membership/rename notice, etc.) rather than a human/bot message.
+pub fn fs_is_system_event_row(row : json::JsonValue, sender : String, raw_body : String) -> Bool {
+  let msg_type = wb_core::ascii_lower(col_str(row, "msg_type").trim())
+  if msg_type == "system" { return true }
+  let sender_type = wb_core::ascii_lower(col_first([
+    col_str(col_get(row, "sender"), "sender_type"),
+    col_str(row, "sender_type"),
+  ]).trim())
+  if sender_type == "system" { return true }
+  let body = raw_body.trim()
+  if body.is_empty() { return false }
+  let lower = wb_core::ascii_lower(body)
+  if lower.starts_with("{name} ") || lower.starts_with("{user} ") || lower.contains("clipped content to top") {
+    return true
+  }
+  if sender.trim().is_empty() {
+    for marker in [
+      "pinned a message",
+      "unpinned a message",
+      "recalled a message",
+      "joined the group",
+      "left the group",
+      "changed the group name",
+      "renamed the group",
+      "置顶了一条消息",
+      "取消置顶",
+      "撤回了一条消息",
+      "加入了群聊",
+      "退出了群聊",
+      "修改群名为",
+    ] {
+      if lower.contains(marker) { return true }
+    }
+  }
+  false
+}
+
+/// F7: Direct OpenAPI self-detection strictly requires user open_id match (never matches bot/app IDs).
+fn fs_direct_sender_self(row : json::JsonValue, uid : String) -> (String, Bool) {
+  let sender = col_get(row, "sender")
+  let sid = col_str(sender, "id").trim()
+  let id_type = wb_core::ascii_lower(col_str(sender, "id_type").trim())
+  let stype = wb_core::ascii_lower(col_str(sender, "sender_type").trim())
+  let is_self = stype == "user" && id_type == "open_id" && !sid.is_empty() && sid == uid.trim()
+  let display = if !sid.is_empty() { sid } else { stype }
+  (display, is_self)
+}
+
+fn fs_parse_retry_after_tag(err : String) -> Int64 {
+  let marker = "[retry_after="
+  let idx = err.index_of(marker)
+  if idx < 0 { return 0L }
+  let rest = err.slice(idx + marker.length(), err.length())
+  let end = rest.index_of("s]")
+  if end <= 0 { return 0L }
+  rest.slice(0, end).trim().to_int64().unwrap_or(0L)
+}
+
+fn fs_chat_direct(w : World, p : FsChat) -> FsResult {
+  let inc = !p.start.is_empty()
+  let start_secs : Option[Int64] = if inc {
+    match wb_core::parse_rfc3339_epoch_secs(p.start) {
+      Some(n) => Some(if n > 60L { n - 60L } else { 1L })
+      None => None
+    }
+  } else {
+    None
+  }
+  let endpoints = wb_core::feishu_endpoints_default()
+  let cs = wb_core::feishu_cred_store_keychain()
+  let events : Array[wb_core::NewEvent] = []
+  let tokens : Array[String] = []
+  let mut latest = p.start
+  let mut error = ""
+  // F7: up to 50 pages (2,500 msgs) per incremental run, matching lark-cli 10x5 capacity.
+  let max_pages = if inc { 50 } else { 1 }
+  let mut page_token = ""
+  // F14: Cumulative retry wait budget across all pages in this chat run (<= 15s total).
+  let mut retry_budget_ms = 15000
+
+  for i in 0..max_pages {
+    let mut page_res = wb_core::feishu_direct_list_messages_page_opts(
+      w, endpoints, cs, p.assistant_home, p.app_id, p.uid, p.id, start_secs, inc, 50, page_token, p.dry_run,
+    )
+    if page_res is Err(e) {
+      if fs_rate(e) { p.gate.store(4) }
+      if fs_transient(e) {
+        let ra = fs_parse_retry_after_tag(e)
+        let wait_ms = if ra > 0L {
+          if ra > 60L { retry_budget_ms + 1 } else { (ra * 1000L).to_int() }
+        } else {
+          800
+        }
+        if wait_ms > retry_budget_ms {
+          error = e
+          break
+        }
+        retry_budget_ms -= wait_ms
+        sleep_ms(w, wait_ms)
+        page_res = wb_core::feishu_direct_list_messages_page_opts(
+          w, endpoints, cs, p.assistant_home, p.app_id, p.uid, p.id, start_secs, inc, 50, page_token, p.dry_run,
+        )
+        if page_res is Err(e2) { if fs_rate(e2) { p.gate.store(4) } }
+      }
+    }
+    let (rows, has_more, next_tok) = match page_res {
+      Ok(t) => t
+      Err(e) => { error = e; break }
+    }
+    for row in rows {
+      if col_bool(row, "deleted") { continue }
+      // F6: Non-deleted rows MUST carry a valid message_id and parseable source create_time;
+      // never silently skip or substitute p.now (which would advance cursor past uncollected rows).
+      let mid = col_str(row, "message_id").trim()
+      if mid.is_empty() {
+        error = "malformed direct message row: missing message_id"
+        break
+      }
+      let cid = col_str(row, "chat_id").trim()
+      if !cid.is_empty() && cid != p.id { error = "chat_id mismatch"; break }
+      let raw_ct = fs_raw_time(col_alias(row, ["create_time", "occurred_at"]))
+      let ts = fs_normal(raw_ct, "", col_offset(p.now))
+      if ts.is_empty() {
+        error = "malformed direct message row: missing or invalid create_time for " + mid
+        break
+      }
+      latest = wb_core::max_rfc3339(latest, ts)
+      let (sender, mine) = fs_direct_sender_self(row, p.uid)
+      let raw_body = fs_direct_msg_body(row)
+      if !mine && fs_is_system_event_row(row, sender, raw_body) { continue }
+      let body = if p.external { "[EXTERNAL_PRIORITY+1] " + raw_body } else { raw_body }
+      let ev = col_event("feishu", p.id, mid, sender, ts, p.fetched, body, "feishu:chat:" + p.id, mine)
+      events.push(ev)
+      if !inc {
+        let mut j = events.length() - 1
+        while j > 0 && events[j - 1].occurred_at > ts {
+          events[j] = events[j - 1]
+          j -= 1
+        }
+        events[j] = ev
+      }
+    }
+    if !error.is_empty() || !inc || !has_more { break }
+    if i == max_pages - 1 {
+      error = "incremental messages truncated at page limit (has_more=true, fail-closed)"
+      break
+    }
+    if next_tok.is_empty() {
+      error = "incremental messages truncated: has_more=true without page_token (fail-closed)"
+      break
+    }
+    if tokens.contains(next_tok) {
+      error = "incremental messages pagination repeating page_token detected (fail-closed)"
+      break
+    }
+    tokens.push(next_tok)
+    page_token = next_tok
+  }
+  FsResult::{ id: p.id, events: events.to_imm(), latest: latest, name: "", error: error }
+}
+
+fn fs_chat(w : World, p : FsChat) -> FsResult {
+  if p.direct_api {
+    return fs_chat_direct(w, p)
+  }
+  let inc = !p.start.is_empty()
+  let start = match wb_core::parse_rfc3339_epoch_secs(p.start) {
+    Some(n) => {
+      let normalized = normalize_feishu_timestamp(p.start,p.start)
+      let shifted = col_at(n-60L,col_offset(p.start))
+      // The overlap must retain subsecond precision even on offset-bearing cursors.
+      if normalized.length() > 19 && normalized[19] == 46 { shifted.slice(0,19)+normalized.slice(19,normalized.length()) }
+      else { shifted }
+    }
+    None => p.start
+  }
+  let events : Array[wb_core::NewEvent] = []
+  let tokens : Array[String] = []
+  let mut latest = p.start
+  let mut name = ""
+  let mut error = ""
+  for i in 0..10 {
+    let args = ["im","+chat-messages-list","--as","user","--chat-id",p.id,"--order",if inc { "asc" } else { "desc" },
+      "--no-reactions","--page-all","--page-limit",if inc { "5" } else { "1" },"--json"]
+    if inc { args.push("--start"); args.push(start) }
+    if i > 0 { args.push("--page-token"); args.push(tokens[i-1]) }
+    let page = match fs_chat_page(w,p,args) { Ok(x) => x, Err(e) => { error = e; break } }
+    let rows = match fs_rows(page,"chat messages") { Ok(xs) => xs, Err(e) => { error = e; break } }
+    let data = col_get(page,"data")
+    if inc {
+      for envelope in [page,data] {
+        if json::obj_get(envelope,"has_more") is Some(x) {
+          if !(x is json::JBool(_)) { error = "invalid has_more flag"; break }
+        }
+      }
+      if !error.is_empty() { break }
+    }
+    let label = col_first([col_str(data,"chat_name"),col_str(page,"chat_name"),col_str(col_get(data,"chat"),"name"),col_str(col_get(page,"chat"),"name")])
+    if !label.is_empty() { name = wb_core::redact(label).text }
+    for row in rows {
+      let cid = col_str(row,"chat_id")
+      if !cid.is_empty() && cid != p.id { error = "chat_id mismatch"; break }
+      let chat = col_str(row,"chat_name").trim()
+      if !chat.is_empty() { name = wb_core::redact(chat).text }
+      let ts = normalize_feishu_timestamp(fs_raw_time(col_alias(row,["occurred_at","create_time"])),p.now)
+      latest = wb_core::max_rfc3339(latest,ts)
+      let (sender,mine) = fs_sender_self(row,p.uid,p.aliases)
+      let raw_body = fs_chat_body(row)
+      if !mine && fs_is_system_event_row(row, sender, raw_body) { continue }
+      let body = if p.external { "[EXTERNAL_PRIORITY+1] "+raw_body } else { raw_body }
+      // Preserve the chat id and source_ref. G5 is resolved by is_g5_invoice_event downstream.
+      let ev = col_event("feishu",p.id,col_scalar(col_alias(row,["message_id","id"])),sender,ts,p.fetched,body,"feishu:chat:"+p.id,mine)
+      events.push(ev)
+      if !inc {
+        let mut j = events.length()-1
+        while j > 0 && events[j-1].occurred_at > ts {
+          events[j] = events[j-1]
+          j -= 1
+        }
+        events[j] = ev
+      }
+    }
+    if !error.is_empty() || !inc || !wb_core::json_opt_bool(data,"has_more",col_bool(page,"has_more")) { break }
+    if i == 9 { error = "incremental messages truncated at page limit (has_more=true, fail-closed)"; break }
+    let token = col_first([col_str(data,"page_token"),col_str(page,"page_token")])
+    if token.is_empty() { error = "incremental messages truncated: has_more=true without page_token (fail-closed)"; break }
+    if tokens.contains(token) { error = "incremental messages pagination repeating page_token detected (fail-closed)"; break }
+    tokens.push(token)
+  }
+  FsResult::{id:p.id,events:events.to_imm(),latest,name,error}
+}
+
+fn fs_chats(w : World, ctx : TaskContext, wave : FsWave, fallback : String, cursors : Map[String,String], fetched : String) -> Array[FsResult] {
+  let cfg = ctx.config.channels.feishu
+  let gate = AtomicInt::new(8)
+  let params : Array[FsChat] = []
+  let aliases = ctx.config.persona.self_aliases.to_imm()
+  let direct_api = wb_core::feishu_is_direct_api(cfg)
+  let dry_run = col_dry(ctx, "collect_feishu")
+  for id in wave.ids {
+    params.push(FsChat::{id,bin:ctx.config.channels.integrations.lark_cli_bin,
+      direct_api:direct_api,dry_run:dry_run,assistant_home:ctx.assistant_home,app_id:cfg.bot_app_id,
+      start:col_first([cursors.get(id).unwrap_or(""),fallback]),external:cfg.external_chat_ids.contains(id),
+      uid:cfg.user_open_id,aliases,now:ctx.now_rfc3339,fetched,gate})
+  }
+  let jobs = params.to_imm()
+  let next = AtomicInt::new(0)
+  let replies : Channel[(Int,FsResult)] = Channel::new(jobs.length()+1)
+  scope(w,fn(sc : Scope) -> Unit {
+    for worker in 0..8 {
+      if worker >= jobs.length() { break }
+      spawn(sc,fn() -> Unit {
+        while worker < gate.load() {
+          let i = next.fetch_add(1)
+          if i >= jobs.length() { break }
+          let _ = replies.send((i,fs_chat(w,jobs[i])))
+        }
+      })
+    }
+  })
+  let ordered : Map[Int,FsResult] = Map::new()
+  for _ in 0..jobs.length() {
+    if replies.recv() is Some(pair) { ordered.set(pair.0,pair.1) }
+  }
+  let results : Array[FsResult] = []
+  for i in 0..jobs.length() {
+    if ordered.get(i) is Some(r) { results.push(r) }
+  }
+  results
+}

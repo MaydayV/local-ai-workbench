@@ -1,0 +1,296 @@
+///| Bounded, sanitized subprocess runner matching core/src/proc.rs (R25).
+
+import "os"
+import "proc"
+
+pub let DEFAULT_MAX_OUTPUT_BYTES : Int = 4194304 // 4 MiB
+
+let ALLOWED_ENV_KEYS : ImmArray[String] = [
+  "PATH",
+  "HOME",
+  "LANG",
+  "LC_ALL",
+  "USER",
+  "TMPDIR",
+  "ASSISTANT_HOME",
+].to_imm()
+
+pub struct ProcRequest {
+  pub program : String
+  pub args : Array[String]
+  pub cwd : String
+  pub extra_env : Array[(String, String)]
+  pub timeout_ms : Int
+  pub max_output_bytes : Int
+}
+
+pub fn proc_request(program : String, args : Array[String]) -> ProcRequest {
+  ProcRequest::{
+    program: program,
+    args: args,
+    cwd: "",
+    extra_env: [],
+    timeout_ms: 60000,
+    max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+  }
+}
+
+pub struct ProcOutput {
+  pub exit_code : Int
+  pub stdout : Bytes
+  pub stderr : Bytes
+  pub timed_out : Bool
+  pub output_truncated : Bool
+}
+
+pub fn proc_stdout_str(o : ProcOutput) -> String {
+  o.stdout.to_string()
+}
+
+pub fn proc_stderr_str(o : ProcOutput) -> String {
+  o.stderr.to_string()
+}
+
+pub fn run_command(w : World, req : ProcRequest) -> Result[ProcOutput, CoreError] {
+  if req.program.trim().length() == 0 {
+    return Err(InvalidInput("program must not be empty"))
+  }
+  let env_map : Map[String, String] = Map::new()
+  for k in ALLOWED_ENV_KEYS {
+    match env_get(w, k) {
+      Some(v) => env_map.set(k, v)
+      None => ()
+    }
+  }
+  for kv in req.extra_env {
+    let (k, v) = kv
+    if k == "LLM_API_KEY" {
+      return Err(Proc("refusing to pass LLM_API_KEY into subprocess environment"))
+    }
+    env_map.set(k, v)
+  }
+
+  let argv : Array[String] = [req.program]
+  for a in req.args {
+    argv.push(a)
+  }
+
+  let sopts = proc::SpawnOptions::{
+    ..proc::spawn_options(),
+    cwd: req.cwd,
+    env_set: env_map,
+    clear_env: true,
+    new_process_group: true,
+    kill_group_on_reap: true,
+    stdin: proc::Stdio::Null,
+    stdout: proc::Stdio::Pipe,
+    stderr: proc::Stdio::Pipe,
+  }
+
+  let child = match proc::start(w, argv, sopts) {
+    Ok(c) => c
+    Err(e) => return Err(Proc("failed to spawn " + req.program + ": " + e.message))
+  }
+
+  let deadline = proc::deadline_after(w, req.timeout_ms)
+  let limit = if req.max_output_bytes > 0 { req.max_output_bytes } else { DEFAULT_MAX_OUTPUT_BYTES }
+  let out_buf : Array[Byte] = []
+  let err_buf : Array[Byte] = []
+  let mut total_bytes = 0
+  let mut out_eof = false
+  let mut err_eof = false
+  let mut timed_out = false
+  let mut truncated = false
+  let mut aborted = false
+
+  while !out_eof || !err_eof {
+    if os::terminated_signal(w) != 0 {
+      aborted = true
+      break
+    }
+    let now = proc::monotonic_ms(w)
+    if now >= deadline {
+      timed_out = true
+      break
+    }
+    let rem = (deadline - now).to_int()
+    let slice_ms = if rem > 50 { 50 } else if rem < 1 { 1 } else { rem }
+    if !out_eof {
+      match proc::child_read_stdout_timeout(w, child, 8192, slice_ms) {
+        Ok(proc::ReadChunk::Data(b)) => {
+          let n = b.length()
+          if total_bytes + n > limit {
+            let allow = limit - total_bytes
+            for i in 0..allow {
+              out_buf.push(b[i])
+            }
+            total_bytes = limit
+            truncated = true
+            break
+          }
+          for i in 0..n {
+            out_buf.push(b[i])
+          }
+          total_bytes += n
+        }
+        Ok(proc::ReadChunk::Eof) => out_eof = true
+        Ok(proc::ReadChunk::Timeout) => ()
+        Err(_) => out_eof = true
+      }
+    }
+    if !err_eof && !truncated {
+      let now2 = proc::monotonic_ms(w)
+      if now2 >= deadline {
+        timed_out = true
+        break
+      }
+      let rem2 = (deadline - now2).to_int()
+      let slice2 = if rem2 > 20 { 20 } else if rem2 < 1 { 1 } else { rem2 }
+      match proc::child_read_stderr_timeout(w, child, 8192, slice2) {
+        Ok(proc::ReadChunk::Data(b)) => {
+          let n = b.length()
+          if total_bytes + n > limit {
+            let allow = limit - total_bytes
+            for i in 0..allow {
+              err_buf.push(b[i])
+            }
+            total_bytes = limit
+            truncated = true
+            break
+          }
+          for i in 0..n {
+            err_buf.push(b[i])
+          }
+          total_bytes += n
+        }
+        Ok(proc::ReadChunk::Eof) => err_eof = true
+        Ok(proc::ReadChunk::Timeout) => ()
+        Err(_) => err_eof = true
+      }
+    }
+  }
+
+  let mut exit_code = -1
+  if !aborted && !timed_out && !truncated {
+    let mut waited_done = false
+    while !waited_done {
+      if os::terminated_signal(w) != 0 {
+        aborted = true
+        break
+      }
+      let rem_wait = (deadline - proc::monotonic_ms(w)).to_int()
+      if rem_wait <= 0 {
+        timed_out = true
+        break
+      }
+      let slice = if rem_wait > 50 { 50 } else { rem_wait }
+      match proc::child_wait_timeout(w, child, slice) {
+        Ok(Some(st)) => {
+          exit_code = exit_status_code(st)
+          waited_done = true
+        }
+        Ok(None) => ()
+        Err(_) => {
+          let _ = proc::child_kill_tree(w, child)
+          waited_done = true
+        }
+      }
+    }
+  }
+  if aborted {
+    let _ = proc::child_terminate_tree(w, child)
+    match proc::child_wait_timeout(w, child, 500) {
+      Ok(Some(_)) => ()
+      _ => {
+        let _ = proc::child_kill_tree(w, child)
+        let _ = proc::child_wait_timeout(w, child, 500)
+      }
+    }
+    proc::child_close(w, child)
+    return Err(Proc("subprocess interrupted by termination signal"))
+  } else if timed_out || truncated {
+    let _ = proc::child_kill_tree(w, child)
+    let _ = proc::child_wait_timeout(w, child, 1000)
+  }
+  proc::child_close(w, child)
+
+  Ok(ProcOutput::{
+    exit_code: exit_code,
+    stdout: bytes_from_array(out_buf),
+    stderr: bytes_from_array(err_buf),
+    timed_out: timed_out,
+    output_truncated: truncated,
+  })
+}
+
+fn exit_status_code(st : proc::ExitStatus) -> Int {
+  match st {
+    proc::ExitStatus::Exited(c) => c
+    proc::ExitStatus::Signaled(s) => 128 + s
+  }
+}
+
+fn bytes_from_array(arr : Array[Byte]) -> Bytes {
+  let b = Bytes::new(arr.length())
+  for i in 0..arr.length() {
+    b[i] = arr[i]
+  }
+  b
+}
+
+test "proc_blocks_llm_api_key_and_clears_env" (w : World) {
+  let req_bad = ProcRequest::{
+    ..proc_request("/usr/bin/env", []),
+    extra_env: [("LLM_API_KEY", "sk-secret")],
+  }
+  match run_command(w, req_bad) {
+    Ok(_) => panic("must refuse LLM_API_KEY")
+    Err(Proc(_)) => ()
+    Err(e) => panic("unexpected err: " + core_error_message(e))
+  }
+
+  let req_ok = ProcRequest::{
+    ..proc_request("/bin/sh", ["-c", "echo hello_pion; echo err_msg >&2"]),
+    timeout_ms: 5000,
+  }
+  let out = match run_command(w, req_ok) {
+    Ok(o) => o
+    Err(e) => panic(core_error_message(e))
+  }
+  if out.exit_code != 0 || out.timed_out || out.output_truncated {
+    panic("unexpected status")
+  }
+  if proc_stdout_str(out).trim() != "hello_pion" {
+    panic("bad stdout: " + proc_stdout_str(out))
+  }
+  if proc_stderr_str(out).trim() != "err_msg" {
+    panic("bad stderr: " + proc_stderr_str(out))
+  }
+}
+
+test "proc_enforces_timeout_and_truncation" (w : World) {
+  let req_to = ProcRequest::{
+    ..proc_request("/bin/sh", ["-c", "sleep 5"]),
+    timeout_ms: 150,
+  }
+  let out_to = match run_command(w, req_to) {
+    Ok(o) => o
+    Err(e) => panic(core_error_message(e))
+  }
+  if !out_to.timed_out {
+    panic("expected timed_out=true")
+  }
+
+  let req_tr = ProcRequest::{
+    ..proc_request("/bin/sh", ["-c", "head -c 20000 /dev/zero | tr '\\0' 'A'"]),
+    timeout_ms: 5000,
+    max_output_bytes: 256,
+  }
+  let out_tr = match run_command(w, req_tr) {
+    Ok(o) => o
+    Err(e) => panic(core_error_message(e))
+  }
+  if !out_tr.output_truncated || out_tr.stdout.length() != 256 {
+    panic("expected truncated at 256, got " + out_tr.stdout.length().to_string())
+  }
+}

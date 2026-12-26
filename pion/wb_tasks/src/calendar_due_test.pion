@@ -1,0 +1,49 @@
+///| Unit tests for dynamic calendar lookup table and deterministic relative-date normalizer.
+
+test "calendar_reference_block_cross_year_saturday_boundary" (_w : World) {
+  let block = calendar_reference_block("2026-12-26")
+  assert(block.contains("今天=2026-12-26(周六)"), "today weekday: " + block)
+  assert(block.contains("明天=2026-12-27(周日)"), "tomorrow: " + block)
+  assert(block.contains("后天=2026-12-28(周一)"), "day after: " + block)
+  assert(block.contains("周一=12-21") && block.contains("周日=12-27"), "this week range: " + block)
+  assert(block.contains("下周一=2026-12-28"), "next Mon: " + block)
+  assert(block.contains("下周三=2026-12-30"), "next Wed: " + block)
+  assert(block.contains("下周五=2027-01-01"), "next Fri cross-year: " + block)
+  assert(block.contains("下周日=2027-01-03"), "next Sun cross-year: " + block)
+}
+
+test "normalize_due_date_resolves_cross_year_weekdays_working_days_and_preserves_suffix" (_w : World) {
+  // Anchor: Saturday 2026-12-26 (exact scenario from user's screenshot!)
+  let anchor = "2026-12-26"
+  assert(normalize_due_date("今天", anchor) == "2026-12-26", "today")
+  assert(normalize_due_date("今天 12:00", anchor) == "2026-12-26 12:00", "today with time")
+  assert(normalize_due_date("明天", anchor) == "2026-12-27", "tomorrow")
+  assert(normalize_due_date("后天", anchor) == "2026-12-28", "day after tomorrow")
+  assert(normalize_due_date("下周三", anchor) == "2026-12-30", "next Wed cross-week")
+  assert(normalize_due_date("下周五", anchor) == "2027-01-01", "next Fri cross-year")
+  assert(normalize_due_date("下周五下班前", anchor) == "2027-01-01 下班前", "next Fri with suffix")
+  assert(normalize_due_date("下个月5号", anchor) == "2027-01-05", "next month 5th cross-year")
+  assert(normalize_due_date("1月5日", anchor) == "2027-01-05", "Jan 5 rolls into next year from Dec")
+  assert(normalize_due_date("3个工作日内", anchor) == "2026-12-30", "3 working days from Sat -> Wed Dec 30")
+  assert(normalize_due_date("五个工作日后", anchor) == "2027-01-01", "5 working days in Chinese numerals")
+  assert(normalize_due_date("2天后", anchor) == "2026-12-28", "2 days later")
+  assert(normalize_due_date("本周日", anchor) == "2026-12-27", "this Sun")
+  assert(normalize_due_date("周三", anchor) == "2026-12-30", "bare Wed from Sat -> upcoming Wed")
+
+  // Already-absolute dates and non-date / vague phrases remain untouched
+  assert(normalize_due_date("2026-12-28", anchor) == "2026-12-28", "iso date unchanged")
+  assert(normalize_due_date("2026-12-28 14:30", anchor) == "2026-12-28 14:30", "iso datetime unchanged")
+  assert(normalize_due_date("下周", anchor) == "下周", "vague next week not fabricated")
+  assert(normalize_due_date("待定", anchor) == "待定", "non-date preserved")
+  assert(normalize_due_date("下个月32号", anchor) == "下个月32号", "invalid calendar day rejected")
+
+  // Leap year check: 2028 is a leap year (Feb 29 valid)
+  assert(normalize_due_date("下个月29号", "2028-01-15") == "2028-02-29", "leap year Feb 29")
+  assert(normalize_due_date("下个月29号", "2027-01-15") == "下个月29号", "non-leap year Feb 29 rejected")
+
+  // RFC3339 UTC -> local +08:00 anchor date conversion
+  assert(
+    calendar_anchor_date_for_rfc3339("2026-12-26T16:30:00Z", "2026-12-27T09:00:00+08:00", "2026-12-27") == "2026-12-27",
+    "UTC 16:30Z maps to +08:00 next day",
+  )
+}

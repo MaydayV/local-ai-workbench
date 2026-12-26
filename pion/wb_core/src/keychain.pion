@@ -1,0 +1,187 @@
+///| Keychain integration matching core/src/keychain.rs (R4, F3, F4).
+///| Single-owner Keychain access for `assistant-core` (LLM key, Feishu App Secret, Feishu OAuth).
+
+import "crypto"
+
+pub let KEYCHAIN_SERVICE : String = "local-ai-workbench"
+pub let KEYCHAIN_ACCOUNT : String = "llm_api_key"
+pub let KEYCHAIN_ACCESS_GROUP_ENV : String = "WORKBENCH_KEYCHAIN_GROUP"
+
+pub fn configured_keychain_access_group(w : World) -> Option[String] {
+  match env_get(w, KEYCHAIN_ACCESS_GROUP_ENV) {
+    Some(v) => {
+      let t = v.trim()
+      if t.length() > 0 { Some(t) } else { None }
+    }
+    None => None
+  }
+}
+
+pub fn get_llm_api_key(w : World) -> Result[String, CoreError] {
+  get_llm_api_key_with_group(w, configured_keychain_access_group(w))
+}
+
+fn keychain_disabled_for_test(w : World) -> Bool {
+  match env_get(w, "WORKBENCH_DISABLE_KEYCHAIN") {
+    Some(v) => {
+      let t = v.trim()
+      t == "1" || t == "true"
+    }
+    None => false
+  }
+}
+
+pub fn get_llm_api_key_with_group(w : World, access_group : Option[String]) -> Result[String, CoreError] {
+  match env_get(w, "LLM_API_KEY") {
+    Some(v) => {
+      let t = v.trim()
+      if t.length() > 0 {
+        return Ok(t)
+      }
+    }
+    None => ()
+  }
+  if keychain_disabled_for_test(w) {
+    return Err(Keychain("keychain disabled by WORKBENCH_DISABLE_KEYCHAIN"))
+  }
+  let grp = match access_group {
+    Some(g) => g.trim()
+    None => ""
+  }
+  match platform_keychain_get(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, grp) {
+    Ok(raw) => {
+      let t = raw.trim()
+      if t.length() == 0 {
+        Err(Keychain("keychain item is empty"))
+      } else {
+        Ok(t)
+      }
+    }
+    Err(st) => Err(Keychain("failed to read keychain item (OSStatus " + st.to_string() + ")"))
+  }
+}
+
+pub fn set_llm_api_key(w : World, secret : String) -> Result[Unit, CoreError] {
+  set_llm_api_key_with_group(secret, configured_keychain_access_group(w))
+}
+
+pub fn set_llm_api_key_with_group(secret : String, access_group : Option[String]) -> Result[Unit, CoreError] {
+  let t = secret.trim()
+  if t.length() == 0 {
+    return Err(InvalidInput("LLM API key must not be empty"))
+  }
+  let grp = match access_group {
+    Some(g) => g.trim()
+    None => ""
+  }
+  match platform_keychain_set(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, grp, t) {
+    Ok(_) => Ok(())
+    Err(st) => Err(Keychain("failed to store keychain item (OSStatus " + st.to_string() + ")"))
+  }
+}
+
+pub fn delete_llm_api_key(w : World) -> Result[Unit, CoreError] {
+  delete_llm_api_key_with_group(configured_keychain_access_group(w))
+}
+
+pub fn delete_llm_api_key_with_group(access_group : Option[String]) -> Result[Unit, CoreError] {
+  let grp = match access_group {
+    Some(g) => g.trim()
+    None => ""
+  }
+  match platform_keychain_delete(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, grp) {
+    Ok(_) => Ok(())
+    Err(st) => Err(Keychain("failed to delete keychain item (OSStatus " + st.to_string() + ")"))
+  }
+}
+
+/// Generic Keychain accessors scoped to `KEYCHAIN_SERVICE` (single-owner by `assistant-core`, F4).
+pub fn keychain_get_account(w : World, account : String) -> Result[Option[String], CoreError] {
+  let acct = account.trim()
+  if acct.length() == 0 {
+    return Err(InvalidInput("keychain account must not be empty"))
+  }
+  if keychain_disabled_for_test(w) {
+    return Ok(None)
+  }
+  let grp = match configured_keychain_access_group(w) {
+    Some(g) => g
+    None => ""
+  }
+  match platform_keychain_get(KEYCHAIN_SERVICE, acct, grp) {
+    Ok(raw) => {
+      let t = raw.trim()
+      if t.length() == 0 { Ok(None) } else { Ok(Some(t)) }
+    }
+    Err(st) => {
+      // errSecItemNotFound == -25300
+      if st == -25300 {
+        Ok(None)
+      } else if st == -25308 {
+        Err(Keychain("keychain is locked or user interaction not allowed (OSStatus -25308)"))
+      } else if st == -128 || st == -25293 {
+        Err(Keychain("keychain access denied (OSStatus " + st.to_string() + ")"))
+      } else {
+        Err(Keychain("failed to read keychain item '" + acct + "' (OSStatus " + st.to_string() + ")"))
+      }
+    }
+  }
+}
+
+pub fn keychain_set_account(w : World, account : String, secret : String) -> Result[Unit, CoreError] {
+  let acct = account.trim()
+  let sec_val = secret.trim()
+  if acct.length() == 0 || sec_val.length() == 0 {
+    return Err(InvalidInput("keychain account and value must not be empty"))
+  }
+  if sec_val.length() > 12288 {
+    return Err(InvalidInput("keychain item exceeds 12 KiB size bound"))
+  }
+  let grp = match configured_keychain_access_group(w) {
+    Some(g) => g
+    None => ""
+  }
+  match platform_keychain_set(KEYCHAIN_SERVICE, acct, grp, sec_val) {
+    Ok(_) => Ok(())
+    Err(st) => Err(Keychain("failed to store keychain item '" + acct + "' (OSStatus " + st.to_string() + ")"))
+  }
+}
+
+pub fn keychain_delete_account(w : World, account : String) -> Result[Unit, CoreError] {
+  let acct = account.trim()
+  if acct.length() == 0 {
+    return Err(InvalidInput("keychain account must not be empty"))
+  }
+  let grp = match configured_keychain_access_group(w) {
+    Some(g) => g
+    None => ""
+  }
+  match platform_keychain_delete(KEYCHAIN_SERVICE, acct, grp) {
+    Ok(_) => Ok(())
+    Err(st) => {
+      if st == -25300 {
+        Ok(())
+      } else {
+        Err(Keychain("failed to delete keychain item '" + acct + "' (OSStatus " + st.to_string() + ")"))
+      }
+    }
+  }
+}
+
+/// Namespaced Keychain account key for Feishu App Secret (isolated per app_id, F3).
+pub fn feishu_app_secret_account(app_id : String) -> String {
+  let id = app_id.trim()
+  "feishu_app_secret_" + crypto::sha256_hex(id.to_bytes()).slice(0, 16)
+}
+
+/// Namespaced Keychain account key for Feishu User OAuth record (isolated per home+app+user, F3).
+pub fn feishu_user_oauth_account(assistant_home : String, app_id : String, user_open_id : String) -> String {
+  let key = assistant_home.trim() + "|" + app_id.trim() + "|" + user_open_id.trim()
+  "feishu_user_oauth_" + crypto::sha256_hex(key.to_bytes()).slice(0, 16)
+}
+
+/// Lock filename matching the exact Keychain scope for double-checked OAuth refresh (F3).
+pub fn feishu_oauth_lock_name(assistant_home : String, app_id : String, user_open_id : String) -> String {
+  let key = assistant_home.trim() + "|" + app_id.trim() + "|" + user_open_id.trim()
+  "feishu_oauth_" + crypto::sha256_hex(key.to_bytes()).slice(0, 16) + ".lock"
+}

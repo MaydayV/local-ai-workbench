@@ -1,0 +1,146 @@
+///| Tests for notify_fallback.pion: 0600 spool files, size cap, redaction, helper policy, flood/preview files.
+
+import "fs"
+import "json"
+import "os"
+
+fn ntf_json_files(w : World, dir : String) -> Array[String] {
+  let out : Array[String] = []
+  for n in ntf_names(w, dir) {
+    if n.ends_with(".json") {
+      out.push(n)
+    }
+  }
+  out
+}
+
+test "trigger_local_fallback_writes_0600_spool_json_and_never_invokes_workbench_helper" (w : World) {
+  let home = ntf_tmpdir(w, "spool")
+  let poison_marker = home + "/helper_should_not_run.marker"
+  let poison_helper = home + "/workbench-helper"
+  ntf_write_file(w, poison_helper, "#!/bin/sh\necho ran > \"" + poison_marker + "\"\n", 493)
+  let settings = NotifySettings::{ ..notify_settings_default(), swift_helper_bin: poison_helper }
+
+  ntf_ok(trigger_local_fallback(w, settings, home, "☀️ 每日晨报 · 2026-12-20", "# 每日晨报 (2026-12-20)\n\n> **AI 服务不可用** 联系 13800138000"))
+  assert(!fs_exists(w, poison_marker), "unbundled workbench-helper must NOT be invoked for notify fallback")
+
+  let spool = home + "/run/local_notifications"
+  let files = ntf_json_files(w, spool)
+  assert(files.length() == 1, "expected 1 spool JSON file")
+  let path = spool + "/" + files[0]
+  assert(ntf_ok(file_mode_bits(path)) == 384, "spool notification JSON must be 0600")
+  assert(ntf_ok(file_mode_bits(spool)) == 448, "spool dir must be 0700")
+  let text = ntf_read(w, path)
+  assert(text.length() <= NOTIFY_MAX_SPOOL_FILE_BYTES, "size cap")
+  let parsed = match json::parse(text) {
+    Ok(v) => v
+    Err(e) => panic("spool must be valid json: " + e)
+  }
+  let id = json_opt_str(parsed, "id", "")
+  assert(id.length() > 0 && files[0] == id + ".json", "id matches file name")
+  assert(json_opt_str(parsed, "title", "") == "☀️ 每日晨报 · 2026-12-20", "title")
+  assert(json_opt_str(parsed, "created_at", "").length() > 0, "created_at")
+  let body = json_opt_str(parsed, "body", "")
+  assert(body.contains("AI 服务不可用") && body.contains("[PHONE_1]") && !body.contains("13800138000"), "body redacted: " + body)
+  assert(!body.contains("#") && !body.contains(">") && !body.contains("**"), "markdown stripped: " + body)
+  // id is `<ms>_<8 hex>`
+  let parts = id.split("_")
+  assert(parts.length() == 2 && parts[1].length() == 8, "id shape: " + id)
+  let _ = fs::remove_all(w, home)
+}
+
+test "trigger_local_fallback_redacts_title_and_caps_file_at_65536_bytes" (w : World) {
+  let home = ntf_tmpdir(w, "spool-cap")
+  let fake = "sk" + "-" + "test1234567890abcdef"
+  let mut huge = "key " + fake + " "
+  for _ in 0..30000 {
+    huge = huge + "标题"
+  }
+  let mut huge_body = ""
+  for _ in 0..30000 {
+    huge_body = huge_body + "正文\n"
+  }
+  ntf_ok(trigger_local_fallback(w, notify_settings_default(), home, huge, huge_body))
+  let spool = home + "/run/local_notifications"
+  let files = ntf_json_files(w, spool)
+  assert(files.length() == 1, "one file")
+  let text = ntf_read(w, spool + "/" + files[0])
+  assert(text.length() <= NOTIFY_MAX_SPOOL_FILE_BYTES, "file size " + text.length().to_string())
+  assert(!text.contains(fake), "secret redacted in title")
+  let parsed = match json::parse(text) {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+  assert(json_opt_str(parsed, "title", "").ends_with("…"), "title clipped with ellipsis")
+  assert(notify_char_count(json_opt_str(parsed, "body", "")) <= NOTIFY_MAX_LOCAL_BODY_CHARS, "body clipped")
+  let _ = fs::remove_all(w, home)
+}
+
+test "trigger_local_fallback_hostile_text_stays_valid_json" (w : World) {
+  let home = ntf_tmpdir(w, "spool-hostile")
+  let title = "a\"b\\c\td' $(touch /tmp/pwned) `id`"
+  ntf_ok(trigger_local_fallback(w, notify_settings_default(), home, "  " + title + "\u{0}  ", "line\u{1}1\r\nline\"2\"\\"))
+  let spool = home + "/run/local_notifications"
+  let files = ntf_json_files(w, spool)
+  let parsed = match json::parse(ntf_read(w, spool + "/" + files[0])) {
+    Ok(v) => v
+    Err(e) => panic("hostile text broke the json: " + e)
+  }
+  assert(json_opt_str(parsed, "title", "") == title, "title roundtrip (trimmed, NUL stripped)")
+  assert(json_opt_str(parsed, "body", "").contains("line\"2\"\\"), "body roundtrip")
+  assert(!fs_exists(w, "/tmp/pwned"), "no shell interpretation")
+  let _ = fs::remove_all(w, home)
+}
+
+test "trigger_local_fallback_runs_absolute_bundled_helper_only" (w : World) {
+  let home = ntf_tmpdir(w, "spool-helper")
+  let marker = home + "/helper_args"
+  let helper = home + "/bundled-helper"
+  ntf_write_file(w, helper, "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> \"" + marker + "\"; done\n", 493)
+  let settings = NotifySettings::{ ..notify_settings_default(), swift_helper_bin: helper }
+  ntf_ok(trigger_local_fallback(w, settings, home, "Title", "Body 13800138000"))
+  let args = ntf_read(w, marker)
+  assert(args == "notify\n--title\nTitle\n--body\nBody [PHONE_1]\n", "helper argv: " + args)
+  // a relative helper is never executed
+  let rel_marker = "/tmp/wb-ntf-rel-" + os::pid(w).to_string()
+  let rel = NotifySettings::{ ..notify_settings_default(), swift_helper_bin: "bundled-helper" }
+  ntf_ok(trigger_local_fallback(w, rel, home, "T2", "B2"))
+  assert(!fs_exists(w, rel_marker), "relative helper ignored")
+  assert(ntf_json_files(w, home + "/run/local_notifications").length() == 2, "both calls wrote spool files")
+  // a failing helper never fails the fallback
+  let bad = home + "/bad-helper"
+  ntf_write_file(w, bad, "#!/bin/sh\nexit 9\n", 493)
+  ntf_ok(trigger_local_fallback(w, NotifySettings::{ ..notify_settings_default(), swift_helper_bin: bad }, home, "T3", "B3"))
+  let _ = fs::remove_all(w, home)
+}
+
+test "append_daily_preview_is_redacted_0600_and_appends" (w : World) {
+  let home = ntf_tmpdir(w, "preview")
+  let now = ntf_t(20, 10, 0)
+  ntf_ok(append_daily_preview(w, home, now, "Title 13800138000", "line1\nline2"))
+  ntf_ok(append_daily_preview(w, home, now, "T2", "b2"))
+  let path = home + "/daily/dry_run_notify.log"
+  assert(ntf_ok(file_mode_bits(path)) == 384, "preview log 0600")
+  let text = ntf_read(w, path)
+  assert(text == "[2026-12-20T10:00:00+08:00] Title [PHONE_1] — line1 line2\n[2026-12-20T10:00:00+08:00] T2 — b2\n", text)
+  let _ = fs::remove_all(w, home)
+}
+
+test "write_non_clobbering_flood_file_never_overwrites_and_is_0600" (w : World) {
+  let home = ntf_tmpdir(w, "flood-file")
+  let dir = home + "/daily"
+  let now = ntf_t(20, 9, 30)
+  let a = ntf_ok(write_non_clobbering_flood_file(w, dir, now, "flood", "first"))
+  let b = ntf_ok(write_non_clobbering_flood_file(w, dir, now, "flood", "second"))
+  let c = ntf_ok(write_non_clobbering_flood_file(w, dir, now, "flood", "third"))
+  assert(a == "flood_2026-12-20_093000.md" && b == "flood_2026-12-20_093000_1.md" && c == "flood_2026-12-20_093000_2.md", a + " " + b + " " + c)
+  assert(ntf_read(w, dir + "/" + a) == "first" && ntf_read(w, dir + "/" + b) == "second" && ntf_read(w, dir + "/" + c) == "third", "content kept")
+  assert(ntf_ok(file_mode_bits(dir + "/" + a)) == 384, "0600")
+  for n in ntf_names(w, dir) {
+    assert(!n.starts_with(".flood.tmp"), "temp file left behind: " + n)
+  }
+  // dry-run prefix
+  let d = ntf_ok(write_non_clobbering_flood_file(w, dir, now, "flood_dry_run", "x"))
+  assert(d == "flood_dry_run_2026-12-20_093000.md", d)
+  let _ = fs::remove_all(w, home)
+}

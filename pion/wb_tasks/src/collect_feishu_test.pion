@@ -1,0 +1,269 @@
+import "wb_core"
+import "fs"
+import "json"
+
+test "feishu timestamps offsets millis aliases optional due and conflict boundaries" {
+  let now = "2026-12-20T09:15:00+08:00"
+  for s in ["2026-12-20T09:13:00+08:00","2026-12-20T01:13:00Z","Fri, 21 Mar 2026 11:40:00 +0800",
+    "2026-12-20 09:13","2026-12-20 09:13:45","2026-12-12","1766196000","1766196000500"] {
+    let t = normalize_feishu_timestamp(s,now)
+    assert(wb_core::parse_rfc3339_epoch_secs(t).is_some() && t != now,s)
+  }
+  assert(normalize_feishu_timestamp("1766196000500",now).contains(".500+08:00"))
+  for s in ["0","","not-a-date"] { assert(normalize_feishu_timestamp(s,now) == now) }
+  assert(normalize_feishu_timestamp("2026-12-12",now) == "2026-12-12T00:00:00+08:00")
+  let a = LarkCalEvent::{event_id:"a",summary:"Alpha",start_time:"2026-12-20 10:00",end_time:"2026-12-20 11:00"}
+  let b = LarkCalEvent::{..a,summary:"Beta",start_time:"2026-12-20 10:30"}
+  let c = LarkCalEvent::{..a,summary:"Gamma",start_time:"2026-12-20 11:00",end_time:"2026-12-20 12:00"}
+  let conflicts = detect_calendar_conflicts([c,b,a])
+  assert(conflicts.length() == 1 && conflicts[0] == "Calendar conflict: 'Alpha' overlaps 'Beta' (10:30 - 11:00)")
+  assert(fs_time_ok(col_json("{\"timezone\":\"UTC\"}"),true))
+  assert(!fs_time_ok(col_json("{\"unknown\":1}"),true))
+  assert(!fs_row_ok(col_json("{\"id\":\"x\",\"sender\":1}"),"chat messages"))
+}
+
+test "feishu mail spoof public mailbox and exact thread isolation" {
+  for s in ["real@corp.com <evil@outside.org>","<evil@outside.org> <real@corp.com>","bad@@corp.com","a b@corp.com",
+    "x@evilcorp.com","a@corp.com.evil","a@corp.com;evil","attacker@corp.com>","x@external.io,ok@corp.com"] {
+    assert(!fs_internal(s,["corp.com"]),s)
+  }
+  assert(fs_internal("Name <USER@Sub.Corp.com.>",["@CORP.COM."]))
+  assert(fs_skip_sent("Team <sales@corp.com>","",["SALES@CORP.COM"]))
+  assert(fs_skip_sent("Other <other@corp.com>","self@corp.com",[]))
+  assert(fs_skip_sent("bad header","self@corp.com",[]))
+  assert(!fs_skip_sent("","self@corp.com",[]) && !fs_skip_sent("Self <SELF@corp.com>","self@corp.com",[]))
+  assert(fs_thread_key("","回复：Re: FWD: test","x") == "subj:test")
+  let p = col_json("{\"messages\":[{\"id\":\"a\"},{\"id\":\"b\",\"body\":{\"plain_text\":\"secret b\"}}]}")
+  assert(fs_thread_body(p,"a").is_empty() && fs_thread_body(p,"missing").is_empty())
+  assert(fs_thread_body(p,"b") == "secret b" && fs_thread_body(p,"") == "secret b")
+  assert(wb_core::notify_char_count(fs_trim_body(col_repeat("字",4002))) == 4001)
+}
+
+test "feishu draft upgrades plaintext eviction and dry run deferral" (w : World) {
+  let ctx = col_fixture(w)
+  let d = fs_drafts(col_json("{\"outbound_drafts\":{\"a\":\"legacy text\"}}"))
+  assert(!fs_meta(Map::new(),d,Map::new(),0,"").contains("legacy text"))
+  let m = col_json("{\"draft_id\":\"a\"}")
+  fs_draft(TaskContext::{..ctx,dry_run:true},d,m,"mid","new",ctx.now_rfc3339)
+  assert(col_num(d.entries.get("a").unwrap_or(json::JNull),"len") == 11L)
+  assert(col_must(wb_core::list_open_items(ctx.store,5)).is_empty())
+  fs_draft(ctx,d,m,"mid","new",ctx.now_rfc3339)
+  assert(col_must(wb_core::list_open_items(ctx.store,5)).length() == 1)
+  for i in 0..201 { fs_record(d,i.to_string(),fs_fp("text")) }
+  assert(d.entries.length() == 200 && d.order.length() == 200 && d.entries.get("0").is_none() && d.entries.get("a").is_none())
+  fs_record(d,"1",fs_fp("changed"))
+  assert(d.order[199] == "1")
+  col_clean(w,ctx)
+}
+
+test "feishu dirty generations transaction legacy migration and cold waves" (w : World) {
+  let ctx = col_fixture(w)
+  let snapshot = fs_dirty("{\"a\":1,\"b\":2}").unwrap_or(Map::new())
+  col_must(wb_core::set_kv(ctx.store,FS_DIRTY,"{\"a\":2,\"b\":2,\"new\":1}"))
+  col_must(fs_clear(ctx.store,snapshot,true,ctx.now_rfc3339))
+  let after = fs_dirty(col_kv(ctx.store,FS_DIRTY)).unwrap_or(Map::new())
+  assert(after.length() == 2 && after.get("a").unwrap_or(0L) == 2L && after.get("new").is_some())
+  col_must(wb_core::set_kv(ctx.store,FS_DIRTY,"[\"a\",\"c\"]"))
+  col_must(fs_clear(ctx.store,snapshot,false,ctx.now_rfc3339))
+  assert(col_kv(ctx.store,FS_DIRTY) == "{\"c\":0}")
+  assert(fs_dirty("{\"a\":-1}").is_none() && fs_dirty("[1]").is_none())
+  let ids : Array[String] = []
+  for i in 0..50 { ids.push(i.to_string()) }
+  let first = fs_wave(ids,["49"],ids,0,true)
+  let second = fs_wave(ids,["49"],ids,first.offset,true)
+  assert(first.ids[0] == "49" && first.ids.length() == 31 && first.cold[0] == "15" && second.cold[0] == "30")
+  col_clean(w,ctx)
+}
+
+test "feishu transient retry deterministic errors and rate gate" (w : World) {
+  for s in ["Something went wrong","HTTP 503","rate limit","HTTP 429","connection reset","connection refused",
+    "broken pipe","status=503","code: 503","unexpected EOF","exit=255 HTTP 502"] { assert(fs_transient(s),s) }
+  for s in ["timed_out=true server error","end thereof reached","permission denied server error","chat dissolved",
+    "exit=2 HTTP 503","unauthorized","invalid","bad request","not in chat","kicked","missing scope","expired",
+    "HTTP 400","HTTP 401","HTTP 403","HTTP 404","status=5030","code: 5031"] { assert(!fs_transient(s),s) }
+  let ctx = col_fixture(w)
+  let bin = ctx.config.channels.integrations.lark_cli_bin
+  let p = FsChat::{id:"c",bin,direct_api:false,dry_run:false,assistant_home:ctx.assistant_home,app_id:"",start:"",external:false,uid:"",aliases:[],now:ctx.now_rfc3339,fetched:ctx.now_rfc3339,gate:AtomicInt::new(8)}
+  col_script(w,bin,"if ! test -f tried; then touch tried; echo 'HTTP 429' >&2; exit 1; fi\necho '{\"ok\":true,\"items\":[]}'")
+  assert(fs_chat(w,p).error.is_empty() && p.gate.load() == 4)
+  col_script(w,bin,"echo x >> attempts; echo 'permission denied 13800138000' >&2; exit 1")
+  let err = fs_chat(w,p).error
+  assert(err.contains("permission denied") && !err.contains("13800138000") && col_read(w,ctx.assistant_home+"/attempts") == "x\n")
+  col_clean(w,ctx)
+}
+
+test "feishu end to end G5 mail agenda task and page overlap dedup" (w : World) {
+  let ctx = col_fixture(w)
+  let f = ctx.config.channels.feishu
+  f.user_open_id = "ou_self"
+  f.monitored_chat_ids = ["oc_ext","oc_inv"]
+  f.external_chat_ids = ["oc_ext"]
+  f.self_email = "me@corp.com"
+  f.public_mailboxes = ["sales@corp.com"]
+  f.internal_mail_domains = ["corp.com"]
+  ctx.config.channels.invoice.chat_id = "oc_inv"
+  ctx.config.persona.self_aliases = ["Me"]
+  let script =
+  #|test -z "$LLM_API_KEY"
+  #|case "$*" in
+  #| *oc_inv*) echo '{"items":[{"message_id":"inv","sender":"ou_self","body":"invoice","create_time":"2026-12-20 09:00"}]}' ;;
+  #| *oc_ext*--page-token*) echo '{"items":[{"id":"next","sender_name":"Me","create_time":"2026-12-20 09:11","text":"reply"}]}' ;;
+  #| *oc_ext*)
+  #|   case "$*" in
+  #|    *"--order asc"*) echo "$*" > asc ;;
+  #|    *"--order desc"*) echo "$*" > desc ;;
+  #|    *) exit 2 ;;
+  #|   esac
+  #|   echo '{"data":{"chat_name":"External","items":[{"id":"msg","sender":{"name":"Me","open_id":"ou_other"},"create_time":"2026-12-20T09:10:00+08:00","content":{"elements":[{"text":"hello"}]},"attachments":[{"file_name":"a.pdf"}]}],"has_more":true,"page_token":"page2"}}' ;;
+  #| *INBOX*) echo '{"messages":[{"message_id":"in","from":"external@else.net","thread_id":"t","label_ids":"IMPORTANT","subject":"subject","snippet":"short","internal_date":1766196000000},{"id":"otp","subject":"验证码"},{"id":"no","from":"no-reply@x.com"}]}' ;;
+  #| *SENT*) echo '{"messages":[{"id":"in"},{"id":"shared","from":"sales@corp.com"},{"id":"out","from":"ME@corp.com","body":"sent"}]}' ;;
+  #| *+thread*) echo x >> threads; echo '{"items":[{"id":"in","body_plain_text":"full"},{"id":"bad","body":"WRONG"}]}' ;;
+  #| calendar*) echo '{"events":[{"id":"a","title":"A","start":"2026-12-21 09:00","end":"2026-12-21 10:00"},{"event_id":"b","start_time":{"datetime":"2026-12-21 09:30"},"end":"2026-12-21 11:00"}]}' ;;
+  #| task*) echo '{"data":{"tasks":[{"guid":"later","due":{"date":"2027-01-01"}},{"task_id":"open","due":{"timezone":"UTC"}},{"id":"late","due":1766196000},{"id":"done","completed_at":1},{"id":"done2","is_completed":true}]}}' ;;
+  #| *) exit 2 ;;
+  #|esac
+  col_script(w,ctx.config.channels.integrations.lark_cli_bin,script)
+  let a = col_must(run_collect_feishu(w,ctx))
+  assert(a.status == "ok" && a.inserted_count == 10 && a.fetched_count == 10,a.error_summary)
+  assert(a.coverage_range.contains("External") && col_read(w,ctx.assistant_home+"/desc").contains("--page-limit 1"))
+  let chat = col_find(ctx,"msg")
+  assert(!chat.is_self && chat.body == "[EXTERNAL_PRIORITY+1] hello\na.pdf" && chat.source_ref == "feishu:chat:oc_ext")
+  assert(is_g5_invoice_event(col_find(ctx,"inv"),collect_g5_chat_ids(ctx.config)))
+  let mail = col_find(ctx,"in")
+  assert(mail.body.contains("[MAIL_P0_UNREPLIED_24H] [MAIL_IMPORTANT]") && mail.body.contains("short\nfull") && !mail.body.contains("WRONG"))
+  assert(col_find(ctx,"mail:sent:out").is_self && col_find(ctx,"conflict-20261220-0").body.contains("overlaps"))
+  assert(col_find(ctx,"task-open").body.contains("[NO_DUE]") && col_find(ctx,"task-late").body.contains("[TASK_OVERDUE]"))
+  assert(col_find(ctx,"task-later").body.contains("[TASK_OPEN]"))
+  assert(col_prev(ctx,"collect_feishu").latest_event_at == ctx.now_rfc3339)
+  let b = col_must(run_collect_feishu(w,ctx))
+  assert(b.inserted_count == 1 && b.skipped_count == 10 && col_find(ctx,"next").is_self)
+  assert(col_read(w,ctx.assistant_home+"/asc").contains("--start 2026-12-20T09:09:00+08:00"))
+  assert(col_read(w,ctx.assistant_home+"/threads") == "x\n")
+  col_clean(w,ctx)
+}
+
+test "feishu partial repeated token malformed sender freeze and total failure recovery" (w : World) {
+  let ctx = col_fixture(w)
+  ctx.config.channels.feishu.monitored_chat_ids = ["bad","good","loop","gone"]
+  let bin = ctx.config.channels.integrations.lark_cli_bin
+  col_must(wb_core::advance_cursor_from_now(ctx.store,"collect_feishu",ctx.now_rfc3339))
+  let script =
+  #|case "$*" in
+  #| *--chat-id\ bad*) echo '{"items":[{"id":"bad","sender":12}]}' ;;
+  #| *--chat-id\ good*) echo '{"items":[{"id":"good","create_time":"2026-12-20T09:20:00+08:00"}]}' ;;
+  #| *--chat-id\ loop*) echo '{"items":[{"id":"loop","create_time":"2026-12-20T09:21:00+08:00"}],"has_more":true,"page_token":"same"}' ;;
+  #| *--chat-id\ gone*) echo "chat is disbanded" >&2; exit 1 ;;
+  #| *SENT*) exit 1 ;;
+  #| *) echo '{"items":[]}' ;;
+  #|esac
+  col_script(w,bin,script)
+  let partial = col_must(run_collect_feishu(w,ctx))
+  assert(partial.status == "partial" && partial.inserted_count == 2 && partial.skipped_count == 1)
+  assert(partial.error_summary.contains("bad") && partial.error_summary.contains("repeating") && !partial.error_summary.contains("gone"))
+  let prev = col_prev(ctx,"collect_feishu")
+  let cursors = col_get(col_json(prev.meta_json),"chat_cursors")
+  assert(col_str(cursors,"loop") == ctx.now_rfc3339 && col_str(cursors,"bad") == ctx.now_rfc3339)
+  assert(col_str(cursors,"good").contains("09:20:00") && prev.last_ok_cursor == ctx.now_rfc3339)
+  col_script(w,bin,"echo '{\"error\":{\"message\":\"permission denied 13800138000\"}}' >&2; exit 2")
+  assert(run_collect_feishu(w,ctx).is_err())
+  let fail = col_prev(ctx,"collect_feishu")
+  assert(fail.meta_json == prev.meta_json && fail.consecutive_fails == 2L && !fail.last_err.contains("13800138000"))
+  col_script(w,bin,"echo '{\"items\":[]}'")
+  assert(col_must(run_collect_feishu(w,ctx)).status == "ok" && col_prev(ctx,"collect_feishu").consecutive_fails == 0L)
+  col_clean(w,ctx)
+}
+
+test "feishu stream freshness bot coverage and disconnected fallback" (w : World) {
+  let ctx = col_fixture(w)
+  ctx.config.channels.feishu.monitored_chat_ids = ["a","b","c","d","gone"]
+  let script =
+  #|case "$*" in
+  #| *--as\ bot*) echo '{"chats":[{"chat_id":"b"}]}' ;;
+  #| *) echo '{"chats":[{"chat_id":"a","active_time":"2026-12-20 09:00"},{"chat_id":"b"},{"chat_id":"d","update_time":"?"},{"chat_id":"gone","chat_status":"dissolved"}]}' ;;
+  #|esac
+  col_script(w,ctx.config.channels.integrations.lark_cli_bin,script)
+  let path = ctx.assistant_home+"/health.json"
+  col_write(w,path,"{\"daemon\":{\"pid\":1,\"lark_event_connected\":true,\"last_heartbeat_at\":\""+ctx.now_rfc3339+"\"}}")
+  col_must(wb_core::set_kv(ctx.store,FS_SWEEP,ctx.now_rfc3339))
+  let wave = fs_select(w,ctx,Map::new(),ctx.now_rfc3339,fs_dirty("{}"),0)
+  assert(wave.incremental && wave.skipped == 2 && wave.ids.join(",") == "d,c")
+  let again = fs_select(w,ctx,Map::new(),ctx.now_rfc3339,fs_dirty("[\"b\"]"),0)
+  assert(again.ids.contains("b") && !again.ids.contains("gone"))
+  assert(fs::remove_file(w,path).is_ok())
+  assert(fs_select(w,ctx,Map::new(),ctx.now_rfc3339,fs_dirty("{}"),0).ids.length() == 5)
+  col_clean(w,ctx)
+}
+
+test "feishu nested failure and subsecond pagination guard" (w : World) {
+  let ctx = col_fixture(w)
+  let bin = ctx.config.channels.integrations.lark_cli_bin
+  let p = FsChat::{id:"oc_a",bin,direct_api:false,dry_run:false,assistant_home:ctx.assistant_home,app_id:"",start:"2026-12-20T09:15:00.123+08:00",external:false,uid:"",aliases:[],
+    now:ctx.now_rfc3339,fetched:ctx.now_rfc3339,gate:AtomicInt::new(8)}
+  col_script(w,bin,"echo '{\"ok\":true,\"data\":{\"code\":403,\"items\":[]}}'")
+  assert(fs_chat(w,p).error.contains("data.code"))
+  col_script(w,bin,"echo \"$*\" > invocation; echo '{\"items\":[],\"has_more\":true}'")
+  assert(fs_chat(w,p).error.contains("without page_token"))
+  assert(col_read(w,ctx.assistant_home+"/invocation").contains("--start 2026-12-20T09:14:00.123+08:00"))
+  col_script(w,bin,"echo '{\"items\":[{\"id\":\"wrong\",\"chat_id\":\"oc_other\"}]}'")
+  let r = fs_chat(w,p)
+  assert(r.error.contains("mismatch") && r.events.length() == 0)
+  col_script(w,bin,"echo '{\"items\":[],\"has_more\":\"false\"}'")
+  assert(fs_chat(w,p).error.contains("has_more"))
+  let script =
+    #|echo x >> count
+    #|n=$(wc -l < count | tr -d ' ')
+    #|printf '{"items":[],"has_more":true,"page_token":"%s"}' "$n"
+  col_script(w,bin,script)
+  assert(fs_chat(w,p).error.contains("page limit"))
+  assert(col_read(w,ctx.assistant_home+"/count") == col_repeat("x\n",10))
+  col_clean(w,ctx)
+}
+
+test "feishu direct_api F7 message extraction sender_self and zero-cli isolation" (w : World) {
+  // F7: text, post, interactive (must NOT leak button callback value), file, image
+  let text_row = col_json("{\"msg_type\":\"text\",\"body\":{\"content\":\"{\\\"text\\\":\\\"hello direct\\\"}\"}}")
+  assert(fs_direct_msg_body(text_row) == "hello direct")
+
+  let post_row = col_json("{\"msg_type\":\"post\",\"body\":{\"content\":\"{\\\"zh_cn\\\":{\\\"title\\\":\\\"Weekly\\\",\\\"content\\\":[[{\\\"tag\\\":\\\"text\\\",\\\"text\\\":\\\"Hi \\\"},{\\\"tag\\\":\\\"at\\\",\\\"user_name\\\":\\\"Alice\\\"}]]}}\"}}")
+  assert(fs_direct_msg_body(post_row) == "Weekly\nHi @Alice")
+
+  let card_row = col_json("{\"msg_type\":\"interactive\",\"body\":{\"content\":\"{\\\"header\\\":{\\\"title\\\":{\\\"tag\\\":\\\"plain_text\\\",\\\"content\\\":\\\"Alert\\\"}},\\\"elements\\\":[{\\\"tag\\\":\\\"div\\\",\\\"text\\\":{\\\"content\\\":\\\"Body\\\"}},{\\\"tag\\\":\\\"action\\\",\\\"actions\\\":[{\\\"tag\\\":\\\"button\\\",\\\"text\\\":{\\\"content\\\":\\\"Approve\\\"},\\\"value\\\":{\\\"secret_cb\\\":\\\"DO_NOT_LEAK\\\"}}]}]}\"}}")
+  let card_body = fs_direct_msg_body(card_row)
+  assert(card_body.contains("Alert") && card_body.contains("Body") && !card_body.contains("DO_NOT_LEAK"))
+
+  // F12: Card 2.0 (schema 2.0 body.elements) extracts body without leaking behaviors; empty card returns placeholder
+  let card2_row = col_json("{\"msg_type\":\"interactive\",\"body\":{\"content\":\"{\\\"schema\\\":\\\"2.0\\\",\\\"header\\\":{\\\"title\\\":{\\\"content\\\":\\\"Draft\\\"}},\\\"body\\\":{\\\"elements\\\":[{\\\"tag\\\":\\\"markdown\\\",\\\"content\\\":\\\"Card2 body text\\\"},{\\\"tag\\\":\\\"button\\\",\\\"behaviors\\\":[{\\\"type\\\":\\\"callback\\\",\\\"value\\\":{\\\"secret\\\":\\\"NO_LEAK_2\\\"}}]}]}}\"}}")
+  let card2_body = fs_direct_msg_body(card2_row)
+  assert(card2_body.contains("Draft") && card2_body.contains("Card2 body text") && !card2_body.contains("NO_LEAK_2"))
+  let empty_card_row = col_json("{\"msg_type\":\"interactive\",\"body\":{\"content\":\"{\\\"schema\\\":\\\"2.0\\\",\\\"body\\\":{\\\"elements\\\":[{\\\"tag\\\":\\\"hr\\\"}]}}\"}}")
+  assert(fs_direct_msg_body(empty_card_row) == "[interactive card]")
+
+  let file_row = col_json("{\"msg_type\":\"file\",\"body\":{\"content\":\"{\\\"file_key\\\":\\\"fk_1\\\",\\\"file_name\\\":\\\"invoice.pdf\\\"}\"}}")
+  assert(fs_direct_msg_body(file_row) == "[file: invoice.pdf]")
+
+  // F7: strict user + open_id matching (bot/app sender MUST NOT be marked self)
+  let self_user = col_json("{\"sender\":{\"id\":\"ou_me\",\"id_type\":\"open_id\",\"sender_type\":\"user\"}}")
+  let other_user = col_json("{\"sender\":{\"id\":\"ou_other\",\"id_type\":\"open_id\",\"sender_type\":\"user\"}}")
+  let bot_same_id = col_json("{\"sender\":{\"id\":\"ou_me\",\"id_type\":\"open_id\",\"sender_type\":\"app\"}}")
+  let (_, is_s1) = fs_direct_sender_self(self_user, "ou_me")
+  let (_, is_s2) = fs_direct_sender_self(other_user, "ou_me")
+  let (_, is_s3) = fs_direct_sender_self(bot_same_id, "ou_me")
+  assert(is_s1 && !is_s2 && !is_s3)
+
+  // Strict zero-CLI isolation: when transport_mode=direct_api, lark_cli_bin MUST NEVER be invoked
+  let ctx = col_fixture(w)
+  ctx.config.channels.feishu.transport_mode = "direct_api"
+  ctx.config.channels.feishu.bot_app_id = "cli_isolated_zero_cli"
+  ctx.config.channels.feishu.monitored_chat_ids = []
+  let sentinel = ctx.assistant_home + "/cli_was_called"
+  col_script(w, ctx.config.channels.integrations.lark_cli_bin, "echo CALLED > " + sentinel + "\nexit 99")
+  let _ = run_collect_feishu(w, ctx)
+  assert(!fs::stat(w, sentinel).is_ok(), "direct_api MUST NEVER spawn lark_cli_bin")
+
+  // A-F15: Free all-day reminders, cancelled events, and declined RSVP events do NOT trigger false calendar conflicts
+  assert(!fs_calendar_blocks_time(col_json("{\"free_busy_status\":\"free\",\"status\":\"confirmed\"}")))
+  assert(!fs_calendar_blocks_time(col_json("{\"free_busy_status\":\"busy\",\"status\":\"cancelled\"}")))
+  assert(!fs_calendar_blocks_time(col_json("{\"free_busy_status\":\"busy\",\"rsvp_status\":\"decline\"}")))
+  assert(fs_calendar_blocks_time(col_json("{\"free_busy_status\":\"busy\",\"status\":\"confirmed\",\"rsvp_status\":\"accept\"}")))
+  col_clean(w, ctx)
+}

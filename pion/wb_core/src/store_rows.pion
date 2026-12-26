@@ -1,0 +1,662 @@
+pub struct NewEvent {
+  pub channel : String
+  pub chat_id : String
+  pub msg_id : String
+  pub sender : String
+  pub occurred_at : String
+  pub source_updated_at : String
+  pub fetched_at : String
+  pub provenance : String
+  pub body : String
+  pub source_ref : String
+  pub group_id : String
+  pub is_self : Bool
+}
+
+pub struct EventRow {
+  pub id : Int64
+  pub channel : String
+  pub chat_id : String
+  pub msg_id : String
+  pub sender : String
+  pub occurred_at : String
+  pub source_updated_at : String
+  pub fetched_at : String
+  pub provenance : String
+  pub body : String
+  pub body_truncated : Bool
+  pub source_ref : String
+  pub group_id : String
+  pub archived_at : Option[String]
+  pub is_self : Bool
+}
+
+let EVENTS_COLS : String = "id, channel, chat_id, msg_id, sender, occurred_at, source_updated_at, fetched_at, provenance, body, " +
+"body_truncated, source_ref, group_id, archived_at, is_self"
+
+fn read_events(s : SqliteStmt) -> EventRow {
+  EventRow::{
+    id: stmt_col_int64(s, 0),
+    channel: stmt_col_text(s, 1),
+    chat_id: stmt_col_text(s, 2),
+    msg_id: stmt_col_text(s, 3),
+    sender: stmt_col_text(s, 4),
+    occurred_at: stmt_col_text(s, 5),
+    source_updated_at: stmt_col_text(s, 6),
+    fetched_at: stmt_col_text(s, 7),
+    provenance: stmt_col_text(s, 8),
+    body: stmt_col_text(s, 9),
+    body_truncated: stmt_col_int64(s, 10) != 0L,
+    source_ref: stmt_col_text(s, 11),
+    group_id: stmt_col_text(s, 12),
+    archived_at: stmt_col_opt_text(s, 13),
+    is_self: stmt_col_int64(s, 14) != 0L,
+  }
+}
+
+pub struct NewBehaviorEpisode {
+  pub item_id : Option[Int64]
+  pub channel : String
+  pub chat_id : String
+  pub audience_bucket : String
+  pub topic_bucket : String
+  pub context_summary : String
+  pub ai_draft : String
+  pub user_action : String
+  pub user_reply : String
+  pub delegate_to : String
+  pub outcome : String
+  pub edit_distance_ratio : Double
+  pub provenance : String
+  pub source_ref : String
+  pub dedup_key : String
+  pub created_at : String
+  pub updated_at : String
+}
+
+pub struct BehaviorEpisodeRow {
+  pub id : Int64
+  pub item_id : Option[Int64]
+  pub channel : String
+  pub chat_id : String
+  pub audience_bucket : String
+  pub topic_bucket : String
+  pub context_summary : String
+  pub ai_draft : String
+  pub user_action : String
+  pub user_reply : String
+  pub delegate_to : String
+  pub outcome : String
+  pub edit_distance_ratio : Double
+  pub provenance : String
+  pub source_ref : String
+  pub dedup_key : String
+  pub created_at : String
+  pub updated_at : String
+}
+
+let BEHAVIOR_EPISODES_COLS : String = "id, item_id, channel, chat_id, audience_bucket, topic_bucket, context_summary, ai_draft, user_action, " +
+"user_reply, delegate_to, outcome, edit_distance_ratio, provenance, source_ref, dedup_key, created_at, " +
+"updated_at"
+
+fn read_behavior_episodes(s : SqliteStmt) -> BehaviorEpisodeRow {
+  BehaviorEpisodeRow::{
+    id: stmt_col_int64(s, 0),
+    item_id: stmt_col_opt_int64(s, 1),
+    channel: stmt_col_text(s, 2),
+    chat_id: stmt_col_text(s, 3),
+    audience_bucket: stmt_col_text(s, 4),
+    topic_bucket: stmt_col_text(s, 5),
+    context_summary: stmt_col_text(s, 6),
+    ai_draft: stmt_col_text(s, 7),
+    user_action: stmt_col_text(s, 8),
+    user_reply: stmt_col_text(s, 9),
+    delegate_to: stmt_col_text(s, 10),
+    outcome: stmt_col_text(s, 11),
+    edit_distance_ratio: stmt_col_double(s, 12),
+    provenance: stmt_col_text(s, 13),
+    source_ref: stmt_col_text(s, 14),
+    dedup_key: stmt_col_text(s, 15),
+    created_at: stmt_col_text(s, 16),
+    updated_at: stmt_col_text(s, 17),
+  }
+}
+
+pub struct PersonaRuleRow {
+  pub id : Int64
+  pub audience_bucket : String
+  pub category : String
+  pub rule_text : String
+  pub evidence_count : Int64
+  pub status : String
+  pub source_note : String
+  pub created_at : String
+  pub updated_at : String
+}
+
+let PERSONA_RULES_COLS : String = "id, audience_bucket, category, rule_text, evidence_count, status, source_note, created_at, updated_at"
+
+fn read_persona_rules(s : SqliteStmt) -> PersonaRuleRow {
+  PersonaRuleRow::{
+    id: stmt_col_int64(s, 0),
+    audience_bucket: stmt_col_text(s, 1),
+    category: stmt_col_text(s, 2),
+    rule_text: stmt_col_text(s, 3),
+    evidence_count: stmt_col_int64(s, 4),
+    status: stmt_col_text(s, 5),
+    source_note: stmt_col_text(s, 6),
+    created_at: stmt_col_text(s, 7),
+    updated_at: stmt_col_text(s, 8),
+  }
+}
+
+pub struct PersonaMetrics {
+  pub total_episodes : Int64
+  pub adopted_count : Int64
+  pub edited_count : Int64
+  pub delegated_count : Int64
+  pub ignored_count : Int64
+  pub avg_edit_distance : Double
+  pub adoption_rate : Double
+  pub confirmed_rules : Int64
+  pub candidate_rules : Int64
+}
+
+pub struct NewVoiceprint {
+  pub display_name : String
+  pub embedding_json : String
+  pub embedding_dim : Int64
+  pub sample_count : Int64
+  pub source_record_id : Option[Int64]
+  pub created_at : String
+  pub updated_at : String
+}
+
+pub struct VoiceprintRow {
+  pub id : Int64
+  pub display_name : String
+  pub embedding_json : String
+  pub embedding_dim : Int64
+  pub sample_count : Int64
+  pub source_record_id : Option[Int64]
+  pub created_at : String
+  pub updated_at : String
+}
+
+let VOICEPRINTS_COLS : String = "id, display_name, embedding_json, embedding_dim, sample_count, source_record_id, created_at, updated_at"
+
+fn read_voiceprints(s : SqliteStmt) -> VoiceprintRow {
+  VoiceprintRow::{
+    id: stmt_col_int64(s, 0),
+    display_name: stmt_col_text(s, 1),
+    embedding_json: stmt_col_text(s, 2),
+    embedding_dim: stmt_col_int64(s, 3),
+    sample_count: stmt_col_int64(s, 4),
+    source_record_id: stmt_col_opt_int64(s, 5),
+    created_at: stmt_col_text(s, 6),
+    updated_at: stmt_col_text(s, 7),
+  }
+}
+
+pub struct NewVoiceRecord {
+  pub audio_sha256 : String
+  pub filename : String
+  pub recorded_date : String
+  pub duration_sec : Double
+  pub channels : Int64
+  pub engine : String
+  pub language : String
+  pub status : String
+  pub segments_json : String
+  pub transcript_text : String
+  pub corrected_terms_json : String
+  pub summary_markdown : String
+  pub created_at : String
+  pub updated_at : String
+}
+
+pub struct VoiceRecordRow {
+  pub id : Int64
+  pub audio_sha256 : String
+  pub filename : String
+  pub recorded_date : String
+  pub duration_sec : Double
+  pub channels : Int64
+  pub engine : String
+  pub language : String
+  pub status : String
+  pub segments_json : String
+  pub transcript_text : String
+  pub corrected_terms_json : String
+  pub summary_markdown : String
+  pub created_at : String
+  pub updated_at : String
+}
+
+let VOICE_RECORDS_COLS : String = "id, audio_sha256, filename, recorded_date, duration_sec, channels, engine, language, status, " +
+"segments_json, transcript_text, corrected_terms_json, summary_markdown, created_at, updated_at"
+
+fn read_voice_records(s : SqliteStmt) -> VoiceRecordRow {
+  VoiceRecordRow::{
+    id: stmt_col_int64(s, 0),
+    audio_sha256: stmt_col_text(s, 1),
+    filename: stmt_col_text(s, 2),
+    recorded_date: stmt_col_text(s, 3),
+    duration_sec: stmt_col_double(s, 4),
+    channels: stmt_col_int64(s, 5),
+    engine: stmt_col_text(s, 6),
+    language: stmt_col_text(s, 7),
+    status: stmt_col_text(s, 8),
+    segments_json: stmt_col_text(s, 9),
+    transcript_text: stmt_col_text(s, 10),
+    corrected_terms_json: stmt_col_text(s, 11),
+    summary_markdown: stmt_col_text(s, 12),
+    created_at: stmt_col_text(s, 13),
+    updated_at: stmt_col_text(s, 14),
+  }
+}
+
+#derive(Eq)
+pub struct CursorRow {
+  pub source_key : String
+  pub latest_event_at : String
+  pub source_updated_at : String
+  pub last_ok_fetched_at : String
+  pub last_ok_cursor : String
+  pub processed_cursor : String
+  pub writeback_status : String
+  pub last_err : String
+  pub consecutive_fails : Int64
+  pub meta_json : String
+}
+
+let CURSORS_COLS : String = "source_key, latest_event_at, source_updated_at, last_ok_fetched_at, last_ok_cursor, processed_cursor, writeback_status, last_err, consecutive_fails, meta_json"
+
+fn read_cursors(s : SqliteStmt) -> CursorRow {
+  CursorRow::{
+    source_key: stmt_col_text(s, 0),
+    latest_event_at: stmt_col_text(s, 1),
+    source_updated_at: stmt_col_text(s, 2),
+    last_ok_fetched_at: stmt_col_text(s, 3),
+    last_ok_cursor: stmt_col_text(s, 4),
+    processed_cursor: stmt_col_text(s, 5),
+    writeback_status: stmt_col_text(s, 6),
+    last_err: stmt_col_text(s, 7),
+    consecutive_fails: stmt_col_int64(s, 8),
+    meta_json: stmt_col_text(s, 9),
+  }
+}
+
+pub struct IntegrityReport {
+  pub sqlite_integrity_ok : Bool
+  pub fts_integrity_ok : Bool
+  pub events_count : Int64
+  pub fts_docsize_count : Int64
+  pub counts_match : Bool
+}
+
+pub struct ItemRow {
+  pub id : Int64
+  pub event_id : Option[Int64]
+  pub channel : String
+  pub chat_id : String
+  pub priority : String
+  pub kind : String
+  pub relation : String
+  pub title : String
+  pub summary : String
+  pub source_ref : String
+  pub provenance : String
+  pub status : String
+  pub occurred_at : String
+  pub created_at : String
+  pub updated_at : String
+  pub entity : String
+  pub action_needed : String
+  pub owner : String
+  pub due : String
+  pub resolution_note : String
+  pub snoozed_until : String
+}
+
+let ITEMS_COLS : String = "id, event_id, channel, chat_id, priority, kind, relation, title, summary, source_ref, provenance, status," +
+" occurred_at, created_at, updated_at, entity, action_needed, owner, due, resolution_note, snoozed_until"
+
+fn read_items(s : SqliteStmt) -> ItemRow {
+  ItemRow::{
+    id: stmt_col_int64(s, 0),
+    event_id: stmt_col_opt_int64(s, 1),
+    channel: stmt_col_text(s, 2),
+    chat_id: stmt_col_text(s, 3),
+    priority: stmt_col_text(s, 4),
+    kind: stmt_col_text(s, 5),
+    relation: stmt_col_text(s, 6),
+    title: stmt_col_text(s, 7),
+    summary: stmt_col_text(s, 8),
+    source_ref: stmt_col_text(s, 9),
+    provenance: stmt_col_text(s, 10),
+    status: stmt_col_text(s, 11),
+    occurred_at: stmt_col_text(s, 12),
+    created_at: stmt_col_text(s, 13),
+    updated_at: stmt_col_text(s, 14),
+    entity: stmt_col_text(s, 15),
+    action_needed: stmt_col_text(s, 16),
+    owner: stmt_col_text(s, 17),
+    due: stmt_col_text(s, 18),
+    resolution_note: stmt_col_text(s, 19),
+    snoozed_until: stmt_col_text(s, 20),
+  }
+}
+
+pub struct PromiseRow {
+  pub id : Int64
+  pub direction : String
+  pub status : String
+  pub text : String
+  pub counterpart : String
+  pub owner : String
+  pub due : String
+  pub source_ref : String
+  pub created_at : String
+  pub updated_at : String
+  pub resolution_note : String
+}
+
+let PROMISES_COLS : String = "id, direction, status, text, counterpart, owner, due, source_ref, created_at, updated_at, resolution_note"
+
+fn read_promises(s : SqliteStmt) -> PromiseRow {
+  PromiseRow::{
+    id: stmt_col_int64(s, 0),
+    direction: stmt_col_text(s, 1),
+    status: stmt_col_text(s, 2),
+    text: stmt_col_text(s, 3),
+    counterpart: stmt_col_text(s, 4),
+    owner: stmt_col_text(s, 5),
+    due: stmt_col_text(s, 6),
+    source_ref: stmt_col_text(s, 7),
+    created_at: stmt_col_text(s, 8),
+    updated_at: stmt_col_text(s, 9),
+    resolution_note: stmt_col_text(s, 10),
+  }
+}
+
+pub struct RecurringIssueRow {
+  pub id : Int64
+  pub bucket : String
+  pub model_or_vendor : String
+  pub symptom : String
+  pub root_cause_or_fix : String
+  pub occurrence_count : Int64
+  pub last_seen_at : String
+  pub created_at : String
+  pub updated_at : String
+  pub source_ref : String
+}
+
+let RECURRING_ISSUES_COLS : String = "id, bucket, model_or_vendor, symptom, root_cause_or_fix, occurrence_count, last_seen_at, created_at, updated_at, source_ref"
+
+fn read_recurring_issues(s : SqliteStmt) -> RecurringIssueRow {
+  RecurringIssueRow::{
+    id: stmt_col_int64(s, 0),
+    bucket: stmt_col_text(s, 1),
+    model_or_vendor: stmt_col_text(s, 2),
+    symptom: stmt_col_text(s, 3),
+    root_cause_or_fix: stmt_col_text(s, 4),
+    occurrence_count: stmt_col_int64(s, 5),
+    last_seen_at: stmt_col_text(s, 6),
+    created_at: stmt_col_text(s, 7),
+    updated_at: stmt_col_text(s, 8),
+    source_ref: stmt_col_text(s, 9),
+  }
+}
+
+pub struct NotificationRow {
+  pub id : Int64
+  pub dedup_key : String
+  pub channel : String
+  pub priority : String
+  pub title : String
+  pub body_summary : String
+  pub open_message_id : String
+  pub status : String
+  pub created_at : String
+  pub updated_at : String
+}
+
+let NOTIFICATIONS_COLS : String = "id, dedup_key, channel, priority, title, body_summary, open_message_id, status, created_at, updated_at"
+
+fn read_notifications(s : SqliteStmt) -> NotificationRow {
+  NotificationRow::{
+    id: stmt_col_int64(s, 0),
+    dedup_key: stmt_col_text(s, 1),
+    channel: stmt_col_text(s, 2),
+    priority: stmt_col_text(s, 3),
+    title: stmt_col_text(s, 4),
+    body_summary: stmt_col_text(s, 5),
+    open_message_id: stmt_col_text(s, 6),
+    status: stmt_col_text(s, 7),
+    created_at: stmt_col_text(s, 8),
+    updated_at: stmt_col_text(s, 9),
+  }
+}
+
+pub struct PendingQueueRow {
+  pub id : Int64
+  pub dedup_key : String
+  pub priority : String
+  pub title : String
+  pub payload_json : String
+  pub available_after : String
+  pub status : String
+  pub created_at : String
+  pub updated_at : String
+}
+
+let PENDING_QUEUE_COLS : String = "id, dedup_key, priority, title, payload_json, available_after, status, created_at, updated_at"
+
+fn read_pending_queue(s : SqliteStmt) -> PendingQueueRow {
+  PendingQueueRow::{
+    id: stmt_col_int64(s, 0),
+    dedup_key: stmt_col_text(s, 1),
+    priority: stmt_col_text(s, 2),
+    title: stmt_col_text(s, 3),
+    payload_json: stmt_col_text(s, 4),
+    available_after: stmt_col_text(s, 5),
+    status: stmt_col_text(s, 6),
+    created_at: stmt_col_text(s, 7),
+    updated_at: stmt_col_text(s, 8),
+  }
+}
+
+pub struct RunRow {
+  pub id : Int64
+  pub task_id : String
+  pub started_at : String
+  pub finished_at : String
+  pub duration_ms : Int64
+  pub exit_code : Int
+  pub status : String
+  pub coverage_range : String
+  pub fetched_count : Int64
+  pub inserted_count : Int64
+  pub skipped_count : Int64
+  pub redacted_count : Int64
+  pub llm_calls : Int64
+  pub est_tokens : Int64
+  pub error_summary : String
+}
+
+let RUNS_COLS : String = "id, task_id, started_at, finished_at, duration_ms, exit_code, status, coverage_range, fetched_count, " +
+"inserted_count, skipped_count, redacted_count, llm_calls, est_tokens, error_summary"
+
+fn read_runs(s : SqliteStmt) -> RunRow {
+  RunRow::{
+    id: stmt_col_int64(s, 0),
+    task_id: stmt_col_text(s, 1),
+    started_at: stmt_col_text(s, 2),
+    finished_at: stmt_col_text(s, 3),
+    duration_ms: stmt_col_int64(s, 4),
+    exit_code: stmt_col_int64(s, 5).to_int(),
+    status: stmt_col_text(s, 6),
+    coverage_range: stmt_col_text(s, 7),
+    fetched_count: stmt_col_int64(s, 8),
+    inserted_count: stmt_col_int64(s, 9),
+    skipped_count: stmt_col_int64(s, 10),
+    redacted_count: stmt_col_int64(s, 11),
+    llm_calls: stmt_col_int64(s, 12),
+    est_tokens: stmt_col_int64(s, 13),
+    error_summary: stmt_col_text(s, 14),
+  }
+}
+
+pub struct NewRun {
+  pub task_id : String
+  pub started_at : String
+  pub finished_at : String
+  pub duration_ms : Int64
+  pub exit_code : Int
+  pub status : String
+  pub coverage_range : String
+  pub fetched_count : Int64
+  pub inserted_count : Int64
+  pub skipped_count : Int64
+  pub redacted_count : Int64
+  pub llm_calls : Int64
+  pub est_tokens : Int64
+  pub error_summary : String
+}
+
+pub struct TaskScheduleRow {
+  pub task_id : String
+  pub last_run_at : String
+  pub last_status : String
+  pub last_slot_key : String
+  pub updated_at : String
+}
+
+let TASK_SCHEDULE_COLS : String = "task_id, last_run_at, last_status, last_slot_key, updated_at"
+
+fn read_task_schedule(s : SqliteStmt) -> TaskScheduleRow {
+  TaskScheduleRow::{
+    task_id: stmt_col_text(s, 0),
+    last_run_at: stmt_col_text(s, 1),
+    last_status: stmt_col_text(s, 2),
+    last_slot_key: stmt_col_text(s, 3),
+    updated_at: stmt_col_text(s, 4),
+  }
+}
+
+pub struct InvoiceJobRow {
+  pub id : Int64
+  pub source_sha256 : String
+  pub item_index : Int64
+  pub invoice_code : String
+  pub invoice_number : String
+  pub invoice_date : String
+  pub source_msg_id : String
+  pub file_path : String
+  pub doc_kind : String
+  pub reimburse_mode : Option[String]
+  pub expense_type : String
+  pub expense_content : String
+  pub payment_method : String
+  pub target_folder : String
+  pub buyer_name : String
+  pub buyer_tax_id : String
+  pub seller_name : String
+  pub seller_tax_id : String
+  pub item_content : String
+  pub amount_cents : Option[Int64]
+  pub currency : String
+  pub has_invoice : Bool
+  pub needs_manual_amount : Bool
+  pub remarks : String
+  pub batch_id : String
+  pub etc_group_id : String
+  pub excel_writeback_status : String
+  pub status : String
+  pub approval_instance_code : String
+  pub card_message_id : String
+  pub error_msg : String
+  pub created_at : String
+  pub updated_at : String
+}
+
+let INVOICE_JOBS_COLS : String = "id, source_sha256, item_index, invoice_code, invoice_number, invoice_date, source_msg_id, file_path, " +
+"doc_kind, reimburse_mode, expense_type, expense_content, payment_method, target_folder, buyer_name, " +
+"buyer_tax_id, seller_name, seller_tax_id, item_content, amount_cents, currency, has_invoice, " +
+"needs_manual_amount, remarks, batch_id, etc_group_id, excel_writeback_status, status, " +
+"approval_instance_code, card_message_id, error_msg, created_at, updated_at"
+
+fn read_invoice_jobs(s : SqliteStmt) -> InvoiceJobRow {
+  InvoiceJobRow::{
+    id: stmt_col_int64(s, 0),
+    source_sha256: stmt_col_text(s, 1),
+    item_index: stmt_col_int64(s, 2),
+    invoice_code: stmt_col_text(s, 3),
+    invoice_number: stmt_col_text(s, 4),
+    invoice_date: stmt_col_text(s, 5),
+    source_msg_id: stmt_col_text(s, 6),
+    file_path: stmt_col_text(s, 7),
+    doc_kind: stmt_col_text(s, 8),
+    reimburse_mode: stmt_col_opt_text(s, 9),
+    expense_type: stmt_col_text(s, 10),
+    expense_content: stmt_col_text(s, 11),
+    payment_method: stmt_col_text(s, 12),
+    target_folder: stmt_col_text(s, 13),
+    buyer_name: stmt_col_text(s, 14),
+    buyer_tax_id: stmt_col_text(s, 15),
+    seller_name: stmt_col_text(s, 16),
+    seller_tax_id: stmt_col_text(s, 17),
+    item_content: stmt_col_text(s, 18),
+    amount_cents: stmt_col_opt_int64(s, 19),
+    currency: stmt_col_text(s, 20),
+    has_invoice: stmt_col_int64(s, 21) != 0L,
+    needs_manual_amount: stmt_col_int64(s, 22) != 0L,
+    remarks: stmt_col_text(s, 23),
+    batch_id: stmt_col_text(s, 24),
+    etc_group_id: stmt_col_text(s, 25),
+    excel_writeback_status: stmt_col_text(s, 26),
+    status: stmt_col_text(s, 27),
+    approval_instance_code: stmt_col_text(s, 28),
+    card_message_id: stmt_col_text(s, 29),
+    error_msg: stmt_col_text(s, 30),
+    created_at: stmt_col_text(s, 31),
+    updated_at: stmt_col_text(s, 32),
+  }
+}
+
+pub struct NewInvoiceJob {
+  pub source_sha256 : String
+  pub item_index : Int64
+  pub invoice_code : String
+  pub invoice_number : String
+  pub invoice_date : String
+  pub source_msg_id : String
+  pub file_path : String
+  pub doc_kind : String
+  pub reimburse_mode : Option[String]
+  pub expense_type : String
+  pub expense_content : String
+  pub payment_method : String
+  pub target_folder : String
+  pub buyer_name : String
+  pub buyer_tax_id : String
+  pub seller_name : String
+  pub seller_tax_id : String
+  pub item_content : String
+  pub amount_cents : Option[Int64]
+  pub currency : String
+  pub has_invoice : Bool
+  pub needs_manual_amount : Bool
+  pub remarks : String
+  pub batch_id : String
+  pub etc_group_id : String
+  pub excel_writeback_status : String
+  pub status : String
+  pub approval_instance_code : String
+  pub card_message_id : String
+  pub error_msg : String
+  pub created_at : String
+  pub updated_at : String
+}

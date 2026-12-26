@@ -1,0 +1,206 @@
+import "json"
+
+pub struct NewNotification {
+  pub dedup_key : String
+  pub channel : String
+  pub priority : String
+  pub title : String
+  pub body_summary : String
+  pub callback : Option[(String,String)]
+}
+
+let CLAIM_NOTIFICATION : String =
+#|INSERT INTO notifications(dedup_key,channel,priority,title,body_summary,callback_token,callback_expires_at,status,created_at,updated_at)
+#|VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?9)
+#|ON CONFLICT(dedup_key) DO UPDATE SET channel=excluded.channel,priority=excluded.priority,
+#|title=excluded.title,body_summary=excluded.body_summary,callback_token=excluded.callback_token,
+#|callback_expires_at=excluded.callback_expires_at,callback_update_count=0,open_message_id='',
+#|status=excluded.status,updated_at=excluded.updated_at
+#|WHERE notifications.status='dry_run' OR
+#| (excluded.status!='dry_run' AND notifications.status IN ('queued','failed'))
+
+fn claim_notification(db : SqliteDb, n : NewNotification, state : String, now : String) -> Result[Bool, CoreError] {
+  valid_time(now)?
+  if n.dedup_key.trim().is_empty() { return Err(InvalidInput("empty dedup key")) }
+  let mut token = ""
+  let mut expires : Option[String] = None
+  if state != "dry_run" {
+    if n.callback is Some(binding) {
+      let (tok,exp) = binding
+      if tok.trim().is_empty() { return Err(InvalidInput("empty callback token")) }
+      valid_time(exp)?
+      token = tok.trim()
+      expires = Some(exp)
+    }
+  }
+  Ok(execute(db,CLAIM_NOTIFICATION,[Txt(n.dedup_key.trim()), Txt(n.channel), Txt(n.priority), scrub(n.title),
+    scrub(n.body_summary), Txt(token), OptTxt(expires), Txt(state), Txt(now)])? == 1)
+}
+
+pub fn reserve_notification(store : Store, n : NewNotification, now : String) -> Result[Bool, CoreError] {
+  write_store(store, fn(db : SqliteDb) -> Result[Bool, CoreError] { claim_notification(db,n,"sending",now) })
+}
+
+pub fn mark_notification_dry_run(store : Store, n : NewNotification, now : String) -> Result[Bool, CoreError] {
+  write_store(store, fn(db : SqliteDb) -> Result[Bool, CoreError] { claim_notification(db,n,"dry_run",now) })
+}
+
+/// A late success can resolve uncertainty. A late failure cannot release the dedup lock.
+pub fn finish_notification(store : Store, key : String, status : String, message_id : String, now : String) -> Result[Bool, CoreError] {
+  valid_time(now)?
+  if !["sent","failed","uncertain_timeout"].contains(status) { return Err(InvalidInput("invalid delivery outcome")) }
+  write_store(store, fn(db : SqliteDb) -> Result[Bool, CoreError] {
+    let changed = execute(db,
+      "UPDATE notifications SET status=?1,open_message_id=CASE WHEN ?1='sent' " +
+      "AND ?2!='' THEN ?2 ELSE open_message_id END,updated_at=?3 WHERE dedup_key=?4 " +
+      "AND (status='sending' OR (?1='sent' AND status='uncertain_timeout')) " +
+      "AND (?1!='failed' OR callback_update_count=0) AND (?1!='sent' OR ?2='' OR open_message_id='' " +
+      "OR open_message_id=?2)",
+      [Txt(status), Txt(message_id.trim()), Txt(now), Txt(key.trim())])?
+    if changed != 1 { return Ok(false) }
+    if status != "uncertain_timeout" {
+      execute(db,"INSERT INTO runtime_kv(k,v,updated_at) VALUES('notify_consecutive_failures',?1,?2) " +
+        "ON CONFLICT(k) DO UPDATE SET v=CASE WHEN ?1='0' THEN '0' ELSE min(4294967295,max(0,cast(v AS " +
+        "integer))+1) END, updated_at=excluded.updated_at",
+        [Txt(if status == "sent" { "0" } else { "1" }), Txt(now)])?
+    }
+    if status != "failed" {
+      execute(db,"UPDATE pending_queue SET status=?,updated_at=? WHERE dedup_key=? AND status='queued'",
+        [Txt(if status == "sent" { "flushed" } else { "cancelled" }), Txt(now), Txt(key.trim())])?
+    }
+    Ok(true)
+  })
+}
+
+pub fn reap_stale_sending(store : Store, now : String) -> Result[Int, CoreError] {
+  valid_time(now)?
+  write_store(store, fn(db : SqliteDb) -> Result[Int, CoreError] {
+    let count = execute(db,"UPDATE notifications SET status='uncertain_timeout',updated_at=?1 " +
+      "WHERE status='sending' AND unixepoch(updated_at)<=unixepoch(?1)-600",
+      [Txt(now)])?
+    execute(db,"UPDATE pending_queue SET status='cancelled',updated_at=? WHERE status='queued' " +
+      "AND dedup_key IN (SELECT dedup_key FROM notifications WHERE status='uncertain_timeout')",
+      [Txt(now)])?
+    Ok(count)
+  })
+}
+
+pub fn list_notifications(store : Store, limit : Int) -> Result[Array[NotificationRow], CoreError] {
+  list_notifications_filtered(store,None,limit)
+}
+
+pub fn list_notifications_filtered(store : Store, key : Option[String], limit : Int) -> Result[Array[NotificationRow], CoreError] {
+  select_store(store,"SELECT " + NOTIFICATIONS_COLS + " FROM notifications WHERE (?1 IS NULL OR dedup_key = ?1) ORDER BY COALESCE(unixepoch(created_at), 0) DESC, id DESC LIMIT ?2",
+    [filter_text(key), row_limit(limit)],read_notifications)
+}
+
+pub fn find_notification_by_open_message_id(store : Store, mid : String) -> Result[Option[NotificationRow], CoreError] {
+  if mid.trim().is_empty() { return Ok(None) }
+  Ok(first_row(select_store(store,"SELECT " + NOTIFICATIONS_COLS + " FROM notifications WHERE open_message_id = ?1 ORDER BY id DESC LIMIT 1",
+    [Txt(mid.trim())],read_notifications)?))
+}
+
+pub fn bind_notification_callback_token(store : Store, key : String, token : String, expires : String, now : String) -> Result[Unit, CoreError] {
+  if key.trim().is_empty() || token.trim().is_empty() { return Err(InvalidInput("empty callback identity")) }
+  valid_time(expires)?
+  valid_time(now)?
+  if !change(store,"UPDATE notifications SET callback_token=?,callback_expires_at=?,updated_at=? " +
+    "WHERE dedup_key=? AND callback_update_count=0 AND status IN ('queued','sending','sent','uncertain_timeout')",
+    [Txt(token.trim()), Txt(expires), Txt(now), Txt(key.trim())])? { return Err(NotFound("no unconsumed notification")) }
+  Ok(())
+}
+
+fn consume_callback(db : SqliteDb, key : String, token : String, mid : String, now : String) -> Result[Bool, CoreError] {
+  if key.trim().is_empty() || token.trim().is_empty() || mid.trim().is_empty() { return Ok(false) }
+  valid_time(now)?
+  Ok(execute(db,"UPDATE notifications SET callback_update_count = callback_update_count + 1, open_message_id = CASE WHEN " +
+    "open_message_id = '' THEN ?3 ELSE open_message_id END, updated_at = ?4 " +
+    "WHERE dedup_key = ?1 AND callback_token = ?2 AND callback_token != '' AND callback_update_count = 0 " +
+    "AND status IN ('sending', 'sent', 'uncertain_timeout') AND (open_message_id = '' " +
+    "OR open_message_id = ?3) AND callback_expires_at IS NOT NULL AND callback_expires_at != '' " +
+    "AND unixepoch(callback_expires_at) >= unixepoch(?4)",
+    [Txt(key.trim()), Txt(token.trim()), Txt(mid.trim()), Txt(now)])? == 1)
+}
+
+pub fn consume_notification_callback_token(store : Store, key : String, token : String, mid : String, now : String) -> Result[Bool, CoreError] {
+  write_store(store, fn(db : SqliteDb) -> Result[Bool, CoreError] { consume_callback(db,key,token,mid,now) })
+}
+
+pub fn apply_p0_item_card_action(store : Store, key : String, token : String, mid : String, id : Int64, status : String, snooze : String, now : String) -> Result[Option[ItemRow], CoreError] {
+  if id <= 0L { return Ok(None) }
+  let st = check_status(Some(status),true)?
+  if !snooze.trim().is_empty() { valid_time(snooze.trim())? }
+  write_store(store, fn(db : SqliteDb) -> Result[Option[ItemRow], CoreError] {
+    if query(db,"SELECT id FROM items WHERE id=?",[Num(id)],read_id)?.is_empty() { return Ok(None) }
+    if !consume_callback(db,key,token,mid,now)? { return Ok(None) }
+    Ok(Some(required_row(query(db,"UPDATE items SET status=?,snoozed_until=?,updated_at=? WHERE id=? RETURNING " + ITEMS_COLS,
+      [st, Txt(snooze.trim()), Txt(now), Num(id)],read_items)?)?))
+  })
+}
+
+/// Caller supplies the sanitized card payload. Keep JSON structure and callback values intact.
+pub fn enqueue_pending(store : Store, n : NewNotification, payload : String, after : String, now : String) -> Result[Bool, CoreError] {
+  valid_time(after)?
+  match json::parse(payload) { Ok(json::JObj(_)) => (), _ => return Err(InvalidInput("invalid queue payload")) }
+  write_store(store, fn(db : SqliteDb) -> Result[Bool, CoreError] {
+    if !claim_notification(db,n,"queued",now)? { return Ok(false) }
+    if execute(db,"INSERT INTO pending_queue(dedup_key,priority,title,payload_json,available_after,status,created_at," +
+      "updated_at) VALUES(?1,?2,?3,?4,?5,'queued',?6,?6) ON CONFLICT(dedup_key) DO UPDATE " +
+      "SET priority=excluded.priority,title=excluded.title,payload_json=excluded.payload_json," +
+      "available_after=excluded.available_after,status='queued',updated_at=excluded.updated_at",
+      [Txt(n.dedup_key.trim()), Txt(n.priority), scrub(n.title), Txt(payload), Txt(after), Txt(now)])? != 1 {
+      return Err(Db("queue insert failed"))
+    }
+    Ok(true)
+  })
+}
+
+pub fn list_pending_queue(store : Store, now : String, force : Bool, id : Option[Int64]) -> Result[Array[PendingQueueRow], CoreError] {
+  valid_time(now)?
+  select_store(store,"SELECT " + PENDING_QUEUE_COLS + " FROM pending_queue WHERE status='queued' AND (?1 OR unixepoch(available_after)<=unixepoch(?2)) " +
+    "AND (?3 IS NULL OR id=?3) ORDER BY coalesce(unixepoch(created_at),0),id",
+    [Flag(force), Txt(now), OptNum(id)],read_pending_queue)
+}
+
+pub fn reserve_pending_item(store : Store, id : Int64, key : String, expires : Option[String], now : String) -> Result[Bool, CoreError] {
+  valid_time(now)?
+  if expires is Some(exp) { valid_time(exp)? }
+  change(store,"UPDATE notifications SET status='sending',updated_at=?1,callback_expires_at=CASE WHEN callback_token!='' " +
+    "THEN coalesce(?2,callback_expires_at) ELSE callback_expires_at END " +
+    "WHERE dedup_key=?3 AND status IN ('queued','failed') AND EXISTS (SELECT 1 FROM pending_queue " +
+    "WHERE id=?4 AND dedup_key=?3 AND status='queued')",
+    [Txt(now), OptTxt(expires), Txt(key.trim()), Num(id)])
+}
+
+pub fn cancel_pending(store : Store, id : Int64, now : String) -> Result[Bool, CoreError] {
+  valid_time(now)?
+  write_store(store, fn(db : SqliteDb) -> Result[Bool, CoreError] {
+    let changed = execute(db,"UPDATE pending_queue SET status='cancelled',updated_at=? WHERE id=? AND status='queued' " +
+      "AND dedup_key IN (SELECT dedup_key FROM notifications WHERE status IN ('queued','failed'))",
+      [Txt(now), Num(id)])?
+    if changed == 1 {
+      execute(db,"UPDATE notifications SET status='failed',updated_at=? WHERE dedup_key=(SELECT dedup_key " +
+        "FROM pending_queue WHERE id=?) AND status='queued'",
+        [Txt(now), Num(id)])?
+    }
+    Ok(changed == 1)
+  })
+}
+
+/// Mark a successfully delivered digest and all represented queue rows together.
+pub fn flush_pending(store : Store, ids : Array[Int64], now : String) -> Result[Unit, CoreError] {
+  valid_time(now)?
+  write_store(store, fn(db : SqliteDb) -> Result[Unit, CoreError] {
+    for id in ids {
+      let args = [Txt(now), Num(id)]
+      if execute(db,"UPDATE notifications SET status='sent',updated_at=? WHERE dedup_key=(SELECT dedup_key " +
+        "FROM pending_queue WHERE id=? AND status='queued') AND status IN ('queued','failed')",args)? != 1 {
+        return Err(NotFound("pending notification unavailable"))
+      }
+      if execute(db,"UPDATE pending_queue SET status='flushed',updated_at=? WHERE id=? AND status='queued'",args)? != 1 {
+        return Err(Db("queue flush failed"))
+      }
+    }
+    Ok(())
+  })
+}

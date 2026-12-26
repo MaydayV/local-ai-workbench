@@ -1,0 +1,82 @@
+///| Tests for notify_time.pion: quiet-hours window and next window start.
+
+fn ntf_secs(day : Int, h : Int, m : Int, s : Int) -> NotifyTime {
+  ntf_ok(notify_time_from_civil(2026, 12, day, h, m, s, 28800))
+}
+
+test "is_within_notify_window_daytime_window" {
+  let spec = "09:00-23:00"
+  assert(!ntf_ok(is_within_notify_window(ntf_secs(20, 8, 59, 59), spec)), "08:59:59 outside")
+  assert(ntf_ok(is_within_notify_window(ntf_secs(20, 9, 0, 0), spec)), "09:00 inside (inclusive start)")
+  assert(ntf_ok(is_within_notify_window(ntf_secs(20, 22, 59, 59), spec)), "22:59:59 inside")
+  assert(!ntf_ok(is_within_notify_window(ntf_secs(20, 23, 0, 0), spec)), "23:00 outside (exclusive end)")
+  assert(!ntf_ok(is_within_notify_window(ntf_secs(20, 0, 0, 0), spec)), "midnight outside")
+}
+
+test "is_within_notify_window_wraps_midnight_and_rejects_bad_specs" {
+  let spec = "22:00-06:00"
+  assert(ntf_ok(is_within_notify_window(ntf_secs(20, 23, 0, 0), spec)), "23:00 inside")
+  assert(ntf_ok(is_within_notify_window(ntf_secs(20, 5, 59, 0), spec)), "05:59 inside")
+  assert(!ntf_ok(is_within_notify_window(ntf_secs(20, 6, 0, 0), spec)), "06:00 outside")
+  assert(!ntf_ok(is_within_notify_window(ntf_secs(20, 12, 0, 0), spec)), "noon outside")
+  assert(ntf_ok(is_within_notify_window(ntf_secs(20, 22, 0, 0), spec)), "22:00 inside")
+  assert(is_within_notify_window(ntf_secs(20, 9, 0, 0), "09:00-09:00") is Err(ConfigInvalid(_)), "start == end is rejected like Rust")
+  match is_within_notify_window(ntf_secs(20, 9, 0, 0), "nonsense") {
+    Err(ConfigInvalid(_)) => ()
+    _ => panic("bad spec must be ConfigInvalid")
+  }
+}
+
+test "window_uses_local_offset_not_utc" {
+  // 02:00 UTC is 10:00 at +08:00 but 21:00 (previous day) at -05:00.
+  let a = ntf_ok(notify_time_from_civil(2026, 12, 20, 2, 0, 0, 0))
+  let plus8 = notify_time_new(a.epoch_secs, 28800)
+  let minus5 = notify_time_new(a.epoch_secs, -18000)
+  assert(ntf_ok(is_within_notify_window(plus8, "09:00-23:00")), "10:00 local")
+  assert(ntf_ok(is_within_notify_window(minus5, "09:00-23:00")), "21:00 local")
+  assert(!ntf_ok(is_within_notify_window(notify_time_new(a.epoch_secs, 21600), "09:00-23:00")), "08:00 local outside")
+}
+
+test "notify_time_civil_roundtrip_format_and_negative_offsets" {
+  let t = ntf_ok(notify_time_from_civil(2026, 12, 20, 10, 5, 7, 28800))
+  assert(notify_time_to_rfc3339(t) == "2026-12-20T10:05:07+08:00", notify_time_to_rfc3339(t))
+  assert(notify_time_format_minute(t) == "2026-12-20 10:05", "minute fmt")
+  assert(notify_time_format_file_stamp(t) == "2026-12-20_100507", "file stamp")
+  let (y, mo, d, h, mi, s) = notify_time_civil(t)
+  assert(y == 2026 && mo == 12 && d == 20 && h == 10 && mi == 5 && s == 7, "civil")
+  let neg = ntf_ok(notify_time_from_civil(2026, 1, 1, 0, 30, 0, -18000))
+  assert(notify_time_to_rfc3339(neg) == "2026-01-01T00:30:00-05:00", notify_time_to_rfc3339(neg))
+  assert(notify_time_secs_of_day(neg) == 1800, "secs of day with negative offset")
+  let early = notify_time_new(-3600L, 0)
+  assert(notify_time_secs_of_day(early) == 82800, "floor mod for pre-epoch instants")
+  match notify_time_from_civil(2026, 2, 30, 0, 0, 0, 0) {
+    Err(_) => ()
+    Ok(_) => panic("invalid date must fail")
+  }
+  assert(notify_time_to_rfc3339(notify_time_add_secs(t, 3600L)) == "2026-12-20T11:05:07+08:00", "add secs keeps offset")
+}
+
+test "next_window_start_fixed_offset_cases" {
+  let a = notify_next_window_start_fixed_offset(ntf_secs(20, 2, 0, 0), 540)
+  assert(notify_time_to_rfc3339(a) == "2026-12-20T09:00:00+08:00", "before start -> today")
+  let b = notify_next_window_start_fixed_offset(ntf_secs(20, 9, 0, 0), 540)
+  assert(notify_time_to_rfc3339(b) == "2026-12-21T09:00:00+08:00", "at start -> tomorrow")
+  let c = notify_next_window_start_fixed_offset(ntf_secs(20, 23, 30, 0), 540)
+  assert(notify_time_to_rfc3339(c) == "2026-12-21T09:00:00+08:00", "after start -> tomorrow")
+  let d = notify_next_window_start_fixed_offset(ntf_secs(31, 23, 59, 59), 0)
+  assert(notify_time_to_rfc3339(d) == "2027-01-01T00:00:00+08:00", "year rollover: " + notify_time_to_rfc3339(d))
+  let e = notify_next_window_start_fixed_offset(ntf_secs(20, 8, 59, 59), 540)
+  assert(notify_time_to_rfc3339(e) == "2026-12-20T09:00:00+08:00", "one second before")
+}
+
+test "next_window_start_local_resolves_offset_at_target" (w : World) {
+  let now = notify_time_now(w)
+  let next = ntf_ok(next_window_start_local(w, now, "09:00-23:00"))
+  assert(next.epoch_secs > now.epoch_secs, "strictly in the future")
+  assert(next.epoch_secs <= now.epoch_secs + 90000L, "within 25h")
+  assert(notify_time_secs_of_day(next) == 540 * 60, "local wall clock is exactly 09:00")
+  match next_window_start_local(w, now, "bogus") {
+    Err(ConfigInvalid(_)) => ()
+    _ => panic("bad spec")
+  }
+}

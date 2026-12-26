@@ -1,0 +1,325 @@
+///| LLM endpoint URL validation, SSRF IP policy and shared value types
+///| matching core/src/llm_client.rs (R1, R3, R4, R8, R12).
+///|
+///| Layout: this file = URL policy + types; `llm_client_transport.pion` =
+///| restricted SSRF-safe HTTP/1.1 transport (shared by `llm-test` and real calls);
+///| `llm_client_chat.pion` = chat completions client, retry/circuit-breaker, `llm_test`.
+
+import "url"
+
+pub let LLM_DEFAULT_BASE_BACKOFF_MS : Int = 1000
+pub let LLM_MAX_RETRY_AFTER_MS : Int = 10000
+pub let LLM_MAX_RETRIES : Int = 3
+
+/// A validated endpoint (always `https`, or loopback `http` when explicitly allowed).
+pub struct EndpointUrl {
+  pub url : String
+  pub scheme : String
+  /// Lower-cased host WITHOUT IPv6 brackets.
+  pub host : String
+  pub port : Int
+  /// Request target path (always starts with `/`).
+  pub path : String
+}
+
+pub struct ChatMessage {
+  pub role : String
+  pub content : String
+  pub untrusted : Bool
+}
+
+pub fn chat_system(content : String) -> ChatMessage {
+  ChatMessage::{ role: "system", content: content, untrusted: false }
+}
+
+pub fn chat_user_untrusted(content : String) -> ChatMessage {
+  ChatMessage::{ role: "user", content: content, untrusted: true }
+}
+
+pub fn chat_user_direct(content : String) -> ChatMessage {
+  ChatMessage::{ role: "user", content: content, untrusted: false }
+}
+
+fn llm_trim_brackets(host : String) -> String {
+  let mut a = 0
+  let mut b = host.length()
+  while a < b && host[a] == 91 {
+    a += 1
+  }
+  while b > a && host[b - 1] == 93 {
+    b -= 1
+  }
+  host.slice(a, b)
+}
+
+/// `localhost`, `127.0.0.1` or `::1` (brackets tolerated), exactly like config.rs.
+pub fn llm_is_loopback_host(host : String) -> Bool {
+  let t = llm_trim_brackets(host)
+  ascii_lower(t) == "localhost" || t == "127.0.0.1" || t == "::1"
+}
+
+fn llm_is_exact_ipv6_loopback(s : String) -> Bool {
+  match parse_ipv6(s) {
+    Some(segs) => {
+      for i in 0..7 {
+        if segs[i] != 0 {
+          return false
+        }
+      }
+      segs[7] == 1
+    }
+    None => false
+  }
+}
+
+fn llm_extra_v4_blocked(a : Int, b : Int, c : Int) -> Bool {
+  // 198.51.100.0/24 and 203.0.113.0/24 (TEST-NET-2/3)
+  (a == 198 && b == 51 && c == 100) || (a == 203 && b == 0 && c == 113)
+}
+
+/// Blocks every IPv6 range core/src/llm_client.rs `is_public_ipv6` blocks that
+/// `net.pion::is_disallowed_ip` does not already cover.
+fn llm_extra_ip_blocked(s : String) -> Bool {
+  match parse_ipv4(s) {
+    Some((a, b, c, _)) => return llm_extra_v4_blocked(a, b, c)
+    None => ()
+  }
+  let segs = match parse_ipv6(s) {
+    Some(g) => g
+    None => return true
+  }
+  let zeros4 = segs[0] == 0 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0
+  // ::ffff:a.b.c.d -> judged by the embedded IPv4 address
+  if zeros4 && segs[4] == 0 && segs[5] == 65535 {
+    let a = (segs[6] >> 8) & 255
+    let b = segs[6] & 255
+    let c = (segs[7] >> 8) & 255
+    return llm_extra_v4_blocked(a, b, c)
+  }
+  // ::ffff:0:0:0/96 (IPv4-translated, RFC 2765)
+  if zeros4 && segs[4] == 65535 && segs[5] == 0 {
+    return true
+  }
+  // fec0::/10 (deprecated site-local)
+  if (segs[0] & 65472) == 65216 {
+    return true
+  }
+  // 64:ff9b::/96 (NAT64 WKP) and 64:ff9b:1::/48 (local-use)
+  if segs[0] == 100 && segs[1] == 65435 {
+    if segs[2] == 1 {
+      return true
+    }
+    if segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0 {
+      return true
+    }
+  }
+  // 100::/64 (discard-only)
+  if segs[0] == 256 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 {
+    return true
+  }
+  // 2002::/16 (6to4)
+  if segs[0] == 8194 {
+    return true
+  }
+  if segs[0] == 8193 {
+    // 2001:0::/32 Teredo
+    if segs[1] == 0 {
+      return true
+    }
+    // 2001:2::/48 benchmarking
+    if segs[1] == 2 && segs[2] == 0 {
+      return true
+    }
+    // 2001:10::/28 and 2001:20::/28 (ORCHID)
+    let m = segs[1] & 65520
+    if m == 16 || m == 32 {
+      return true
+    }
+    // 2001:db8::/32 documentation
+    if segs[1] == 3512 {
+      return true
+    }
+  }
+  false
+}
+
+/// SSRF IP policy for one numeric address (R1). `allow_strict_loopback` only
+/// ever admits exactly `127.0.0.1` / `::1`; IPv4-mapped loopback is NEVER allowed.
+pub fn llm_ip_allowed(ip_raw : String, allow_strict_loopback : Bool) -> Bool {
+  let s = strip_brackets(ip_raw.trim())
+  if allow_strict_loopback {
+    if s == "127.0.0.1" || llm_is_exact_ipv6_loopback(s) {
+      return true
+    }
+  }
+  if is_disallowed_ip(s) {
+    return false
+  }
+  !llm_extra_ip_blocked(s)
+}
+
+fn llm_parse_url_or_none(raw : String) -> Option[url::Url] {
+  match url::Url::parse(raw.trim()) {
+    Ok(u) => Some(u)
+    Err(_) => None
+  }
+}
+
+/// Strips userinfo, query and fragment, then redacts what is left (never leaks credentials in logs / UI).
+pub fn sanitize_url_for_display(raw : String) -> String {
+  let trimmed = raw.trim()
+  match llm_parse_url_or_none(trimmed) {
+    Some(u) => {
+      match u.host_str() {
+        Some(h) => {
+          let sb = StringBuilder::with_capacity(trimmed.length())
+          sb.write_string(u.scheme())
+          sb.write_string("://")
+          sb.write_string(h)
+          match u.port() {
+            Some(p) => {
+              sb.write_string(":")
+              sb.write_string(p.to_string())
+            }
+            None => ()
+          }
+          sb.write_string(u.path())
+          redact(sb.to_string()).text
+        }
+        None => {
+          // Opaque / host-less URL: drop everything after `?` or `#` and any userinfo.
+          let mut s = u.as_str()
+          let q = s.index_of("?")
+          if q >= 0 {
+            s = s.slice(0, q)
+          }
+          let f = s.index_of("#")
+          if f >= 0 {
+            s = s.slice(0, f)
+          }
+          redact(s).text
+        }
+      }
+    }
+    None => redact(trimmed).text
+  }
+}
+
+/// Same scheme + host + effective port (case-insensitive scheme/host). Unparseable => false.
+pub fn same_url_origin(a : String, b : String) -> Bool {
+  let ua = match llm_parse_url_or_none(a) {
+    Some(u) => u
+    None => return false
+  }
+  let ub = match llm_parse_url_or_none(b) {
+    Some(u) => u
+    None => return false
+  }
+  if ascii_lower(ua.scheme()) != ascii_lower(ub.scheme()) {
+    return false
+  }
+  let ha = match ua.host_str() {
+    Some(h) => ascii_lower(h)
+    None => return false
+  }
+  let hb = match ub.host_str() {
+    Some(h) => ascii_lower(h)
+    None => return false
+  }
+  if ha != hb {
+    return false
+  }
+  match (ua.port_or_known_default(), ub.port_or_known_default()) {
+    (Some(pa), Some(pb)) => pa == pb
+    (None, None) => true
+    _ => false
+  }
+}
+
+/// Validates an LLM endpoint: no userinfo, no query/fragment, https only (loopback
+/// http only with `allow_insecure_local_test`), loopback blocked unless allowed,
+/// IP-literal hosts checked against the SSRF policy.
+pub fn validate_endpoint_url(url_str : String, allow_insecure_local_test : Bool) -> Result[EndpointUrl, CoreError] {
+  let parsed = match url::Url::parse(url_str) {
+    Ok(u) => u
+    Err(e) => return Err(SsrfBlocked("invalid LLM endpoint URL: " + e.to_string()))
+  }
+  if parsed.username().length() > 0 || parsed.password() is Some(_) {
+    return Err(SsrfBlocked("LLM endpoint URL must not contain userinfo credentials"))
+  }
+  if parsed.query() is Some(_) || parsed.fragment() is Some(_) {
+    return Err(SsrfBlocked("LLM endpoint URL must not contain query or fragment"))
+  }
+  let host = match parsed.host_str() {
+    Some(h) => h
+    None => return Err(SsrfBlocked("LLM endpoint URL missing host"))
+  }
+  let scheme = parsed.scheme()
+  let host_is_loopback = llm_is_loopback_host(host)
+  let scheme_ok = if scheme == "https" {
+    true
+  } else if scheme == "http" && allow_insecure_local_test && host_is_loopback {
+    true
+  } else {
+    false
+  }
+  if !scheme_ok {
+    return Err(SsrfBlocked("scheme '" + scheme + "' is blocked for host '" + host + "'"))
+  }
+  if host_is_loopback && !allow_insecure_local_test {
+    return Err(SsrfBlocked("loopback host '" + host + "' is blocked by SSRF policy"))
+  }
+  let bare = llm_trim_brackets(host)
+  let is_ip_literal = parse_ipv4(bare) is Some(_) || (bare.contains(":") && parse_ipv6(bare) is Some(_))
+  if is_ip_literal {
+    if !llm_ip_allowed(bare, allow_insecure_local_test && host_is_loopback) {
+      return Err(SsrfBlocked("IP address " + bare + " is blocked by SSRF policy"))
+    }
+  }
+  let port = match parsed.port_or_known_default() {
+    Some(p) => p
+    None => return Err(SsrfBlocked("LLM endpoint URL has no usable port"))
+  }
+  let path = parsed.path()
+  Ok(EndpointUrl::{
+    url: parsed.as_str(),
+    scheme: scheme,
+    host: ascii_lower(bare),
+    port: port,
+    path: if path.length() == 0 { "/" } else { path },
+  })
+}
+
+fn llm_trim_end_slashes(s : String) -> String {
+  let mut e = s.length()
+  while e > 0 && s[e - 1] == 47 {
+    e -= 1
+  }
+  s.slice(0, e)
+}
+
+/// `<base>/chat/completions` (idempotent when the base already ends with it).
+pub fn llm_chat_completions_url(base_url : String) -> String {
+  let raw = llm_trim_end_slashes(base_url)
+  if raw.ends_with("/chat/completions") {
+    raw
+  } else {
+    raw + "/chat/completions"
+  }
+}
+
+/// `<base>/models` derived from either the root or the chat-completions URL.
+pub fn llm_models_url(base_url : String) -> String {
+  let raw = llm_trim_end_slashes(base_url)
+  let root0 = if raw.ends_with("/chat/completions") {
+    raw.slice(0, raw.length() - 17)
+  } else {
+    raw
+  }
+  let root = llm_trim_end_slashes(root0)
+  if root.ends_with("/models") {
+    root
+  } else {
+    root + "/models"
+  }
+}

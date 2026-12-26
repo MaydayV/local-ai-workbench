@@ -1,0 +1,540 @@
+/// Schema shared with core/src/store.rs and WorkbenchBridge/StoreReader.swift.
+pub let SCHEMA_VERSION : Int64 = 8L
+pub let MAX_EVENT_BODY_BYTES : Int = 16384
+pub let AUDIENCE_BUCKETS : ImmArray[String] = ["internal_team", "management", "supplier", "overseas_client", "domestic_client_sales"].to_imm()
+
+let SCHEMA_SQL : String =
+#|CREATE TABLE IF NOT EXISTS events (
+#|    id INTEGER PRIMARY KEY AUTOINCREMENT,
+#|    channel TEXT NOT NULL,
+#|    chat_id TEXT NOT NULL,
+#|    msg_id TEXT NOT NULL,
+#|    sender TEXT NOT NULL DEFAULT '',
+#|    occurred_at TEXT NOT NULL,
+#|    source_updated_at TEXT NOT NULL DEFAULT '',
+#|    fetched_at TEXT NOT NULL,
+#|    provenance TEXT NOT NULL CHECK (provenance IN ('user_direct', 'external_untrusted')),
+#|    body TEXT NOT NULL,
+#|    body_truncated INTEGER NOT NULL DEFAULT 0,
+#|    source_ref TEXT NOT NULL DEFAULT '',
+#|    group_id TEXT NOT NULL DEFAULT '',
+#|    archived_at TEXT,
+#|    is_self INTEGER NOT NULL DEFAULT 0,
+#|    UNIQUE(channel, chat_id, msg_id)
+#|);
+#|
+#|CREATE INDEX IF NOT EXISTS idx_events_occurred_at ON events(occurred_at);
+#|CREATE INDEX IF NOT EXISTS idx_events_channel_chat ON events(channel, chat_id);
+#|
+#|CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(
+#|    body,
+#|    sender,
+#|    channel,
+#|    chat_id,
+#|    content='events',
+#|    content_rowid='id',
+#|    tokenize='trigram'
+#|);
+#|
+#|CREATE TRIGGER IF NOT EXISTS events_ai AFTER INSERT ON events BEGIN
+#|    INSERT INTO events_fts(rowid, body, sender, channel, chat_id)
+#|    VALUES (new.id, new.body, new.sender, new.channel, new.chat_id);
+#|END;
+#|
+#|CREATE TRIGGER IF NOT EXISTS events_ad AFTER DELETE ON events BEGIN
+#|    INSERT INTO events_fts(events_fts, rowid, body, sender, channel, chat_id)
+#|    VALUES ('delete', old.id, old.body, old.sender, old.channel, old.chat_id);
+#|END;
+#|
+#|CREATE TRIGGER IF NOT EXISTS events_au AFTER UPDATE ON events BEGIN
+#|    INSERT INTO events_fts(events_fts, rowid, body, sender, channel, chat_id)
+#|    VALUES ('delete', old.id, old.body, old.sender, old.channel, old.chat_id);
+#|    INSERT INTO events_fts(rowid, body, sender, channel, chat_id)
+#|    VALUES (new.id, new.body, new.sender, new.channel, new.chat_id);
+#|END;
+#|
+#|CREATE TABLE IF NOT EXISTS items (
+#|    id INTEGER PRIMARY KEY AUTOINCREMENT,
+#|    event_id INTEGER REFERENCES events(id) ON DELETE SET NULL,
+#|    channel TEXT NOT NULL,
+#|    chat_id TEXT NOT NULL DEFAULT '',
+#|    priority TEXT NOT NULL CHECK (priority IN ('P0', 'P1', 'P2', 'P3')),
+#|    kind TEXT NOT NULL DEFAULT 'action',
+#|    relation TEXT NOT NULL DEFAULT '',
+#|    title TEXT NOT NULL,
+#|    summary TEXT NOT NULL DEFAULT '',
+#|    source_ref TEXT NOT NULL DEFAULT '',
+#|    provenance TEXT NOT NULL DEFAULT 'external_untrusted' CHECK (provenance IN ('user_direct', 'external_untrusted')),
+#|    status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'done', 'ignored')),
+#|    occurred_at TEXT NOT NULL,
+#|    created_at TEXT NOT NULL,
+#|    updated_at TEXT NOT NULL,
+#|    entity TEXT NOT NULL DEFAULT '',
+#|    action_needed TEXT NOT NULL DEFAULT '',
+#|    owner TEXT NOT NULL DEFAULT '',
+#|    due TEXT NOT NULL DEFAULT '',
+#|    resolution_note TEXT NOT NULL DEFAULT '',
+#|    snoozed_until TEXT NOT NULL DEFAULT ''
+#|);
+#|
+#|CREATE TABLE IF NOT EXISTS promises (
+#|    id INTEGER PRIMARY KEY AUTOINCREMENT,
+#|    direction TEXT NOT NULL CHECK (direction IN ('i_owe', 'they_owe', 'outbound', 'inbound')),
+#|    status TEXT NOT NULL DEFAULT 'todo' CHECK (status IN ('todo', 'doing', 'overdue', 'open', 'done', 'cancelled')),
+#|    text TEXT NOT NULL,
+#|    counterpart TEXT NOT NULL DEFAULT '',
+#|    owner TEXT NOT NULL DEFAULT '',
+#|    due TEXT NOT NULL DEFAULT '',
+#|    source_ref TEXT NOT NULL DEFAULT '',
+#|    created_at TEXT NOT NULL,
+#|    updated_at TEXT NOT NULL,
+#|    resolution_note TEXT NOT NULL DEFAULT ''
+#|);
+#|
+#|CREATE TABLE IF NOT EXISTS recurring_issues (
+#|    id INTEGER PRIMARY KEY AUTOINCREMENT,
+#|    bucket TEXT NOT NULL,
+#|    model_or_vendor TEXT NOT NULL,
+#|    symptom TEXT NOT NULL,
+#|    root_cause_or_fix TEXT NOT NULL DEFAULT '',
+#|    occurrence_count INTEGER NOT NULL DEFAULT 1,
+#|    last_seen_at TEXT NOT NULL,
+#|    created_at TEXT NOT NULL,
+#|    updated_at TEXT NOT NULL,
+#|    source_ref TEXT NOT NULL DEFAULT '',
+#|    UNIQUE(bucket, model_or_vendor, symptom)
+#|);
+#|
+#|CREATE TABLE IF NOT EXISTS notifications (
+#|    id INTEGER PRIMARY KEY AUTOINCREMENT,
+#|    dedup_key TEXT NOT NULL UNIQUE,
+#|    channel TEXT NOT NULL,
+#|    priority TEXT NOT NULL,
+#|    title TEXT NOT NULL,
+#|    body_summary TEXT NOT NULL,
+#|    open_message_id TEXT NOT NULL DEFAULT '',
+#|    callback_token TEXT NOT NULL DEFAULT '',
+#|    callback_update_count INTEGER NOT NULL DEFAULT 0,
+#|    callback_expires_at TEXT,
+#|    status TEXT NOT NULL CHECK (status IN ('queued', 'sending', 'sent', 'dry_run', 'failed', 'uncertain_timeout')),
+#|    created_at TEXT NOT NULL,
+#|    updated_at TEXT NOT NULL
+#|);
+#|
+#|CREATE TABLE IF NOT EXISTS runs (
+#|    id INTEGER PRIMARY KEY AUTOINCREMENT,
+#|    task_id TEXT NOT NULL,
+#|    started_at TEXT NOT NULL,
+#|    finished_at TEXT NOT NULL,
+#|    duration_ms INTEGER NOT NULL,
+#|    exit_code INTEGER NOT NULL,
+#|    status TEXT NOT NULL CHECK (status IN ('ok', 'partial', 'fail', 'dry_run', 'skipped')),
+#|    coverage_range TEXT NOT NULL DEFAULT '',
+#|    fetched_count INTEGER NOT NULL DEFAULT 0,
+#|    inserted_count INTEGER NOT NULL DEFAULT 0,
+#|    skipped_count INTEGER NOT NULL DEFAULT 0,
+#|    redacted_count INTEGER NOT NULL DEFAULT 0,
+#|    llm_calls INTEGER NOT NULL DEFAULT 0,
+#|    est_tokens INTEGER NOT NULL DEFAULT 0,
+#|    error_summary TEXT NOT NULL DEFAULT ''
+#|);
+#|
+#|CREATE INDEX IF NOT EXISTS idx_runs_task_started ON runs(task_id, started_at);
+#|
+#|CREATE TABLE IF NOT EXISTS cursors (
+#|    source_key TEXT PRIMARY KEY,
+#|    latest_event_at TEXT NOT NULL DEFAULT '',
+#|    source_updated_at TEXT NOT NULL DEFAULT '',
+#|    last_ok_fetched_at TEXT NOT NULL DEFAULT '',
+#|    last_ok_cursor TEXT NOT NULL DEFAULT '',
+#|    processed_cursor TEXT NOT NULL DEFAULT '',
+#|    writeback_status TEXT NOT NULL DEFAULT 'pending',
+#|    last_err TEXT NOT NULL DEFAULT '',
+#|    consecutive_fails INTEGER NOT NULL DEFAULT 0,
+#|    meta_json TEXT NOT NULL DEFAULT '{}'
+#|);
+#|
+#|CREATE TABLE IF NOT EXISTS invoice_jobs (
+#|    id INTEGER PRIMARY KEY AUTOINCREMENT,
+#|    source_sha256 TEXT NOT NULL,
+#|    item_index INTEGER NOT NULL DEFAULT 0,
+#|    invoice_code TEXT NOT NULL DEFAULT '',
+#|    invoice_number TEXT NOT NULL DEFAULT '',
+#|    invoice_date TEXT NOT NULL DEFAULT '',
+#|    source_msg_id TEXT NOT NULL DEFAULT '',
+#|    file_path TEXT NOT NULL,
+#|    doc_kind TEXT NOT NULL CHECK (doc_kind IN ('xml', 'pdf_text', 'image_ocr', 'receipt_screenshot', 'etc_trans', 'unknown')),
+#|    reimburse_mode TEXT CHECK (reimburse_mode IN ('real', 'offset', 'ignore')),
+#|    expense_type TEXT NOT NULL DEFAULT '',
+#|    expense_content TEXT NOT NULL DEFAULT '',
+#|    payment_method TEXT NOT NULL DEFAULT '',
+#|    target_folder TEXT NOT NULL DEFAULT '',
+#|    buyer_name TEXT NOT NULL DEFAULT '',
+#|    buyer_tax_id TEXT NOT NULL DEFAULT '',
+#|    seller_name TEXT NOT NULL DEFAULT '',
+#|    seller_tax_id TEXT NOT NULL DEFAULT '',
+#|    item_content TEXT NOT NULL DEFAULT '',
+#|    amount_cents INTEGER,
+#|    currency TEXT NOT NULL DEFAULT 'CNY',
+#|    has_invoice INTEGER NOT NULL DEFAULT 1,
+#|    needs_manual_amount INTEGER NOT NULL DEFAULT 0,
+#|    remarks TEXT NOT NULL DEFAULT '',
+#|    batch_id TEXT NOT NULL DEFAULT '',
+#|    etc_group_id TEXT NOT NULL DEFAULT '',
+#|    excel_writeback_status TEXT NOT NULL DEFAULT 'pending' CHECK (excel_writeback_status IN ('pending', 'deferred_locked', 'written', 'backfilled')),
+#|    status TEXT NOT NULL CHECK (status IN ('classified_pending', 'card_sent', 'archived_excel', 'pending_submit', 'submitted', 'approved', 'rejected', 'error', 'ignored')),
+#|    approval_instance_code TEXT NOT NULL DEFAULT '',
+#|    card_message_id TEXT NOT NULL DEFAULT '',
+#|    error_msg TEXT NOT NULL DEFAULT '',
+#|    created_at TEXT NOT NULL,
+#|    updated_at TEXT NOT NULL,
+#|    UNIQUE(source_sha256, item_index)
+#|);
+#|
+#|CREATE UNIQUE INDEX IF NOT EXISTS idx_invoice_dedup
+#|    ON invoice_jobs(invoice_code, invoice_number)
+#|    WHERE invoice_number != '' AND doc_kind != 'etc_trans';
+#|
+#|CREATE TABLE IF NOT EXISTS pending_queue (
+#|    id INTEGER PRIMARY KEY AUTOINCREMENT,
+#|    dedup_key TEXT NOT NULL UNIQUE,
+#|    priority TEXT NOT NULL,
+#|    title TEXT NOT NULL,
+#|    payload_json TEXT NOT NULL,
+#|    available_after TEXT NOT NULL,
+#|    status TEXT NOT NULL CHECK (status IN ('queued', 'flushed', 'cancelled')),
+#|    created_at TEXT NOT NULL,
+#|    updated_at TEXT NOT NULL
+#|);
+
+let SCHEMA_V2_SQL : String =
+#|CREATE TABLE IF NOT EXISTS task_schedule (
+#|    task_id TEXT PRIMARY KEY,
+#|    last_run_at TEXT NOT NULL,
+#|    last_status TEXT NOT NULL,
+#|    last_slot_key TEXT NOT NULL DEFAULT '',
+#|    updated_at TEXT NOT NULL
+#|);
+#|
+#|CREATE TABLE IF NOT EXISTS runtime_kv (
+#|    k TEXT PRIMARY KEY,
+#|    v TEXT NOT NULL,
+#|    updated_at TEXT NOT NULL
+#|);
+#|
+#|CREATE TABLE IF NOT EXISTS llm_call_ledger (
+#|    id INTEGER PRIMARY KEY AUTOINCREMENT,
+#|    called_at TEXT NOT NULL,
+#|    task_id TEXT NOT NULL,
+#|    status TEXT NOT NULL DEFAULT 'reserved'
+#|);
+#|
+#|CREATE INDEX IF NOT EXISTS idx_runs_started_at ON runs(started_at);
+#|CREATE INDEX IF NOT EXISTS idx_llm_call_ledger_called_at ON llm_call_ledger(called_at);
+
+let SCHEMA_V6_SQL : String =
+#|CREATE TABLE IF NOT EXISTS behavior_episodes (
+#|    id INTEGER PRIMARY KEY AUTOINCREMENT,
+#|    item_id INTEGER,
+#|    channel TEXT NOT NULL,
+#|    chat_id TEXT NOT NULL DEFAULT '',
+#|    audience_bucket TEXT NOT NULL CHECK (audience_bucket IN ('internal_team','management','supplier','overseas_client','domestic_client_sales')),
+#|    topic_bucket TEXT NOT NULL DEFAULT '',
+#|    context_summary TEXT NOT NULL,
+#|    ai_draft TEXT NOT NULL DEFAULT '',
+#|    user_action TEXT NOT NULL CHECK (user_action IN ('reply','delegate','defer','reject','ignore')),
+#|    user_reply TEXT NOT NULL DEFAULT '',
+#|    delegate_to TEXT NOT NULL DEFAULT '',
+#|    outcome TEXT NOT NULL DEFAULT 'unknown' CHECK (outcome IN ('resolved','follow_up','unknown')),
+#|    edit_distance_ratio REAL NOT NULL DEFAULT 0.0,
+#|    provenance TEXT NOT NULL DEFAULT 'user_direct' CHECK (provenance = 'user_direct'),
+#|    source_ref TEXT NOT NULL DEFAULT '',
+#|    dedup_key TEXT NOT NULL UNIQUE,
+#|    created_at TEXT NOT NULL,
+#|    updated_at TEXT NOT NULL
+#|);
+#|
+#|CREATE INDEX IF NOT EXISTS idx_behavior_episodes_bucket_created
+#|    ON behavior_episodes(audience_bucket, created_at);
+#|
+#|CREATE TABLE IF NOT EXISTS persona_rules (
+#|    id INTEGER PRIMARY KEY AUTOINCREMENT,
+#|    audience_bucket TEXT NOT NULL CHECK (audience_bucket IN ('all','internal_team','management','supplier','overseas_client','domestic_client_sales')),
+#|    category TEXT NOT NULL CHECK (category IN ('decision','style')),
+#|    rule_text TEXT NOT NULL,
+#|    evidence_count INTEGER NOT NULL DEFAULT 1,
+#|    status TEXT NOT NULL DEFAULT 'candidate' CHECK (status IN ('candidate','confirmed','rejected','disabled')),
+#|    source_note TEXT NOT NULL DEFAULT '',
+#|    created_at TEXT NOT NULL,
+#|    updated_at TEXT NOT NULL,
+#|    UNIQUE(audience_bucket, category, rule_text)
+#|);
+
+let BEHAVIOR_EPISODES_FTS_SQL : String =
+#|CREATE VIRTUAL TABLE IF NOT EXISTS behavior_episodes_fts USING fts5(
+#|    context_summary, user_reply, topic_bucket, delegate_to,
+#|    content='behavior_episodes', content_rowid='id',
+#|    tokenize='trigram'
+#|);
+#|
+#|CREATE TRIGGER IF NOT EXISTS behavior_episodes_ai AFTER INSERT ON behavior_episodes BEGIN
+#|    INSERT INTO behavior_episodes_fts(rowid, context_summary, user_reply, topic_bucket, delegate_to)
+#|    VALUES (new.id, new.context_summary, new.user_reply, new.topic_bucket, new.delegate_to);
+#|END;
+#|
+#|CREATE TRIGGER IF NOT EXISTS behavior_episodes_ad AFTER DELETE ON behavior_episodes BEGIN
+#|    INSERT INTO behavior_episodes_fts(behavior_episodes_fts, rowid, context_summary, user_reply, topic_bucket, delegate_to)
+#|    VALUES ('delete', old.id, old.context_summary, old.user_reply, old.topic_bucket, old.delegate_to);
+#|END;
+#|
+#|CREATE TRIGGER IF NOT EXISTS behavior_episodes_au AFTER UPDATE ON behavior_episodes BEGIN
+#|    INSERT INTO behavior_episodes_fts(behavior_episodes_fts, rowid, context_summary, user_reply, topic_bucket, delegate_to)
+#|    VALUES ('delete', old.id, old.context_summary, old.user_reply, old.topic_bucket, old.delegate_to);
+#|    INSERT INTO behavior_episodes_fts(rowid, context_summary, user_reply, topic_bucket, delegate_to)
+#|    VALUES (new.id, new.context_summary, new.user_reply, new.topic_bucket, new.delegate_to);
+#|END;
+
+let SCHEMA_V7_SQL : String =
+#|CREATE TABLE IF NOT EXISTS voiceprints (
+#|    id INTEGER PRIMARY KEY AUTOINCREMENT,
+#|    display_name TEXT NOT NULL,
+#|    embedding_json TEXT NOT NULL,
+#|    embedding_dim INTEGER NOT NULL DEFAULT 0,
+#|    sample_count INTEGER NOT NULL DEFAULT 1,
+#|    source_record_id INTEGER,
+#|    created_at TEXT NOT NULL,
+#|    updated_at TEXT NOT NULL
+#|);
+#|
+#|CREATE INDEX IF NOT EXISTS idx_voiceprints_name ON voiceprints(display_name);
+#|
+#|CREATE TABLE IF NOT EXISTS voice_records (
+#|    id INTEGER PRIMARY KEY AUTOINCREMENT,
+#|    audio_sha256 TEXT NOT NULL UNIQUE,
+#|    filename TEXT NOT NULL,
+#|    recorded_date TEXT NOT NULL DEFAULT '',
+#|    duration_sec REAL NOT NULL DEFAULT 0,
+#|    channels INTEGER NOT NULL DEFAULT 1,
+#|    engine TEXT NOT NULL DEFAULT 'sense_voice',
+#|    language TEXT NOT NULL DEFAULT 'auto',
+#|    status TEXT NOT NULL DEFAULT 'ok',
+#|    segments_json TEXT NOT NULL DEFAULT '[]',
+#|    transcript_text TEXT NOT NULL DEFAULT '',
+#|    corrected_terms_json TEXT NOT NULL DEFAULT '[]',
+#|    summary_markdown TEXT NOT NULL DEFAULT '',
+#|    created_at TEXT NOT NULL,
+#|    updated_at TEXT NOT NULL
+#|);
+#|
+#|CREATE INDEX IF NOT EXISTS idx_voice_records_created ON voice_records(created_at);
+
+let RUNTIME_INDEXES_SQL : String =
+#|CREATE INDEX IF NOT EXISTS idx_items_status_prio_occ
+#|    ON items(status, priority, occurred_at DESC, id DESC);
+#|CREATE INDEX IF NOT EXISTS idx_items_due_snooze
+#|    ON items(status, snoozed_until) WHERE status='open' AND snoozed_until != '';
+#|CREATE INDEX IF NOT EXISTS idx_promises_status_due
+#|    ON promises(status, due, updated_at DESC);
+#|CREATE INDEX IF NOT EXISTS idx_invoice_jobs_status_id
+#|    ON invoice_jobs(status, id DESC);
+#|CREATE INDEX IF NOT EXISTS idx_notifications_status_id
+#|    ON notifications(status, id DESC);
+#|CREATE INDEX IF NOT EXISTS idx_pending_queue_status_id
+#|    ON pending_queue(status, id DESC);
+#|CREATE INDEX IF NOT EXISTS idx_runs_status_id
+#|    ON runs(status, id DESC);
+#|CREATE INDEX IF NOT EXISTS idx_recurring_count_seen
+#|    ON recurring_issues(occurrence_count, last_seen_at);
+#|CREATE INDEX IF NOT EXISTS idx_events_channel_chat_occ
+#|    ON events(channel, chat_id, occurred_at);
+
+let REBUILD_NOTIFICATIONS : String =
+#|CREATE TABLE notifications_v3_migrating (
+#|id INTEGER PRIMARY KEY AUTOINCREMENT,
+#|dedup_key TEXT NOT NULL UNIQUE,
+#|channel TEXT NOT NULL,
+#|priority TEXT NOT NULL,
+#|title TEXT NOT NULL,
+#|body_summary TEXT NOT NULL,
+#|open_message_id TEXT NOT NULL DEFAULT '',
+#|callback_token TEXT NOT NULL DEFAULT '',
+#|callback_update_count INTEGER NOT NULL DEFAULT 0,
+#|callback_expires_at TEXT,
+#|status TEXT NOT NULL CHECK (status IN ('queued', 'sending', 'sent', 'dry_run', 'failed', 'uncertain_timeout')),
+#|created_at TEXT NOT NULL,
+#|updated_at TEXT NOT NULL
+#|);
+#|INSERT INTO notifications_v3_migrating (
+#|id, dedup_key, channel, priority, title, body_summary,
+#|open_message_id, callback_token, callback_update_count,
+#|callback_expires_at, status, created_at, updated_at
+#|)
+#|SELECT
+#|id, dedup_key, channel, priority, title, body_summary,
+#|open_message_id, callback_token, callback_update_count,
+#|callback_expires_at, status, created_at, updated_at
+#|FROM notifications;
+#|DROP TABLE notifications;
+#|ALTER TABLE notifications_v3_migrating RENAME TO notifications;
+
+let REBUILD_PROMISES : String =
+#|CREATE TABLE promises_v4_migrating (
+#|id INTEGER PRIMARY KEY AUTOINCREMENT,
+#|direction TEXT NOT NULL CHECK (direction IN ('i_owe', 'they_owe', 'outbound', 'inbound')),
+#|status TEXT NOT NULL DEFAULT 'todo' CHECK (status IN ('todo', 'doing', 'overdue', 'open', 'done', 'cancelled')),
+#|text TEXT NOT NULL,
+#|counterpart TEXT NOT NULL DEFAULT '',
+#|owner TEXT NOT NULL DEFAULT '',
+#|due TEXT NOT NULL DEFAULT '',
+#|source_ref TEXT NOT NULL DEFAULT '',
+#|created_at TEXT NOT NULL,
+#|updated_at TEXT NOT NULL
+#|);
+#|INSERT INTO promises_v4_migrating (
+#|id, direction, status, text, counterpart, owner, due, source_ref, created_at, updated_at
+#|)
+#|SELECT
+#|id, direction, status, text, counterpart, owner, due, source_ref, created_at, updated_at
+#|FROM promises;
+#|DROP TABLE promises;
+#|ALTER TABLE promises_v4_migrating RENAME TO promises;
+
+fn table_columns(db : SqliteDb, name : String) -> Result[Array[String], CoreError] {
+  query(db, "SELECT name FROM pragma_table_info(?) ORDER BY cid", [Txt(name)], read_string)
+}
+
+fn upgrade_check(db : SqliteDb, name : String, cols : String, ddl : String) -> Result[Unit, CoreError] {
+  if table_columns(db, name)?.join(",") != cols {
+    return Err(Db("unexpected legacy columns in " + name))
+  }
+  let indexes = query(db, "SELECT sql FROM sqlite_master WHERE tbl_name=? AND type='index' AND sql IS NOT NULL", [Txt(name)], read_string)?
+  sqlite_exec(db, ddl)?
+  for sql in indexes { sqlite_exec(db, sql)? }
+  Ok(())
+}
+
+fn ensure_columns(db : SqliteDb, name : String, cols : Array[String]) -> Result[Unit, CoreError] {
+  let existing = table_columns(db, name)?
+  for col in cols {
+    if !existing.contains(col) {
+      let spec = if col == "is_self" { " INTEGER NOT NULL DEFAULT 0" } else { " TEXT NOT NULL DEFAULT ''" }
+      sqlite_exec(db, "ALTER TABLE " + name + " ADD COLUMN " + col + spec)?
+    }
+  }
+  Ok(())
+}
+
+let BACKFILL_LEDGER : String =
+#|WITH RECURSIVE groups_by_day AS (
+#|  SELECT substr(started_at,1,10) AS day, task_id, sum(llm_calls) AS calls
+#|  FROM runs WHERE llm_calls>0 AND length(started_at)>=10 GROUP BY day, task_id
+#|), deficit(day, task_id, n) AS (
+#|  SELECT day, task_id, min(100000,calls-(SELECT count(*) FROM llm_call_ledger l
+#|    WHERE substr(l.called_at,1,10)=g.day AND l.task_id=g.task_id))
+#|  FROM groups_by_day g
+#|  UNION ALL SELECT day, task_id, n-1 FROM deficit WHERE n>1
+#|)
+#|INSERT INTO llm_call_ledger(called_at,task_id,status)
+#|SELECT day||'T00:00:00Z',task_id,'backfilled_v3' FROM deficit WHERE n>0;
+#|INSERT INTO runtime_kv(k,v,updated_at) VALUES('llm_ledger_v3_backfilled','1',strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+#|ON CONFLICT(k) DO UPDATE SET v='1',updated_at=excluded.updated_at;
+
+fn migrate_store(db : SqliteDb) -> Result[Unit, CoreError] {
+  // This read must follow BEGIN IMMEDIATE, including when another opener won the race.
+  let v = sqlite_query_int64(db, "PRAGMA user_version")?
+  if v > SCHEMA_VERSION { return Err(Db("unsupported newer schema")) }
+  if v < 1L { sqlite_exec(db, SCHEMA_SQL)? }
+  if v < 2L { sqlite_exec(db, SCHEMA_V2_SQL)? }
+  if v < 3L {
+    let ddl = sqlite_query_text(db, "SELECT sql FROM sqlite_master WHERE name='notifications'")?
+    if !ddl.contains("'uncertain_timeout'") {
+      upgrade_check(db, "notifications", "id,dedup_key,channel,priority,title,body_summary,open_message_id,callback_token,callback_update_count,callback_expires_at,status,created_at,updated_at", REBUILD_NOTIFICATIONS)?
+    }
+    if sqlite_query_text(db, "SELECT v FROM runtime_kv WHERE k='llm_ledger_v3_backfilled'")? != "1" {
+      sqlite_exec(db, BACKFILL_LEDGER)?
+    }
+  }
+  if v < 4L {
+    let ddl = sqlite_query_text(db, "SELECT sql FROM sqlite_master WHERE name='promises'")?
+    if !ddl.contains("'i_owe'") || !ddl.contains("'todo'") {
+      upgrade_check(db, "promises", "id,direction,status,text,counterpart,owner,due,source_ref,created_at,updated_at", REBUILD_PROMISES)?
+    }
+    ensure_columns(db, "items", ["entity","action_needed","owner","due"])?
+    ensure_columns(db, "recurring_issues", ["source_ref"])?
+  }
+  if v < 5L {
+    ensure_columns(db, "items", ["resolution_note","snoozed_until"])?
+    ensure_columns(db, "promises", ["resolution_note"])?
+  }
+  if v < 6L {
+    ensure_columns(db, "events", ["is_self"])?
+    sqlite_exec(db, SCHEMA_V6_SQL)?
+  }
+  if v < 7L { sqlite_exec(db, SCHEMA_V7_SQL)? }
+  if v < 8L {
+    drop_fts(db, "behavior_episodes")?
+    let cols = table_columns(db, "behavior_episodes")?
+    for suffix in ["_action", "_reply"] {
+      let target = "user" + suffix
+      if !cols.contains(target) {
+        let old : Array[String] = []
+        for name in cols { if name.ends_with(suffix) { old.push(name) } }
+        if old.length() != 1 { return Err(Db("ambiguous legacy column for " + target)) }
+        let quoted = "\"" + old[0].replace("\"", "\"\"") + "\""
+        sqlite_exec(db, "ALTER TABLE behavior_episodes RENAME COLUMN " + quoted + " TO " + target)?
+      }
+    }
+    sqlite_exec(db, BEHAVIOR_EPISODES_FTS_SQL)?
+    sqlite_exec(db, "INSERT INTO behavior_episodes_fts(behavior_episodes_fts) VALUES('rebuild'); PRAGMA user_version=8;")?
+  }
+  sqlite_exec(db, RUNTIME_INDEXES_SQL)
+}
+
+fn drop_fts(db : SqliteDb, table : String) -> Result[Unit, CoreError] {
+  for suffix in ["_ai","_ad","_au"] { sqlite_exec(db, "DROP TRIGGER IF EXISTS " + table + suffix)? }
+  sqlite_exec(db, "DROP TABLE IF EXISTS " + table + "_fts")
+}
+
+fn check_fts(db : SqliteDb, table : String) -> Result[Unit, CoreError] {
+  let fts = table + "_fts"
+  // rank=1 compares the index to its external content, including equal-size drift.
+  sqlite_exec(db, "INSERT INTO " + fts + "(" + fts + ",rank) VALUES('integrity-check',1)")
+}
+
+fn rebuild_one(db : SqliteDb, table : String) -> Result[Unit, CoreError] {
+  drop_fts(db, table)?
+  sqlite_exec(db, if table == "events" { SCHEMA_SQL } else { BEHAVIOR_EPISODES_FTS_SQL })?
+  let fts = table + "_fts"
+  sqlite_exec(db, "INSERT INTO " + fts + "(" + fts + ") VALUES('rebuild')")?
+  check_fts(db, table)
+}
+
+fn verify_store_fts(db : SqliteDb) -> Result[Unit, CoreError] {
+  for table in ["events", "behavior_episodes"] {
+    let spec = sqlite_query_text(db, "SELECT lower(sql) FROM sqlite_master WHERE name='" + table + "_fts'")?
+    let triggers = sqlite_query_int64(db, "SELECT count(*) FROM sqlite_master WHERE type='trigger' AND tbl_name='" + table + "' AND name IN ('" + table + "_ai','" + table + "_ad','" + table + "_au') AND sql LIKE '%" + table + "_fts%'")?
+    if !spec.contains("trigram") || triggers != 3L || check_fts(db, table).is_err() {
+      rebuild_one(db, table)?
+    }
+  }
+  Ok(())
+}
+
+pub fn rebuild_fts(store : Store) -> Result[Unit, CoreError] {
+  write_store(store, fn(db : SqliteDb) -> Result[Unit, CoreError] {
+    rebuild_one(db, "events")?
+    rebuild_one(db, "behavior_episodes")
+  })
+}
+
+pub fn check_integrity(store : Store) -> Result[IntegrityReport, CoreError] {
+  write_store(store, fn(db : SqliteDb) -> Result[IntegrityReport, CoreError] {
+    let n = sqlite_query_int64(db, "SELECT count(*) FROM events")?
+    let m = sqlite_query_int64(db, "SELECT count(*) FROM events_fts_docsize")?
+    Ok(IntegrityReport::{
+      sqlite_integrity_ok: sqlite_query_text(db, "PRAGMA integrity_check")? == "ok",
+      fts_integrity_ok: check_fts(db,"events").is_ok() && check_fts(db,"behavior_episodes").is_ok(),
+      events_count: n, fts_docsize_count: m, counts_match: n == m,
+    })
+  })
+}

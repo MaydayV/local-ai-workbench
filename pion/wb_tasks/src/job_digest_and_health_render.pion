@@ -1,0 +1,1375 @@
+///| Wave 3C (`tasks/src/job_digest_and_health.rs`): Daily / Weekly / Monthly Markdown rendering,
+///| 3000-byte DM summary truncation preserving mandatory health status footer, Feishu Card 2.0
+///| builders, R8-gated Weekly/Monthly AI synthesis, symlink-refusing `0600` local archival, and
+///| daily event/backup/log retention rotation.
+
+import "fmt"
+import "fs"
+import "json"
+import "wb_core"
+
+struct JdhReportSynthesisOutput {
+  headline : String
+  executive_summary : String
+  key_highlights : Array[String]
+  risks_and_followups : Array[String]
+  next_actions : Array[String]
+}
+
+struct JdhReportGenOutcome {
+  filename : String
+  redacted_count : Int
+  llm_calls : Int
+  est_tokens : Int
+  degraded : Bool
+  degraded_reason : Option[String]
+}
+
+fn jdh_truncate_utf8(s : String, max_bytes : Int) -> String {
+  let (clipped, _) = wb_core::truncate_utf8_bytes(s, max_bytes)
+  clipped
+}
+
+fn jdh_write_private_report_md(
+  w : World,
+  assistant_home : String,
+  subdir : String,
+  filename : String,
+  content : String,
+) -> Result[Unit, wb_core::CoreError] {
+  let dir = wb_core::path_join(assistant_home, subdir)
+  if fs::try_lstat(w, dir) is Ok(Some(meta)) {
+    match meta.kind {
+      fs::FileKind::Symlink => return Err(wb_core::InvalidInput("refusing symlink report dir: " + dir))
+      fs::FileKind::Dir => ()
+      _ => return Err(wb_core::InvalidInput("report path is not a directory: " + dir))
+    }
+  } else {
+    wb_core::ensure_private_dir(w, dir)?
+  }
+  let target = wb_core::path_join(dir, filename)
+  if fs::try_lstat(w, target) is Ok(Some(meta)) {
+    if meta.kind == fs::FileKind::Symlink {
+      return Err(wb_core::InvalidInput("refusing symlink report file: " + target))
+    }
+  }
+  let _ = wb_core::atomic_write_private_str(w, target, content, 384)?
+  Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Daily Digest Markdown & DM Summary Rendering
+// ---------------------------------------------------------------------------
+
+fn jdh_format_no_due_footer(no_due_task_count : Int) -> Option[String] {
+  if no_due_task_count <= 0 {
+    None
+  } else {
+    Some("> 📌 另有 " + no_due_task_count.to_string() + " 条飞书无截止日历史任务，已在「待办事项」中归档查看。\n")
+  }
+}
+
+fn jdh_write_digest_entries(
+  out : StringBuilder,
+  entries : Array[DigestEntry],
+  config : wb_core::Config,
+  entities : Option[json::JsonValue],
+  g5_chats : Array[String],
+) -> Unit {
+  for e in entries {
+    // R19 defense-in-depth: scrub any G5 source_ref or marker from LLM reduce output.
+    if is_g5_source_ref(e.source_ref, g5_chats) ||
+      wb_core::ascii_lower(e.title).contains("g5_invoice") ||
+      wb_core::ascii_lower(e.detail).contains("g5_invoice") {
+      continue
+    }
+    let src = humanize_digest_source_ref_with_entities(config, entities, e.source_ref)
+    let detail = ctx_trim(e.detail)
+    let title = ctx_trim(e.title)
+    let suffix = if src.length() == 0 { "" } else { "（" + src + "）" }
+    if detail.length() == 0 {
+      out.write_string("- **" + title + "**" + suffix + "\n")
+    } else {
+      out.write_string("- **" + title + "**：" + detail + suffix + "\n")
+    }
+  }
+}
+
+fn jdh_non_g5_entry_count(entries : Array[DigestEntry], g5_chats : Array[String]) -> Int {
+  let mut n = 0
+  for e in entries {
+    if !is_g5_source_ref(e.source_ref, g5_chats) &&
+      !wb_core::ascii_lower(e.title).contains("g5_invoice") &&
+      !wb_core::ascii_lower(e.detail).contains("g5_invoice") {
+      n += 1
+    }
+  }
+  n
+}
+
+fn jdh_degraded_event_recency_key(ev : wb_core::EventRow) -> (Int64, Int64) {
+  let ts_ms = match parse_ts(ev.occurred_at) {
+    Some(ts) => ts.as_millisecond()
+    None => 0L
+  }
+  (ts_ms, ev.id)
+}
+
+fn jdh_recency_ge(a : (Int64, Int64), b : (Int64, Int64)) -> Bool {
+  a.0 > b.0 || (a.0 == b.0 && a.1 >= b.1)
+}
+
+fn jdh_format_degraded_event_line(
+  config : wb_core::Config,
+  entities : Option[json::JsonValue],
+  ev : wb_core::EventRow,
+) -> String {
+  let cid_trim = ctx_trim(ev.chat_id)
+  let raw_source = if cid_trim.length() > 0 { ev.channel + ":" + cid_trim } else { ev.source_ref }
+  let humanized = humanize_digest_source_ref_with_entities(config, entities, raw_source)
+  let src_label = if humanized.length() == 0 {
+    humanize_digest_source_ref_with_entities(config, entities, ev.chat_id)
+  } else {
+    humanized
+  }
+  let sender_label = jdh_humanize_degraded_sender(ev.sender)
+  let clean_body = pla_split_whitespace(ev.body).join(" ")
+  let line = if src_label.length() == 0 {
+    "- [" + ev.channel + "] " + sender_label + ": " + clean_body
+  } else {
+    "- [" + ev.channel + "][" + src_label + "] " + sender_label + ": " + clean_body
+  }
+  wb_core::redact(line).text
+}
+
+fn jdh_format_degraded_markdown(
+  config : wb_core::Config,
+  entities : Option[json::JsonValue],
+  date_str : String,
+  events : Array[wb_core::EventRow],
+  g5_chats : Array[String],
+  calendar_agenda : Array[String],
+  conflicts : Array[String],
+  health_warnings : Array[String],
+  no_due_task_count : Int,
+  degraded_reason : Option[String],
+) -> String {
+  let banner = match degraded_reason {
+    Some(raw_r) => {
+      let r = ctx_trim(raw_r)
+      if r.length() > 0 {
+        "> " + DEGRADED_MARKER + "：" + wb_core::redact(r).text + "\n\n"
+      } else {
+        "> " + DEGRADED_MARKER + "\n\n"
+      }
+    }
+    None => "> " + DEGRADED_MARKER + "\n\n"
+  }
+
+  let out = StringBuilder()
+  out.write_string("# 每日晨报 (" + date_str + ")\n\n" + banner)
+  if calendar_agenda.length() > 0 {
+    out.write_string("## 📅 今日日程\n")
+    for item in calendar_agenda {
+      out.write_string("- " + wb_core::redact(item).text + "\n")
+    }
+    out.write_string("\n")
+  }
+  if conflicts.length() > 0 {
+    out.write_string("## ⚠️ 日程冲突\n")
+    for c in conflicts {
+      out.write_string("- " + wb_core::redact(c).text + "\n")
+    }
+    out.write_string("\n")
+  }
+  if health_warnings.length() > 0 {
+    out.write_string("## 系统健康提醒\n")
+    for w_msg in health_warnings {
+      out.write_string("- " + wb_core::redact(w_msg).text + "\n")
+    }
+    out.write_string("\n")
+  }
+  out.write_string("## 原始事件摘要（已脱敏）\n")
+
+  let human_events : Array[wb_core::EventRow] = []
+  let local_git_latest : Map[String, wb_core::EventRow] = Map::new()
+  for ev in events {
+    if ev.channel == "feishu_calendar" || is_g5_invoice_event(ev, g5_chats) || ctx_trim(ev.body).length() == 0 {
+      continue
+    }
+    if ev.channel == "local_git" {
+      let key = ev.chat_id + "\x00" + ev.sender
+      match local_git_latest.get(key) {
+        Some(prev) => {
+          if !jdh_recency_ge(jdh_degraded_event_recency_key(prev), jdh_degraded_event_recency_key(ev)) {
+            local_git_latest.set(key, ev)
+          }
+        }
+        None => local_git_latest.set(key, ev)
+      }
+    } else {
+      human_events.push(ev)
+    }
+  }
+
+  let human_take = if human_events.length() < JDH_MAX_DEGRADED_HUMAN_EVENTS {
+    human_events.length()
+  } else {
+    JDH_MAX_DEGRADED_HUMAN_EVENTS
+  }
+  for i in 0..human_take {
+    out.write_string(jdh_format_degraded_event_line(config, entities, human_events[i]) + "\n")
+  }
+
+  let dedup_git : Array[wb_core::EventRow] = []
+  for k in fmt::sorted_keys(local_git_latest) {
+    if local_git_latest.get(k) is Some(ev) {
+      dedup_git.push(ev)
+    }
+  }
+  // Sort descending by recency key `(ts_ms, ev.id)`.
+  let gn = dedup_git.length()
+  for i in 1..gn {
+    let key_ev = dedup_git[i]
+    let rk = jdh_degraded_event_recency_key(key_ev)
+    let mut j = i - 1
+    while j >= 0 {
+      let cur_rk = jdh_degraded_event_recency_key(dedup_git[j])
+      let cur_less = cur_rk.0 < rk.0 || (cur_rk.0 == rk.0 && cur_rk.1 < rk.1)
+      if cur_less {
+        dedup_git[j + 1] = dedup_git[j]
+        j -= 1
+      } else {
+        break
+      }
+    }
+    dedup_git[j + 1] = key_ev
+  }
+
+  let git_take = if dedup_git.length() < JDH_MAX_DEGRADED_LOCAL_GIT_EVENTS {
+    dedup_git.length()
+  } else {
+    JDH_MAX_DEGRADED_LOCAL_GIT_EVENTS
+  }
+  let omitted_git = dedup_git.length() - git_take
+  for i in 0..git_take {
+    out.write_string(jdh_format_degraded_event_line(config, entities, dedup_git[i]) + "\n")
+  }
+  if omitted_git > 0 {
+    out.write_string("- … 其余 " + omitted_git.to_string() + " 条本地仓库状态已省略\n")
+  }
+
+  if jdh_format_no_due_footer(no_due_task_count) is Some(footer) {
+    out.write_string("\n")
+    out.write_string(footer)
+  }
+  wb_core::redact(jdh_normalize_dimension_asterisks(out.to_string())).text
+}
+
+fn jdh_format_llm_markdown(
+  w : World,
+  ctx : TaskContext,
+  date_str : String,
+  final_out : DigestFinalOutput,
+  authoritative_agenda : Array[String],
+  authoritative_conflicts : Array[String],
+  active_promises : Array[wb_core::PromiseRow],
+  no_due_task_count : Int,
+  g5_chats : Array[String],
+) -> String {
+  let entities = load_entities_json(w, ctx.assistant_home)
+  let headline = if ctx_trim(final_out.headline).length() == 0 {
+    "每日晨报 " + date_str
+  } else {
+    final_out.headline
+  }
+  let out = StringBuilder()
+  out.write_string("# 每日晨报 (" + date_str + ")\n\n**" + headline + "**\n\n")
+  if jdh_non_g5_entry_count(final_out.p0_actions, g5_chats) > 0 {
+    out.write_string("## 🔴 今日急办与拍板\n")
+    jdh_write_digest_entries(out, final_out.p0_actions, ctx.config, entities, g5_chats)
+    out.write_string("\n")
+  }
+
+  let has_categorized = jdh_non_g5_entry_count(final_out.rd_product, g5_chats) > 0 ||
+    jdh_non_g5_entry_count(final_out.supply_chain, g5_chats) > 0 ||
+    jdh_non_g5_entry_count(final_out.clients_sales, g5_chats) > 0 ||
+    jdh_non_g5_entry_count(final_out.management_ops, g5_chats) > 0
+  if has_categorized {
+    out.write_string("## 📂 进展与跟进\n")
+    let sections : Array[(String, Array[DigestEntry])] = [
+      ("产品研发", final_out.rd_product),
+      ("供应链采购", final_out.supply_chain),
+      ("客户与商务", final_out.clients_sales),
+      ("内部管理", final_out.management_ops),
+      ("其他跟进", final_out.p1_followup),
+    ]
+    for sec in sections {
+      let (label, entries) = sec
+      if jdh_non_g5_entry_count(entries, g5_chats) > 0 {
+        out.write_string("### " + label + "\n")
+        jdh_write_digest_entries(out, entries, ctx.config, entities, g5_chats)
+        out.write_string("\n")
+      }
+    }
+  } else if jdh_non_g5_entry_count(final_out.p1_followup, g5_chats) > 0 {
+    out.write_string("## P1 跟进事项\n")
+    jdh_write_digest_entries(out, final_out.p1_followup, ctx.config, entities, g5_chats)
+    out.write_string("\n")
+  }
+
+  let i_owe : Array[wb_core::PromiseRow] = []
+  let they_owe : Array[wb_core::PromiseRow] = []
+  for p in active_promises {
+    if is_g5_invoice_promise(p, g5_chats) {
+      continue
+    }
+    if (p.direction == "i_owe" || p.direction == "outbound") && i_owe.length() < 5 {
+      i_owe.push(p)
+    } else if (p.direction == "they_owe" || p.direction == "inbound") && they_owe.length() < 5 {
+      they_owe.push(p)
+    }
+  }
+  if i_owe.length() > 0 || they_owe.length() > 0 {
+    out.write_string("## 🤝 承诺雷达\n")
+    let prom_groups : Array[(String, Array[wb_core::PromiseRow])] = [
+      ("我欠别人", i_owe),
+      ("别人欠我", they_owe),
+    ]
+    for pg in prom_groups {
+      let (sub_label, rows) = pg
+      if rows.length() == 0 {
+        continue
+      }
+      out.write_string("### " + sub_label + "\n")
+      for p in rows {
+        let due = ctx_trim(p.due)
+        let cp = ctx_trim(p.counterpart)
+        let text = ctx_trim(p.text)
+        let src = humanize_digest_source_ref_with_entities(ctx.config, entities, p.source_ref)
+        let mut line = "- "
+        if due.length() > 0 {
+          line = line + "[截止: " + due + "] "
+        }
+        if cp.length() > 0 {
+          line = line + cp + "："
+        }
+        line = line + text
+        if src.length() > 0 {
+          line = line + "（" + src + "）"
+        }
+        out.write_string(line + "\n")
+      }
+      out.write_string("\n")
+    }
+  }
+
+  let agenda_lines = if final_out.calendar_agenda.length() > 0 {
+    final_out.calendar_agenda
+  } else {
+    authoritative_agenda
+  }
+  if agenda_lines.length() > 0 {
+    out.write_string("## 📅 今日日程\n")
+    for item in agenda_lines {
+      out.write_string("- " + item + "\n")
+    }
+    out.write_string("\n")
+  }
+
+  let conflict_lines = if final_out.calendar_conflicts.length() > 0 {
+    final_out.calendar_conflicts
+  } else {
+    authoritative_conflicts
+  }
+  if conflict_lines.length() > 0 {
+    out.write_string("## ⚠️ 日程冲突\n")
+    for c in conflict_lines {
+      out.write_string("- " + c + "\n")
+    }
+    out.write_string("\n")
+  }
+
+  if final_out.health_notes.length() > 0 {
+    out.write_string("## 系统自检\n")
+    for h in final_out.health_notes {
+      out.write_string("- " + h + "\n")
+    }
+    out.write_string("\n")
+  }
+  if jdh_format_no_due_footer(no_due_task_count) is Some(footer) {
+    out.write_string(footer)
+  }
+  wb_core::redact(jdh_normalize_dimension_asterisks(out.to_string())).text
+}
+
+fn jdh_format_digest_dm_summary(
+  redacted_md : String,
+  daily_filename : String,
+  events_count : Int,
+  health_warnings : Array[String],
+) -> String {
+  let health_line = if health_warnings.length() == 0 {
+    "系统健康: 正常（0 项告警，覆盖 " + events_count.to_string() + " 条事件）"
+  } else {
+    let take_n = if health_warnings.length() < 5 { health_warnings.length() } else { 5 }
+    let shown : Array[String] = []
+    for i in 0..take_n {
+      shown.push(wb_core::redact(health_warnings[i]).text)
+    }
+    "系统健康: 异常（" + health_warnings.length().to_string() + " 项告警：" + shown.join("；") + "）"
+  }
+  let footer = wb_core::redact("\n\n---\n" + health_line).text
+  let body = ctx_trim(redacted_md)
+
+  let combined = if body.length() + footer.length() <= JDH_MAX_DIGEST_DM_BYTES {
+    body + footer
+  } else {
+    let ellipsis = "\n…（完整内容见 daily/" + daily_filename + "）"
+    let overhead = ellipsis.length() + footer.length()
+    let body_budget = if JDH_MAX_DIGEST_DM_BYTES > overhead { JDH_MAX_DIGEST_DM_BYTES - overhead } else { 0 }
+    let mut clipped = jdh_truncate_utf8(body, body_budget)
+    let last_nl = pla_rfind(clipped, "\n")
+    if last_nl >= 0 && last_nl > body_budget / 2 {
+      clipped = clipped.slice(0, last_nl)
+    }
+    while true {
+      let nl = pla_rfind(clipped, "\n")
+      if nl < 0 {
+        break
+      }
+      let head = clipped.slice(0, nl)
+      let tail = ctx_trim(clipped.slice(nl + 1, clipped.length()))
+      if tail.length() == 0 || tail.starts_with("## ") || tail.starts_with("### ") || tail == "---" {
+        clipped = head
+      } else {
+        break
+      }
+    }
+    clipped + ellipsis + footer
+  }
+
+  let final_red = wb_core::redact(combined).text
+  if final_red.length() <= JDH_MAX_DIGEST_DM_BYTES {
+    final_red
+  } else {
+    let safe_footer = jdh_truncate_utf8(footer, JDH_MAX_DIGEST_DM_BYTES / 3)
+    let body_cap = if JDH_MAX_DIGEST_DM_BYTES > safe_footer.length() {
+      JDH_MAX_DIGEST_DM_BYTES - safe_footer.length()
+    } else {
+      0
+    }
+    jdh_truncate_utf8(final_red, body_cap) + safe_footer
+  }
+}
+
+fn jdh_build_daily_digest_card(
+  date_str : String,
+  events_count : Int,
+  dm_body : String,
+  health_warnings : Array[String],
+) -> json::JsonValue {
+  let template = if health_warnings.length() == 0 { "blue" } else { "orange" }
+  let subtitle = if health_warnings.length() == 0 {
+    "覆盖 " + events_count.to_string() + " 条事件 · 系统健康正常"
+  } else {
+    "覆盖 " + events_count.to_string() + " 条事件 · " + health_warnings.length().to_string() + " 项健康告警"
+  }
+  json::JObj([
+    json::field("schema", json::JStr("2.0")),
+    json::field("config", json::JObj([json::field("update_multi", json::JBool(true))])),
+    json::field("header", json::JObj([
+      json::field("template", json::JStr(template)),
+      json::field("title", json::JObj([
+        json::field("tag", json::JStr("plain_text")),
+        json::field("content", json::JStr("☀️ 每日晨报 · " + date_str)),
+      ])),
+      json::field("subtitle", json::JObj([
+        json::field("tag", json::JStr("plain_text")),
+        json::field("content", json::JStr(subtitle)),
+      ])),
+    ])),
+    json::field("body", json::JObj([
+      json::field("direction", json::JStr("vertical")),
+      json::field("vertical_spacing", json::JStr("8px")),
+      json::field("elements", json::JArr([
+        json::JObj([json::field("tag", json::JStr("markdown")), json::field("content", json::JStr(dm_body))]),
+        json::JObj([json::field("tag", json::JStr("hr"))]),
+        json::JObj([
+          json::field("tag", json::JStr("markdown")),
+          json::field("text_size", json::JStr("notation")),
+          json::field("content", json::JStr("<font color='grey'>可在 Mac 顶部菜单栏「AI助理」逐条勾选处理待办</font>")),
+        ]),
+      ])),
+    ])),
+  ])
+}
+
+// ---------------------------------------------------------------------------
+// Weekly & Monthly Reports, Synthesis & Retention Rotation
+// ---------------------------------------------------------------------------
+
+fn jdh_de_syn_str(v : json::JsonValue, key : String) -> Result[String, String] {
+  match pla_get(v, key) {
+    None => Ok("")
+    Some(json::JStr(s)) => Ok(s)
+    Some(_) => Err("invalid string field `" + key + "`")
+  }
+}
+
+fn jdh_de_syn_arr(v : json::JsonValue, key : String) -> Result[Array[String], String] {
+  let out : Array[String] = []
+  match pla_get(v, key) {
+    None => Ok(out)
+    Some(json::JArr(items)) => {
+      for it in items {
+        match it {
+          json::JStr(s) => out.push(s)
+          _ => return Err("invalid string array element in `" + key + "`")
+        }
+      }
+      Ok(out)
+    }
+    Some(_) => Err("invalid array field `" + key + "`")
+  }
+}
+
+fn jdh_report_synthesis_from_json(v : json::JsonValue) -> Result[JdhReportSynthesisOutput, String] {
+  if !pla_is_object(v) {
+    return Err("expected JSON object for ReportSynthesisOutput")
+  }
+  Ok(JdhReportSynthesisOutput::{
+    headline: jdh_de_syn_str(v, "headline")?,
+    executive_summary: jdh_de_syn_str(v, "executive_summary")?,
+    key_highlights: jdh_de_syn_arr(v, "key_highlights")?,
+    risks_and_followups: jdh_de_syn_arr(v, "risks_and_followups")?,
+    next_actions: jdh_de_syn_arr(v, "next_actions")?,
+  })
+}
+
+fn jdh_format_synthesis_markdown(out : JdhReportSynthesisOutput) -> Option[String] {
+  let headline = ctx_trim(out.headline)
+  let exec = ctx_trim(out.executive_summary)
+  let highlights : Array[String] = []
+  for s in out.key_highlights {
+    let t = ctx_trim(s)
+    if t.length() > 0 {
+      highlights.push(t)
+    }
+  }
+  let risks : Array[String] = []
+  for s in out.risks_and_followups {
+    let t = ctx_trim(s)
+    if t.length() > 0 {
+      risks.push(t)
+    }
+  }
+  let actions : Array[String] = []
+  for s in out.next_actions {
+    let t = ctx_trim(s)
+    if t.length() > 0 {
+      actions.push(t)
+    }
+  }
+  if headline.length() == 0 && exec.length() == 0 && highlights.length() == 0 && risks.length() == 0 && actions.length() == 0 {
+    return None
+  }
+  let md = StringBuilder()
+  md.write_string("## AI 综合摘要\n")
+  if headline.length() > 0 {
+    md.write_string("**" + headline + "**\n\n")
+  }
+  if exec.length() > 0 {
+    md.write_string(exec + "\n\n")
+  }
+  if highlights.length() > 0 {
+    md.write_string("### 关键进展\n")
+    let lim = if highlights.length() < 8 { highlights.length() } else { 8 }
+    for i in 0..lim {
+      md.write_string("- " + highlights[i] + "\n")
+    }
+    md.write_string("\n")
+  }
+  if risks.length() > 0 {
+    md.write_string("### 风险与跟进\n")
+    let lim = if risks.length() < 8 { risks.length() } else { 8 }
+    for i in 0..lim {
+      md.write_string("- " + risks[i] + "\n")
+    }
+    md.write_string("\n")
+  }
+  if actions.length() > 0 {
+    md.write_string("### 建议下一步\n")
+    let lim = if actions.length() < 8 { actions.length() } else { 8 }
+    for i in 0..lim {
+      md.write_string("- " + actions[i] + "\n")
+    }
+    md.write_string("\n")
+  }
+  Some(md.to_string())
+}
+
+fn jdh_synthesize_report_summary(
+  w : World,
+  ctx : TaskContext,
+  report_kind : String,
+  raw_md : String,
+  effective_dry : Bool,
+) -> (Option[String], Int, Int, Int, Bool, Option[String]) {
+  if effective_dry {
+    return (None, 0, 0, 0, false, None)
+  }
+  let llm = match ctx.llm {
+    Some(c) => c
+    None => return (None, 0, 0, 0, true, Some("未配置模型 API Key 或模型客户端未初始化"))
+  }
+  let input_red = wb_core::redact(jdh_truncate_utf8(raw_md, 16000))
+  let sys_prompt = "你是个人工作助理，请根据输入的" + report_kind +
+    "数据生成简洁、客观的中文综合摘要，覆盖未闭环/已闭环事项、承诺、高频复发问题与行为分身指标。严格返回 JSON：" +
+    "{\"headline\":\"...\",\"executive_summary\":\"...\",\"key_highlights\":[\"...\"],\"risks_and_followups\":[\"...\"],\"next_actions\":[\"...\"]}。"
+  let msgs = [
+    wb_core::chat_system(sys_prompt),
+    wb_core::chat_user_untrusted(input_red.text),
+  ]
+  let model = ctx.config.model_for_task("job_digest_and_health")
+  match wb_core::llm_chat_with_store_quota(w, ctx.store, llm, "job_digest_and_health", Some(model), msgs) {
+    Ok(comp) => {
+      match jdh_report_synthesis_from_json(comp.parsed) {
+        Ok(parsed) => {
+          let rendered = jdh_format_synthesis_markdown(parsed)
+          let degraded = rendered.is_none()
+          let reason : Option[String] = if degraded { Some("模型返回格式不符合结构化要求") } else { None }
+          (
+            rendered,
+            comp.attempts,
+            comp.est_tokens,
+            input_red.total_replacements + comp.redacted_count,
+            degraded,
+            reason,
+          )
+        }
+        Err(_) => (
+          None,
+          comp.attempts,
+          comp.est_tokens,
+          input_red.total_replacements + comp.redacted_count,
+          true,
+          Some("模型返回格式不符合结构化要求"),
+        )
+      }
+    }
+    Err(f) => (
+      None,
+      f.attempts,
+      0,
+      input_red.total_replacements,
+      true,
+      Some(jdh_summarize_llm_failure_reason(wb_core::core_error_message(f.error), ctx.config.llm.base_url)),
+    )
+  }
+}
+
+fn jdh_build_report_summary_card(
+  template : String,
+  title : String,
+  subtitle : String,
+  summary_md : String,
+  rel_path : String,
+  degraded : Bool,
+) -> json::JsonValue {
+  let body_raw = wb_core::redact(ctx_trim(summary_md)).text
+  let body_clipped = if body_raw.length() > 2600 {
+    jdh_truncate_utf8(body_raw, 2500) + "\n…（完整内容见 `" + rel_path + "`）"
+  } else {
+    body_raw
+  }
+  let footer = if degraded {
+    "<font color='grey'>本地路径：`" + rel_path + "` · AI 服务不可用（脚本兜底模式）</font>"
+  } else {
+    "<font color='grey'>本地路径：`" + rel_path + "`</font>"
+  }
+  json::JObj([
+    json::field("schema", json::JStr("2.0")),
+    json::field("config", json::JObj([json::field("update_multi", json::JBool(true))])),
+    json::field("header", json::JObj([
+      json::field("template", json::JStr(template)),
+      json::field("title", json::JObj([
+        json::field("tag", json::JStr("plain_text")),
+        json::field("content", json::JStr(title)),
+      ])),
+      json::field("subtitle", json::JObj([
+        json::field("tag", json::JStr("plain_text")),
+        json::field("content", json::JStr(subtitle)),
+      ])),
+    ])),
+    json::field("body", json::JObj([
+      json::field("direction", json::JStr("vertical")),
+      json::field("vertical_spacing", json::JStr("8px")),
+      json::field("elements", json::JArr([
+        json::JObj([json::field("tag", json::JStr("markdown")), json::field("content", json::JStr(body_clipped))]),
+        json::JObj([json::field("tag", json::JStr("hr"))]),
+        json::JObj([
+          json::field("tag", json::JStr("markdown")),
+          json::field("text_size", json::JStr("notation")),
+          json::field("content", json::JStr(footer)),
+        ]),
+      ])),
+    ])),
+  ])
+}
+
+fn jdh_fmt_2dp(dval : Double) -> String {
+  let neg = dval < 0.0
+  let abs_v = if neg { 0.0 - dval } else { dval }
+  let cents = (abs_v * 100.0 + 0.5).to_int64()
+  let whole = cents / 100L
+  let frac = (cents % 100L).to_int()
+  (if neg { "-" } else { "" }) + whole.to_string() + "." + jdh_pad2(frac)
+}
+
+fn jdh_format_persona_metrics_section(store : wb_core::Store, since_rfc3339 : String) -> String {
+  match wb_core::persona_fidelity_metrics(store, Some(since_rfc3339)) {
+    Ok(m) => {
+      "## 行为分身学习指标\n- 样本数：" + m.total_episodes.to_string() +
+        "（直接采纳 " + m.adopted_count.to_string() +
+        " / 修改后发送 " + m.edited_count.to_string() +
+        " / 委派 " + m.delegated_count.to_string() +
+        " / 忽略 " + m.ignored_count.to_string() + "）\n" +
+        "- 采纳率：" + jdh_fmt_1dp(m.adoption_rate * 100.0) + "% | 平均编辑距离：" + jdh_fmt_2dp(m.avg_edit_distance) + "\n" +
+        "- 规则库：已确认 " + m.confirmed_rules.to_string() + " 条 / 候选 " + m.candidate_rules.to_string() + " 条\n\n"
+    }
+    Err(_) => ""
+  }
+}
+
+fn jdh_parse_seen_chats_kv(raw_opt : Option[String]) -> Map[String, String] {
+  let out : Map[String, String] = Map::new()
+  match raw_opt {
+    None => out
+    Some(raw) => {
+      match json::parse(raw) {
+        Ok(jv) => {
+          if pla_obj_entries(jv) is Some(entries) {
+            for f in entries {
+              if f.value is json::JStr(name) {
+                out.set(f.key, name)
+              }
+            }
+          }
+          out
+        }
+        Err(_) => out
+      }
+    }
+  }
+}
+
+fn jdh_encode_seen_chats_kv(seen : Map[String, String]) -> String {
+  let fields : Array[json::JsonField] = []
+  for k in fmt::sorted_keys(seen) {
+    fields.push(json::field(k, json::JStr(seen.get(k).unwrap_or(""))))
+  }
+  json::stringify(json::JObj(fields))
+}
+
+fn jdh_generate_weekly_review(
+  w : World,
+  ctx : TaskContext,
+  g5_chats : Array[String],
+  effective_dry : Bool,
+) -> Result[JdhReportGenOutcome, wb_core::CoreError] {
+  let clk = jdh_clock_from_ctx(ctx)
+  let week_str = clk.week_str
+  let filename = if effective_dry { "dry_run_" + week_str + ".md" } else { week_str + ".md" }
+  let since_30d = wb_core::notify_time_to_rfc3339(wb_core::notify_time_add_secs(clk.now_nt, -30L * 86400L))
+  let since_14d = wb_core::notify_time_to_rfc3339(wb_core::notify_time_add_secs(clk.now_nt, -14L * 86400L))
+  let since_7d = wb_core::notify_time_to_rfc3339(wb_core::notify_time_add_secs(clk.now_nt, -7L * 86400L))
+
+  let prev_seen = jdh_parse_seen_chats_kv(wb_core::get_kv(ctx.store, JDH_KV_WEEKLY_SEEN_CHATS)?)
+  let cur_seen = jdh_collect_current_seen_chats(ctx.store)?
+  let raw_recent_30d = wb_core::list_events_since(ctx.store, since_30d, 500)?
+  let raw_recent_14d = wb_core::list_events_since(ctx.store, since_14d, 500)?
+  let raw_open_items = wb_core::list_open_items(ctx.store, 100)?
+  let raw_promises = wb_core::list_promises_filtered(ctx.store, None, None, 100)?
+  let raw_issues = wb_core::list_issues(ctx.store, None, 20)?
+  let persona_section = jdh_format_persona_metrics_section(ctx.store, since_7d)
+
+  // R19: strict G5 invoice isolation across all weekly review inputs.
+  let recent_30d : Array[wb_core::EventRow] = []
+  for e in raw_recent_30d {
+    if !is_g5_invoice_event(e, g5_chats) {
+      recent_30d.push(e)
+    }
+  }
+  let recent_14d : Array[wb_core::EventRow] = []
+  for e in raw_recent_14d {
+    if !is_g5_invoice_event(e, g5_chats) {
+      recent_14d.push(e)
+    }
+  }
+  let open_items : Array[wb_core::ItemRow] = []
+  for it in raw_open_items {
+    if !is_g5_invoice_item(it, g5_chats) {
+      open_items.push(it)
+    }
+  }
+  let promises : Array[wb_core::PromiseRow] = []
+  for p in raw_promises {
+    if !is_g5_invoice_promise(p, g5_chats) {
+      promises.push(p)
+    }
+  }
+  let issues : Array[wb_core::RecurringIssueRow] = []
+  for iss in raw_issues {
+    if !is_g5_invoice_issue(iss, g5_chats) {
+      issues.push(iss)
+    }
+  }
+
+  let chat_diffs = compute_chat_diff(prev_seen, cur_seen)
+  let open_tasks : Array[wb_core::EventRow] = []
+  let mut overdue_task_count = 0
+  let mut no_due_task_count = 0
+  for e in recent_30d {
+    if e.channel == "feishu_task" {
+      open_tasks.push(e)
+      if e.body.contains("[TASK_OVERDUE]") {
+        overdue_task_count += 1
+      }
+      if e.body.contains("[NO_DUE]") {
+        no_due_task_count += 1
+      }
+    }
+  }
+
+  let stale_repos : Map[String, wb_core::EventRow] = Map::new()
+  for ev in recent_14d {
+    if ev.body.contains("[PROJECTS_DOC_STALE]") && !stale_repos.contains(ev.chat_id) {
+      stale_repos.set(ev.chat_id, ev)
+    }
+  }
+  let stale_keys = fmt::sorted_keys(stale_repos)
+
+  let overdue_promises : Array[wb_core::PromiseRow] = []
+  let overdue_ids : Map[Int64, Bool] = Map::new()
+  let active_promises : Array[wb_core::PromiseRow] = []
+  for p in promises {
+    if p.status == "overdue" || (p.status != "done" && p.status != "cancelled" && jdh_is_due_overdue(p.due, clk)) {
+      overdue_promises.push(p)
+      overdue_ids.set(p.id, true)
+    }
+    if p.status == "todo" || p.status == "doing" || p.status == "open" {
+      active_promises.push(p)
+    }
+  }
+
+  let header = "# 每周复盘 (" + week_str + ")\n\n"
+  let md = StringBuilder()
+  md.write_string(header)
+  md.write_string("## 1. 群聊变更监控 (Chat Diff)\n")
+  if chat_diffs.length() == 0 {
+    md.write_string("- 本周无新增、改名或移除的监控群聊。\n")
+  } else {
+    for d in chat_diffs {
+      md.write_string("- " + d + "\n")
+    }
+  }
+  md.write_string("\n")
+
+  md.write_string(
+    "## 2. 飞书未完成任务 (共 " + open_tasks.length().to_string() + " 项，逾期 " +
+    overdue_task_count.to_string() + " 项，无截止时间 " + no_due_task_count.to_string() + " 项)\n",
+  )
+  if open_tasks.length() == 0 {
+    md.write_string("- 当前无未完成飞书任务。\n")
+  } else {
+    let lim = if open_tasks.length() < 30 { open_tasks.length() } else { 30 }
+    for i in 0..lim {
+      let t = open_tasks[i]
+      md.write_string("- " + t.body.replace("\n", " ") + " (" + t.source_ref + ")\n")
+    }
+  }
+  md.write_string("\n")
+
+  md.write_string("## 3. 项目文档滞后检查 ([PROJECTS_DOC_STALE], 共 " + stale_keys.length().to_string() + " 个仓库)\n")
+  if stale_keys.length() == 0 {
+    md.write_string("- 本周活跃仓库均已与 PROJECTS.md 保持同步。\n")
+  } else {
+    for repo in stale_keys {
+      if stale_repos.get(repo) is Some(ev) {
+        md.write_string("- **" + repo + "**: " + ev.body.replace("\n", " ") + " (" + ev.source_ref + ")\n")
+      }
+    }
+  }
+  md.write_string("\n")
+
+  md.write_string(
+    "## 4. 承诺追踪 (逾期 " + overdue_promises.length().to_string() + " 项 / 进行中 " + active_promises.length().to_string() + " 项)\n",
+  )
+  if overdue_promises.length() == 0 && active_promises.length() == 0 {
+    md.write_string("- 当前无待跟进承诺。\n")
+  } else {
+    for p in overdue_promises {
+      md.write_string(
+        "- [OVERDUE|" + p.direction + "] " + p.text + " (counterpart=" + p.counterpart + ", due=" + p.due + ", ref=" + p.source_ref + ")\n",
+      )
+    }
+    let act_lim = if active_promises.length() < 20 { active_promises.length() } else { 20 }
+    for i in 0..act_lim {
+      let p = active_promises[i]
+      if overdue_ids.contains(p.id) {
+        continue
+      }
+      md.write_string(
+        "- [" + p.direction + "|" + p.status + "] " + p.text + " (counterpart=" + p.counterpart + ", due=" + p.due + ", ref=" + p.source_ref + ")\n",
+      )
+    }
+  }
+  md.write_string("\n")
+
+  md.write_string("\n## 5. 高频复发问题 Top\n")
+  if issues.length() == 0 {
+    md.write_string("- 本周无新增复发问题记录。\n")
+  } else {
+    for iss in issues {
+      md.write_string(
+        "- [" + iss.bucket + "|" + iss.model_or_vendor + "] x" + iss.occurrence_count.to_string() + ": " +
+        iss.symptom + " | 处理: " + iss.root_cause_or_fix + " (ref=" + iss.source_ref + ")\n",
+      )
+    }
+  }
+  if persona_section.length() > 0 {
+    md.write_string("\n")
+    md.write_string(persona_section)
+  }
+
+  let raw_md = md.to_string()
+  let (syn_opt, llm_calls, est_tokens, syn_red, degraded, degraded_reason) =
+    jdh_synthesize_report_summary(w, ctx, "每周复盘", raw_md, effective_dry)
+  let final_md = match syn_opt {
+    Some(syn) => {
+      let rest = if raw_md.starts_with(header) { raw_md.slice(header.length(), raw_md.length()) } else { raw_md }
+      header + syn + rest
+    }
+    None => raw_md
+  }
+
+  let red = wb_core::redact(final_md)
+  jdh_write_private_report_md(w, ctx.assistant_home, "weekly", filename, red.text)?
+
+  if !effective_dry {
+    if !degraded {
+      wb_core::set_kv(ctx.store, JDH_KV_WEEKLY_SEEN_CHATS, jdh_encode_seen_chats_kv(cur_seen))?
+    }
+    let card_body = match syn_opt {
+      Some(syn) => syn
+      None => {
+        "- 群聊变更：" + chat_diffs.length().to_string() + " 项\n" +
+          "- 待处理事项：" + open_items.length().to_string() + " 项\n" +
+          "- 飞书未完成任务：" + open_tasks.length().to_string() + " 项（逾期 " + overdue_task_count.to_string() + " 项）\n" +
+          "- 承诺：逾期 " + overdue_promises.length().to_string() + " 项 / 进行中 " + active_promises.length().to_string() + " 项\n" +
+          "- 高频复发问题：" + issues.length().to_string() + " 项"
+      }
+    }
+    let rel_path = "weekly/" + filename
+    let card = jdh_build_report_summary_card(
+      "indigo",
+      "📊 每周复盘 · " + week_str,
+      "待处理 " + open_items.length().to_string() + " 项 · 逾期承诺 " + overdue_promises.length().to_string() + " 项",
+      card_body,
+      rel_path,
+      degraded,
+    )
+    let dedup_key = if degraded { "weekly-" + week_str + "-degraded" } else { "weekly-" + week_str }
+    let req = wb_core::NotifyRequest::{
+      dedup_key: dedup_key,
+      channel: "weekly",
+      priority: "P1",
+      title: "📊 每周复盘 · " + week_str,
+      body_summary: wb_core::redact(card_body).text,
+      is_hard_p0: false,
+      dry_run: false,
+    }
+    let _ = wb_core::dispatch_card_at(
+      w,
+      ctx.notifier,
+      ctx.store,
+      wb_core::notify_settings_from_config(ctx.config),
+      ctx.assistant_home,
+      req,
+      card,
+      clk.now_nt,
+    )?
+  }
+
+  Ok(JdhReportGenOutcome::{
+    filename: filename,
+    redacted_count: red.total_replacements + syn_red,
+    llm_calls: llm_calls,
+    est_tokens: est_tokens,
+    degraded: degraded,
+    degraded_reason: degraded_reason,
+  })
+}
+
+fn jdh_generate_monthly_draft(
+  w : World,
+  ctx : TaskContext,
+  g5_chats : Array[String],
+  effective_dry : Bool,
+) -> Result[JdhReportGenOutcome, wb_core::CoreError] {
+  let clk = jdh_clock_from_ctx(ctx)
+  let month_str = clk.month_str
+  let filename = if effective_dry { "dry_run_" + month_str + ".md" } else { month_str + ".md" }
+  let since_31d = wb_core::notify_time_to_rfc3339(wb_core::notify_time_add_secs(clk.now_nt, -31L * 86400L))
+
+  let raw_events = wb_core::list_events_since(ctx.store, since_31d, 500)?
+  let raw_open_items = wb_core::list_open_items(ctx.store, 100)?
+  let raw_promises = wb_core::list_promises_filtered(ctx.store, None, None, 100)?
+  let raw_issues = wb_core::list_issues(ctx.store, None, 30)?
+  let persona_section = jdh_format_persona_metrics_section(ctx.store, since_31d)
+
+  // R19: strict G5 invoice isolation across all monthly draft inputs.
+  let events : Array[wb_core::EventRow] = []
+  for e in raw_events {
+    if !is_g5_invoice_event(e, g5_chats) {
+      events.push(e)
+    }
+  }
+  let open_items : Array[wb_core::ItemRow] = []
+  for it in raw_open_items {
+    if !is_g5_invoice_item(it, g5_chats) {
+      open_items.push(it)
+    }
+  }
+  let promises : Array[wb_core::PromiseRow] = []
+  for p in raw_promises {
+    if !is_g5_invoice_promise(p, g5_chats) {
+      promises.push(p)
+    }
+  }
+  let issues : Array[wb_core::RecurringIssueRow] = []
+  for iss in raw_issues {
+    if !is_g5_invoice_issue(iss, g5_chats) {
+      issues.push(iss)
+    }
+  }
+  let groups = jdh_bucket_events(ctx.config, events)
+
+  let header = "# 月度运营例会草稿 (" + month_str + ")\n\n"
+  let md = StringBuilder()
+  md.write_string(header)
+
+  // Section 1: 月度进度
+  md.write_string("## 1. 月度进度\n")
+  let mut sec1_count = 0
+  for pair in groups {
+    let (gname, gevs) = pair
+    if gname.starts_with("G1_") {
+      let lim = if gevs.length() < 10 { gevs.length() } else { 10 }
+      for i in 0..lim {
+        let ev = gevs[i]
+        md.write_string("- [" + gname + "] " + ev.sender + ": " + ev.body.replace("\n", " ") + " (ref: " + ev.source_ref + ")\n")
+        sec1_count += 1
+      }
+    }
+  }
+  let mut s1_items_taken = 0
+  for it in open_items {
+    if it.channel == "github" || it.channel == "local_git" || it.channel == "invoice" {
+      continue
+    }
+    if s1_items_taken >= 15 {
+      break
+    }
+    s1_items_taken += 1
+    md.write_string(
+      "- [" + it.priority + "|" + it.kind + "] " + it.title + ": " + it.summary +
+      " (entity=" + it.entity + ", ref: " + it.source_ref + ")\n",
+    )
+    sec1_count += 1
+  }
+  if sec1_count == 0 {
+    md.write_string("- 本月暂无已归档产品进度事件。\n")
+  }
+  md.write_string("\n")
+
+  // Section 2: 系统工具
+  md.write_string("## 2. 系统工具\n")
+  let mut sec2_count = 0
+  for ev in events {
+    if sec2_count >= 20 {
+      break
+    }
+    if ev.channel == "github" || ev.channel == "local_git" || ev.body.contains("MDM_ALERT") || ev.body.contains("[PROJECTS_DOC_STALE]") {
+      md.write_string("- [" + ev.channel + "|" + ev.chat_id + "] " + ev.body.replace("\n", " ") + " (ref: " + ev.source_ref + ")\n")
+      sec2_count += 1
+    }
+  }
+  if sec2_count == 0 {
+    md.write_string("- 本月暂无研发/系统工具告警记录。\n")
+  }
+  md.write_string("\n")
+
+  // Section 3: 重点订单备货
+  md.write_string("## 3. 重点订单备货\n")
+  let mut sec3_count = 0
+  for key in ["G2_supply", "G3_customers"] {
+    for pair in groups {
+      let (gname, gevs) = pair
+      if gname == key {
+        let lim = if gevs.length() < 12 { gevs.length() } else { 12 }
+        for i in 0..lim {
+          let ev = gevs[i]
+          md.write_string("- [" + key + "] " + ev.sender + ": " + ev.body.replace("\n", " ") + " (ref: " + ev.source_ref + ")\n")
+          sec3_count += 1
+        }
+      }
+    }
+  }
+  if sec3_count == 0 {
+    md.write_string("- 本月暂无供应链/重点客户订单备货记录。\n")
+  }
+  md.write_string("\n")
+
+  // Section 4: 下月排期与费用
+  md.write_string("## 4. 下月排期与费用\n")
+  let mut sec4_count = 0
+  let mut s4_ev_taken = 0
+  for ev in events {
+    if s4_ev_taken >= 15 {
+      break
+    }
+    if jdh_is_calendar_agenda_event(ev) || ev.channel == "feishu_task" {
+      s4_ev_taken += 1
+      md.write_string("- [" + ev.channel + "] " + ev.body.replace("\n", " ") + " (ref: " + ev.source_ref + ")\n")
+      sec4_count += 1
+    }
+  }
+  let mut s4_p_taken = 0
+  for p in promises {
+    if s4_p_taken >= 15 {
+      break
+    }
+    if p.status != "done" && p.status != "cancelled" && ctx_trim(p.due).length() > 0 {
+      s4_p_taken += 1
+      md.write_string("- 承诺排期 [" + p.direction + "|" + p.status + "]: " + p.text + " (due=" + p.due + ", ref: " + p.source_ref + ")\n")
+      sec4_count += 1
+    }
+  }
+  if sec4_count == 0 {
+    md.write_string("- 待补充下月重点排期与费用预算（G5 发票原件已隔离）。\n")
+  }
+  md.write_string("\n")
+
+  // Section 5: 复发问题与待确认项
+  md.write_string("## 5. 复发问题与待确认项\n")
+  let mut sec5_count = 0
+  for iss in issues {
+    md.write_string(
+      "- 复发问题 [" + iss.bucket + "|" + iss.model_or_vendor + "] x" + iss.occurrence_count.to_string() + ": " +
+      iss.symptom + " | 根因/对策: " + iss.root_cause_or_fix + " (ref: " + iss.source_ref + ")\n",
+    )
+    sec5_count += 1
+  }
+  let mut s5_p_taken = 0
+  for p in promises {
+    if s5_p_taken >= 20 {
+      break
+    }
+    if p.status != "done" && p.status != "cancelled" {
+      s5_p_taken += 1
+      md.write_string(
+        "- 待跟进承诺 [" + p.direction + "|" + p.status + "] " + p.counterpart + ": " + p.text +
+        " (owner=" + p.owner + ", due=" + p.due + ", ref: " + p.source_ref + ")\n",
+      )
+      sec5_count += 1
+    }
+  }
+  let mut s5_it_taken = 0
+  for it in open_items {
+    if s5_it_taken >= 15 {
+      break
+    }
+    if it.priority == "P0" || it.priority == "P1" {
+      s5_it_taken += 1
+      md.write_string(
+        "- 待确认 [" + it.priority + "] " + it.title + ": " + it.summary +
+        " (action=" + it.action_needed + ", ref: " + it.source_ref + ")\n",
+      )
+      sec5_count += 1
+    }
+  }
+  if sec5_count == 0 {
+    md.write_string("- 当前无复发问题或待确认事项。\n")
+  }
+  if persona_section.length() > 0 {
+    md.write_string("\n")
+    md.write_string(persona_section)
+  }
+
+  let raw_md = md.to_string()
+  let (syn_opt, llm_calls, est_tokens, syn_red, degraded, degraded_reason) =
+    jdh_synthesize_report_summary(w, ctx, "月度运营例会草稿", raw_md, effective_dry)
+  let final_md = match syn_opt {
+    Some(syn) => {
+      let rest = if raw_md.starts_with(header) { raw_md.slice(header.length(), raw_md.length()) } else { raw_md }
+      header + syn + rest
+    }
+    None => raw_md
+  }
+
+  let red = wb_core::redact(final_md)
+  jdh_write_private_report_md(w, ctx.assistant_home, "monthly", filename, red.text)?
+
+  if !effective_dry {
+    let card_body = match syn_opt {
+      Some(syn) => syn
+      None => {
+        "- 进度条目：" + sec1_count.to_string() + " 条\n" +
+          "- 系统工具：" + sec2_count.to_string() + " 条\n" +
+          "- 重点订单备货：" + sec3_count.to_string() + " 条\n" +
+          "- 下月排期与承诺：" + sec4_count.to_string() + " 条\n" +
+          "- 复发问题与待确认：" + sec5_count.to_string() + " 条"
+      }
+    }
+    let rel_path = "monthly/" + filename
+    let card = jdh_build_report_summary_card(
+      "turquoise",
+      "📅 月度运营例会草稿 · " + month_str,
+      "覆盖 " + events.length().to_string() + " 条事件 · " + open_items.length().to_string() + " 项待处理",
+      card_body,
+      rel_path,
+      degraded,
+    )
+    let dedup_key = if degraded { "monthly-" + month_str + "-degraded" } else { "monthly-" + month_str }
+    let req = wb_core::NotifyRequest::{
+      dedup_key: dedup_key,
+      channel: "monthly",
+      priority: "P1",
+      title: "📅 月度运营例会草稿 · " + month_str,
+      body_summary: wb_core::redact(card_body).text,
+      is_hard_p0: false,
+      dry_run: false,
+    }
+    let _ = wb_core::dispatch_card_at(
+      w,
+      ctx.notifier,
+      ctx.store,
+      wb_core::notify_settings_from_config(ctx.config),
+      ctx.assistant_home,
+      req,
+      card,
+      clk.now_nt,
+    )?
+  }
+
+  Ok(JdhReportGenOutcome::{
+    filename: filename,
+    redacted_count: red.total_replacements + syn_red,
+    llm_calls: llm_calls,
+    est_tokens: est_tokens,
+    degraded: degraded,
+    degraded_reason: degraded_reason,
+  })
+}
+
+fn jdh_run_daily_retention_and_rotation(
+  w : World,
+  assistant_home : String,
+  store : wb_core::Store,
+  today : String,
+) -> Option[String] {
+  if wb_core::get_kv(store, JDH_KV_LAST_RETENTION_DATE) is Ok(Some(prev)) {
+    if prev == today {
+      return None
+    }
+  }
+
+  let pruned_events = match wb_core::prune_events(store, JDH_RETENTION_EVENT_DAYS) {
+    Ok(n) => n
+    Err(_) => 0
+  }
+
+  let mut removed_backups = 0
+  let backups_dir = wb_core::path_join(assistant_home, "backups")
+  if fs::try_lstat(w, backups_dir) is Ok(Some(bmeta)) {
+    if bmeta.kind == fs::FileKind::Dir {
+      if fs::read_dir(w, backups_dir) is Ok(entries) {
+        let db_files : Array[(Int64, Int, String)] = []
+        for entry in entries {
+          let name_l = wb_core::ascii_lower(entry.name)
+          if !name_l.ends_with(".db") || entry.name.length() <= 3 {
+            continue
+          }
+          let p = wb_core::path_join(backups_dir, entry.name)
+          if fs::try_lstat(w, p) is Ok(Some(emeta)) {
+            if emeta.kind == fs::FileKind::File {
+              db_files.push((emeta.mtime_ms, emeta.mtime_nsec, p))
+            }
+          }
+        }
+        // Sort descending by (mtime_ms, mtime_nsec, path).
+        let dn = db_files.length()
+        for i in 1..dn {
+          let key = db_files[i]
+          let mut j = i - 1
+          while j >= 0 {
+            let cur = db_files[j]
+            let cur_smaller = if cur.0 != key.0 {
+              cur.0 < key.0
+            } else if cur.1 != key.1 {
+              cur.1 < key.1
+            } else {
+              cur.2 < key.2
+            }
+            if cur_smaller {
+              db_files[j + 1] = cur
+              j -= 1
+            } else {
+              break
+            }
+          }
+          db_files[j + 1] = key
+        }
+        for i in JDH_RETENTION_BACKUP_KEEP..dn {
+          if fs::remove_file(w, db_files[i].2).is_ok() {
+            removed_backups += 1
+          }
+        }
+      }
+    }
+  }
+
+  let mut removed_logs = 0
+  let logs_dir = wb_core::path_join(assistant_home, "logs")
+  let log_cutoff_ms = clock_now_ms(w) - JDH_RETENTION_LOG_MAX_DAYS * 86400L * 1000L
+  if fs::try_lstat(w, logs_dir) is Ok(Some(lmeta)) {
+    if lmeta.kind == fs::FileKind::Dir {
+      if fs::read_dir(w, logs_dir) is Ok(entries) {
+        for entry in entries {
+          let p = wb_core::path_join(logs_dir, entry.name)
+          if fs::try_lstat(w, p) is Ok(Some(emeta)) {
+            // Never delete symlinks or directories.
+            if emeta.kind == fs::FileKind::File && emeta.mtime_ms < log_cutoff_ms {
+              if fs::remove_file(w, p).is_ok() {
+                removed_logs += 1
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  let _ = wb_core::set_kv(store, JDH_KV_LAST_RETENTION_DATE, today)
+  if pruned_events > 0 || removed_backups > 0 || removed_logs > 0 {
+    Some(
+      "retention: pruned " + pruned_events.to_string() + " event(s), " +
+      removed_backups.to_string() + " backup(s), " +
+      removed_logs.to_string() + " log(s)",
+    )
+  } else {
+    None
+  }
+}

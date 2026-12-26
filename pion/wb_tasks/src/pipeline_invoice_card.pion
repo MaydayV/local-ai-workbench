@@ -1,0 +1,811 @@
+/// Invoice callbacks are authenticated against the bound message and owner.
+import "wb_core"
+import "json"
+import "fs"
+
+pub struct CardCallbackPayload {
+  pub operator_open_id : String
+  pub action : String
+  pub job_id : Int64
+  pub batch_id : String
+  pub callback_token : String
+  pub open_message_id : String
+  pub reimburse_mode : Option[String]
+  pub expense_type : Option[String]
+  pub expense_content : Option[String]
+  pub payment_method : Option[String]
+  pub offset_subkind : Option[String]
+  pub manual_amount_cents : Option[Int64]
+  pub item_content : Option[String]
+  pub confirm_buyer_mismatch : Bool
+  pub event_id : String
+  pub field : Option[String]
+  pub field_value : Option[String]
+}
+
+pub fn card_callback_payload_default() -> CardCallbackPayload {
+  CardCallbackPayload::{
+    operator_open_id:"", action:"", job_id:0L, batch_id:"", callback_token:"", open_message_id:"",
+    reimburse_mode:None, expense_type:None, expense_content:None, payment_method:None,
+    offset_subkind:None, manual_amount_cents:None, item_content:None, confirm_buyer_mismatch:false,
+    event_id:"", field:None, field_value:None,
+  }
+}
+
+pub struct CardAckResult {
+  pub ack_within_3s : Bool
+  pub patch_via_open_message_id : Bool
+  pub callback_update_count : Int64
+  pub toast : String
+  pub updated_card : json::JsonValue
+}
+
+enum CallbackActionKind {
+  InvDraft(String)
+  InvFinal(Option[String])
+  InvBatch(String)
+}
+
+fn parse_callback_action(action : String) -> Result[CallbackActionKind,wb_core::CoreError] {
+  match action.trim() {
+    "classify_real" => Ok(InvFinal(Some("real")))
+    "classify_offset" => Ok(InvFinal(Some("offset")))
+    "classify_ignore" => Ok(InvFinal(Some("ignore")))
+    "classify" | "classify_invoice" => Ok(InvFinal(None))
+    "confirm_batch_submit" | "confirm_submit_batch" => Ok(InvBatch("confirm_batch_submit"))
+    "cancel_batch_submit" | "cancel_batch" => Ok(InvBatch("cancel_batch_submit"))
+    other => {
+      if ["set_field","set_expense_type","set_expense_content","set_payment_method",
+          "set_offset_subkind","set_manual_amount","set_item_content","confirm_buyer_mismatch",
+          "confirm_manual_amount"].contains(other) { Ok(InvDraft(other)) }
+      else { Err(wb_core::InvalidInput("unknown card callback action")) }
+    }
+  }
+}
+
+fn callback_replay_key(p : CardCallbackPayload, kind : CallbackActionKind) -> Option[String] {
+  if !p.event_id.trim().is_empty() { return Some("inv_cb_seen:evt:" + p.event_id.trim()) }
+  if kind is InvFinal(_) {
+    if !p.callback_token.trim().is_empty() { return Some("inv_cb_seen:tok:" + p.callback_token.trim()) }
+  }
+  None
+}
+
+fn format_cents_amount(cents : Int64) -> String {
+  let raw = cents.to_string()
+  let sign = if cents < 0L { "-" } else { "" }
+  let digits = raw.slice(sign.length(),raw.length())
+  if digits.length() == 1 { return sign + "0.0" + digits }
+  if digits.length() == 2 { return sign + "0." + digits }
+  sign + digits.slice(0,digits.length()-2) + "." + digits.slice(digits.length()-2,digits.length())
+}
+
+fn inv_select_options(v : json::JsonValue, cfg : wb_core::InvoiceConfig) -> json::JsonValue {
+  match v {
+    json::JArr(items) => {
+      let out : Array[json::JsonValue] = []
+      for it in items { out.push(inv_select_options(it,cfg)) }
+      json::JArr(out)
+    }
+    json::JObj(fields) => {
+      let opts : Array[json::JsonValue] = []
+      if col_str(v,"tag") == "select_static" {
+        let custom = match col_str(v,"name") {
+          "expense_type" => cfg.expense_type_options
+          "expense_content" => cfg.expense_content_options
+          "payment_method" => cfg.payment_method_options
+          "offset_folder" => cfg.offset_folder_options
+          _ => []
+        }
+        let seen : Array[String] = []
+        for s in custom {
+          let t = wb_core::cfg_trim(s)
+          if t.is_empty() || seen.contains(t) { continue }
+          seen.push(t)
+          opts.push(json::JObj([
+            json::field("text",json::JObj([json::field("tag",json::JStr("plain_text")),json::field("content",json::JStr(t))])),
+            json::field("value",json::JStr(t)),
+          ]))
+        }
+      }
+      let out : Array[json::JsonField] = []
+      for f in fields {
+        let child = if f.key == "options" && !opts.is_empty() { json::JArr(opts) }
+          else { inv_select_options(f.value,cfg) }
+        out.push(json::field(f.key,child))
+      }
+      json::JObj(out)
+    }
+    _ => v
+  }
+}
+
+fn inv_card_warnings(job : wb_core::InvoiceJobRow, detail : String) -> String {
+  let parts : Array[String] = []
+  if job.needs_manual_amount { parts.push("金额需人工确认") }
+  if !job.remarks.trim().is_empty() { parts.push(job.remarks.trim()) }
+  if !detail.is_empty() { parts.push(detail) }
+  if parts.is_empty() { "无" } else { parts.join("；") }
+}
+
+pub fn render_invoice_classify_card(job : wb_core::InvoiceJobRow, warnings : String,
+  invoice_cfg : wb_core::InvoiceConfig) -> Result[json::JsonValue,wb_core::CoreError] {
+  let vendor = wb_core::redact(col_first([job.seller_name,"未知商户"])).text
+  let amount = match job.amount_cents {
+    Some(cents) => format_cents_amount(cents) + " " + col_first([job.currency,"CNY"]) +
+      if job.needs_manual_amount { "（待人工确认）" } else { "" }
+    None => "待人工确认"
+  }
+  let parts = ["文件=" + col_first([wb_core::path_basename(job.file_path),"invoice"]), "类型=" + job.doc_kind.trim()]
+  for pair in [("发票号",job.invoice_number),("日期",job.invoice_date),("内容",job.item_content)] {
+    if !pair.1.trim().is_empty() { parts.push(pair.0 + "=" + pair.1.trim()) }
+  }
+  let draft : Array[String] = []
+  for pair in [("费用类型",job.expense_type),("费用内容",job.expense_content),("付款方式",job.payment_method),("抵票子夹",job.target_folder)] {
+    if !pair.1.trim().is_empty() { draft.push(pair.0 + "=" + pair.1.trim()) }
+  }
+  if !draft.is_empty() { parts.push("已选草稿[" + draft.join(" / ") + "]") }
+  let warn = if warnings.trim().is_empty() { inv_card_warnings(job,"") } else { warnings.trim() }
+  let card = wb_core::render_card_template(INVOICE_CLASSIFY_CARD_TEMPLATE,[
+    ("job_id",job.id.to_string()), ("vendor",vendor), ("amount_display",amount),
+    ("summary",wb_core::redact(parts.join(" | ")).text), ("warnings",wb_core::redact(warn).text),
+  ])?
+  Ok(inv_select_options(card,invoice_cfg))
+}
+
+// Embedded templates/feishu_cards/invoice_classify_card.json for offline rendering.
+let INVOICE_CLASSIFY_CARD_TEMPLATE : String =
+#|{
+#|  "schema": "2.0",
+#|  "config": {
+#|    "update_multi": true
+#|  },
+#|  "header": {
+#|    "template": "blue",
+#|    "title": {
+#|      "tag": "plain_text",
+#|      "content": "待确认报销凭证归类"
+#|    }
+#|  },
+#|  "body": {
+#|    "direction": "vertical",
+#|    "vertical_spacing": "8px",
+#|    "elements": [
+#|      {
+#|        "tag": "markdown",
+#|        "content": "**任务编号**：#{{job_id}}\n**销售方 / 商户**：{{vendor}}\n**金额**：{{amount_display}}\n**凭证摘要**：{{summary}}\n**门禁提示**：{{warnings}}"
+#|      },
+#|      {
+#|        "tag": "hr"
+#|      },
+#|      {
+#|        "tag": "column_set",
+#|        "flex_mode": "none",
+#|        "horizontal_spacing": "8px",
+#|        "columns": [
+#|          {
+#|            "tag": "column",
+#|            "width": "weighted",
+#|            "weight": 1,
+#|            "elements": [
+#|              {
+#|                "tag": "select_static",
+#|                "name": "expense_type",
+#|                "width": "fill",
+#|                "placeholder": {
+#|                  "tag": "plain_text",
+#|                  "content": "费用类型"
+#|                },
+#|                "options": [
+#|                  {
+#|                    "text": { "tag": "plain_text", "content": "常用报销" },
+#|                    "value": "常用报销"
+#|                  },
+#|                  {
+#|                    "text": { "tag": "plain_text", "content": "工资福利" },
+#|                    "value": "工资福利"
+#|                  },
+#|                  {
+#|                    "text": { "tag": "plain_text", "content": "业务差旅" },
+#|                    "value": "业务差旅"
+#|                  },
+#|                  {
+#|                    "text": { "tag": "plain_text", "content": "项目产品" },
+#|                    "value": "项目产品"
+#|                  },
+#|                  {
+#|                    "text": { "tag": "plain_text", "content": "市场费用" },
+#|                    "value": "市场费用"
+#|                  },
+#|                  {
+#|                    "text": { "tag": "plain_text", "content": "运营费用" },
+#|                    "value": "运营费用"
+#|                  },
+#|                  {
+#|                    "text": { "tag": "plain_text", "content": "其他" },
+#|                    "value": "其他"
+#|                  }
+#|                ],
+#|                "behaviors": [
+#|                  {
+#|                    "type": "callback",
+#|                    "value": {
+#|                      "kind": "invoice_classify",
+#|                      "action": "set_field",
+#|                      "field": "expense_type",
+#|                      "job_id": "{{job_id}}"
+#|                    }
+#|                  }
+#|                ]
+#|              }
+#|            ]
+#|          },
+#|          {
+#|            "tag": "column",
+#|            "width": "weighted",
+#|            "weight": 1,
+#|            "elements": [
+#|              {
+#|                "tag": "select_static",
+#|                "name": "expense_content",
+#|                "width": "fill",
+#|                "placeholder": {
+#|                  "tag": "plain_text",
+#|                  "content": "费用内容"
+#|                },
+#|                "options": [
+#|                  {
+#|                    "text": { "tag": "plain_text", "content": "办公用品" },
+#|                    "value": "办公用品"
+#|                  },
+#|                  {
+#|                    "text": { "tag": "plain_text", "content": "电脑器材" },
+#|                    "value": "电脑器材"
+#|                  },
+#|                  {
+#|                    "text": { "tag": "plain_text", "content": "快递费" },
+#|                    "value": "快递费"
+#|                  },
+#|                  {
+#|                    "text": { "tag": "plain_text", "content": "车辆使用费" },
+#|                    "value": "车辆使用费"
+#|                  },
+#|                  {
+#|                    "text": { "tag": "plain_text", "content": "招待费" },
+#|                    "value": "招待费"
+#|                  },
+#|                  {
+#|                    "text": { "tag": "plain_text", "content": "差旅费" },
+#|                    "value": "差旅费"
+#|                  },
+#|                  {
+#|                    "text": { "tag": "plain_text", "content": "住宿费" },
+#|                    "value": "住宿费"
+#|                  },
+#|                  {
+#|                    "text": { "tag": "plain_text", "content": "培训与资料费" },
+#|                    "value": "培训与资料费"
+#|                  },
+#|                  {
+#|                    "text": { "tag": "plain_text", "content": "咨询服务费" },
+#|                    "value": "咨询服务费"
+#|                  },
+#|                  {
+#|                    "text": { "tag": "plain_text", "content": "软件订阅费" },
+#|                    "value": "软件订阅费"
+#|                  },
+#|                  {
+#|                    "text": { "tag": "plain_text", "content": "物业水电费" },
+#|                    "value": "物业水电费"
+#|                  },
+#|                  {
+#|                    "text": { "tag": "plain_text", "content": "技术开发费" },
+#|                    "value": "技术开发费"
+#|                  },
+#|                  {
+#|                    "text": { "tag": "plain_text", "content": "其他（多笔或补票）" },
+#|                    "value": "其他（多笔或补票）"
+#|                  }
+#|                ],
+#|                "behaviors": [
+#|                  {
+#|                    "type": "callback",
+#|                    "value": {
+#|                      "kind": "invoice_classify",
+#|                      "action": "set_field",
+#|                      "field": "expense_content",
+#|                      "job_id": "{{job_id}}"
+#|                    }
+#|                  }
+#|                ]
+#|              }
+#|            ]
+#|          }
+#|        ]
+#|      },
+#|      {
+#|        "tag": "column_set",
+#|        "flex_mode": "none",
+#|        "horizontal_spacing": "8px",
+#|        "columns": [
+#|          {
+#|            "tag": "column",
+#|            "width": "weighted",
+#|            "weight": 1,
+#|            "elements": [
+#|              {
+#|                "tag": "select_static",
+#|                "name": "payment_method",
+#|                "width": "fill",
+#|                "placeholder": {
+#|                  "tag": "plain_text",
+#|                  "content": "付款方式"
+#|                },
+#|                "options": [
+#|                  {
+#|                    "text": { "tag": "plain_text", "content": "对公支付" },
+#|                    "value": "对公支付"
+#|                  },
+#|                  {
+#|                    "text": { "tag": "plain_text", "content": "汇款" },
+#|                    "value": "汇款"
+#|                  },
+#|                  {
+#|                    "text": { "tag": "plain_text", "content": "个人银行卡" },
+#|                    "value": "个人银行卡"
+#|                  },
+#|                  {
+#|                    "text": { "tag": "plain_text", "content": "微信/支付宝" },
+#|                    "value": "微信/支付宝"
+#|                  },
+#|                  {
+#|                    "text": { "tag": "plain_text", "content": "电商平台采购" },
+#|                    "value": "电商平台采购"
+#|                  }
+#|                ],
+#|                "behaviors": [
+#|                  {
+#|                    "type": "callback",
+#|                    "value": {
+#|                      "kind": "invoice_classify",
+#|                      "action": "set_field",
+#|                      "field": "payment_method",
+#|                      "job_id": "{{job_id}}"
+#|                    }
+#|                  }
+#|                ]
+#|              }
+#|            ]
+#|          },
+#|          {
+#|            "tag": "column",
+#|            "width": "weighted",
+#|            "weight": 1,
+#|            "elements": [
+#|              {
+#|                "tag": "select_static",
+#|                "name": "offset_folder",
+#|                "width": "fill",
+#|                "placeholder": {
+#|                  "tag": "plain_text",
+#|                  "content": "抵票子夹"
+#|                },
+#|                "options": [
+#|                  {
+#|                    "text": { "tag": "plain_text", "content": "加油餐饮等抵票" },
+#|                    "value": "加油餐饮等抵票"
+#|                  },
+#|                  {
+#|                    "text": { "tag": "plain_text", "content": "高速费抵票" },
+#|                    "value": "高速费抵票"
+#|                  },
+#|                  {
+#|                    "text": { "tag": "plain_text", "content": "无票截图-待抵票" },
+#|                    "value": "无票截图-待抵票"
+#|                  }
+#|                ],
+#|                "behaviors": [
+#|                  {
+#|                    "type": "callback",
+#|                    "value": {
+#|                      "kind": "invoice_classify",
+#|                      "action": "set_field",
+#|                      "field": "offset_folder",
+#|                      "job_id": "{{job_id}}"
+#|                    }
+#|                  }
+#|                ]
+#|              }
+#|            ]
+#|          }
+#|        ]
+#|      },
+#|      {
+#|        "tag": "hr"
+#|      },
+#|      {
+#|        "tag": "column_set",
+#|        "flex_mode": "none",
+#|        "horizontal_spacing": "8px",
+#|        "columns": [
+#|          {
+#|            "tag": "column",
+#|            "width": "weighted",
+#|            "weight": 1,
+#|            "elements": [
+#|              {
+#|                "tag": "button",
+#|                "text": {
+#|                  "tag": "plain_text",
+#|                  "content": "真实报销"
+#|                },
+#|                "type": "primary_filled",
+#|                "width": "fill",
+#|                "behaviors": [
+#|                  {
+#|                    "type": "callback",
+#|                    "value": {
+#|                      "kind": "invoice_classify",
+#|                      "action": "classify_real",
+#|                      "job_id": "{{job_id}}",
+#|                      "reimburse_mode": "real"
+#|                    }
+#|                  }
+#|                ]
+#|              }
+#|            ]
+#|          },
+#|          {
+#|            "tag": "column",
+#|            "width": "weighted",
+#|            "weight": 1,
+#|            "elements": [
+#|              {
+#|                "tag": "button",
+#|                "text": {
+#|                  "tag": "plain_text",
+#|                  "content": "抵票报销"
+#|                },
+#|                "type": "default",
+#|                "width": "fill",
+#|                "behaviors": [
+#|                  {
+#|                    "type": "callback",
+#|                    "value": {
+#|                      "kind": "invoice_classify",
+#|                      "action": "classify_offset",
+#|                      "job_id": "{{job_id}}",
+#|                      "reimburse_mode": "offset"
+#|                    }
+#|                  }
+#|                ]
+#|              }
+#|            ]
+#|          },
+#|          {
+#|            "tag": "column",
+#|            "width": "weighted",
+#|            "weight": 1,
+#|            "elements": [
+#|              {
+#|                "tag": "button",
+#|                "text": {
+#|                  "tag": "plain_text",
+#|                  "content": "忽略/非报销"
+#|                },
+#|                "type": "danger",
+#|                "width": "fill",
+#|                "behaviors": [
+#|                  {
+#|                    "type": "callback",
+#|                    "value": {
+#|                      "kind": "invoice_classify",
+#|                      "action": "classify_ignore",
+#|                      "job_id": "{{job_id}}",
+#|                      "reimburse_mode": "ignore"
+#|                    }
+#|                  }
+#|                ]
+#|              }
+#|            ]
+#|          }
+#|        ]
+#|      },
+#|      {
+#|        "tag": "markdown",
+#|        "text_size": "notation",
+#|        "content": "<font color='grey'>无票截图或需人工确认金额时，请直接回复本卡片说明“购买内容/用途”及确认金额。</font>"
+#|      }
+#|    ]
+#|  }
+#|}
+
+fn inv_bind_deferred(w : World, store : wb_core::Store, id : Int64) -> Result[Int,wb_core::CoreError] {
+  let now = wb_core::now_rfc3339_utc(w)
+  return inv_update(store,
+    "UPDATE invoice_jobs AS j SET card_message_id=trim(n.open_message_id),status='card_sent',updated_at=?1 " +
+    "FROM notifications AS n WHERE j.card_message_id='' AND j.status='classified_pending' AND j.reimburse_mode IS NULL " +
+    "AND (?2=0 OR j.id=?2) AND n.dedup_key='inv-card-'||j.id||'-'||substr(j.source_sha256,1,8) " +
+    "AND n.status!='dry_run' AND n.channel='invoice' AND trim(n.open_message_id)!=''",[IT(now),INum(id)])
+}
+
+pub fn reconcile_deferred_invoice_cards(w : World, ctx : TaskContext, store : wb_core::Store) -> Result[Int,wb_core::CoreError] {
+  if inv_dry(ctx) { return Ok(0) }
+  inv_bind_deferred(w,store,0L)
+}
+
+fn inv_card_job(store : wb_core::Store, id : Int64) -> Result[wb_core::InvoiceJobRow,wb_core::CoreError] {
+  match get_invoice_job(store,id)? {
+    Some(j) => Ok(j)
+    None => Err(wb_core::NotFound("invoice_job " + id.to_string() + " not found"))
+  }
+}
+
+fn validate_callback_auth_and_job(w : World, store : wb_core::Store, config : wb_core::Config, p : CardCallbackPayload,
+  allow_hydrate : Bool) -> Result[(CallbackActionKind,Option[wb_core::InvoiceJobRow]),wb_core::CoreError] {
+  let operator = config.channels.feishu.user_open_id.trim()
+  if operator.is_empty() || operator != p.operator_open_id.trim() {
+    return Err(wb_core::InvalidInput("unauthorized card callback operator.open_id"))
+  }
+  let kind = parse_callback_action(p.action)?
+  let mid = p.open_message_id.trim()
+  if mid.is_empty() { return Err(wb_core::InvalidInput("card callback requires open_message_id")) }
+  if kind is InvBatch(_) {
+    if p.batch_id.trim().is_empty() { return Err(wb_core::InvalidInput("batch card requires batch_id")) }
+    let other = inv_select(store,"SELECT 1 FROM notifications WHERE open_message_id=? AND channel!='invoice'",[IT(mid)],1)?
+    if !other.is_empty() { return Err(wb_core::InvalidInput("batch message bound to non-invoice channel")) }
+    validate_batch_card_callback(w,store,p,!allow_hydrate)?
+    return Ok((kind,None))
+  }
+  if p.job_id <= 0L { return Err(wb_core::InvalidInput("job-level card callback requires job_id > 0")) }
+  let mut job = inv_card_job(store,p.job_id)?
+  if allow_hydrate && job.status == "classified_pending" && job.card_message_id.is_empty() && job.reimburse_mode.is_none() {
+    let _ = inv_bind_deferred(w,store,p.job_id)?
+    job = inv_card_job(store,p.job_id)?
+  }
+  if job.card_message_id.trim() != mid || job.status != "card_sent" {
+    return Err(wb_core::InvalidInput("invoice_job must match bound open_message_id and status card_sent"))
+  }
+  if callback_replay_key(p,kind) is Some(key) {
+    if wb_core::get_kv(store,key)? is Some(_) { return Err(wb_core::InvalidInput("replayed card callback rejected")) }
+  }
+  Ok((kind,Some(job)))
+}
+
+fn inv_card_field(action : String, p : CardCallbackPayload, field : String, fallback : String) -> String {
+  if action == "set_field" && p.field.unwrap_or("").trim() == field {
+    return col_first([p.field_value.unwrap_or(""),fallback])
+  }
+  fallback
+}
+
+fn inv_card_edit(j : wb_core::InvoiceJobRow, action : String, p : CardCallbackPayload) -> Result[wb_core::InvoiceJobRow,wb_core::CoreError] {
+  let field = if action == "set_field" { p.field.unwrap_or("").trim() } else { "" }
+  if !["","expense_type","expense_content","payment_method","offset_subkind","offset_folder",
+      "item_content","manual_amount","manual_amount_cents","confirm_manual_amount","confirm_buyer_mismatch"].contains(field) {
+    return Err(wb_core::InvalidInput("unsupported set_field target"))
+  }
+  let value = p.field_value.unwrap_or("").trim()
+  let mut amount = match p.manual_amount_cents { Some(n) => Some(n), None => j.amount_cents }
+  let mut manual = p.manual_amount_cents.is_none() && j.needs_manual_amount
+  let mut remarks = j.remarks
+  if action == "confirm_buyer_mismatch" || field == "confirm_buyer_mismatch" || p.confirm_buyer_mismatch {
+    if !remarks.contains("[buyer_confirmed]") {
+      remarks = if remarks.trim().is_empty() { "[buyer_confirmed]" } else { remarks + "; [buyer_confirmed]" }
+    }
+    if !amount.is_none() && ["xml","pdf_text"].contains(j.doc_kind) && wb_core::ascii_lower(j.currency) == "cny" {
+      manual = false
+    }
+  }
+  if (action == "set_manual_amount" && p.manual_amount_cents.is_none()) ||
+    ((field == "manual_amount" || field == "manual_amount_cents") && !value.is_empty()) {
+    amount = if field == "manual_amount_cents" { value.to_int64() } else { parse_amount_to_cents(value) }
+    if amount.is_none() { return Err(wb_core::InvalidInput("invalid manual amount")) }
+    manual = false
+  }
+  if action == "confirm_manual_amount" || field == "confirm_manual_amount" {
+    if amount.is_none() { return Err(wb_core::InvalidInput("confirm_manual_amount requires known amount")) }
+    manual = false
+  }
+  let sub = inv_card_field(action,p,"offset_folder",inv_card_field(action,p,"offset_subkind",p.offset_subkind.unwrap_or("").trim()))
+  let item = inv_card_field(action,p,"item_content",p.item_content.unwrap_or("").trim())
+  Ok(wb_core::InvoiceJobRow::{
+    ..j,
+    expense_type:inv_card_field(action,p,"expense_type",col_first([p.expense_type.unwrap_or(""),j.expense_type])),
+    expense_content:inv_card_field(action,p,"expense_content",col_first([p.expense_content.unwrap_or(""),j.expense_content])),
+    payment_method:inv_card_field(action,p,"payment_method",col_first([p.payment_method.unwrap_or(""),j.payment_method])),
+    target_folder:if sub.is_empty() { j.target_folder } else { target_folder_for("offset",j.has_invoice,Some(sub)) },
+    item_content:if item.is_empty() { j.item_content } else { wb_core::redact(item).text },
+    amount_cents:amount, needs_manual_amount:manual, remarks:remarks,
+  })
+}
+
+fn inv_card_ack_count(store : wb_core::Store, p : CardCallbackPayload, now : wb_core::NotifyTime) -> Result[(Bool,Int64),wb_core::CoreError] {
+  inv_tx(store,fn(db : wb_core::SqliteDb) -> Result[(Bool,Int64),wb_core::CoreError] {
+    let no_token = p.callback_token.trim().is_empty()
+    let rows = inv_rows(db,"SELECT id,callback_update_count,callback_expires_at,created_at FROM notifications WHERE open_message_id=?",
+      [IT(p.open_message_id.trim())],4)?
+    if rows.is_empty() { return Ok((no_token,0L)) }
+    let r = rows[0]
+    let count = r[1].to_int64().unwrap_or(2L)
+    let expires = match wb_core::parse_rfc3339_epoch_secs(r[2]) {
+      Some(t) => t
+      None => wb_core::parse_rfc3339_epoch_secs(r[3]).unwrap_or(-1801L) + 1800L
+    }
+    if count >= 2L || no_token || now.epoch_secs > expires { return Ok((true,count)) }
+    let _ = inv_exec(db,"UPDATE notifications SET callback_update_count=?,updated_at=? WHERE id=?",
+      [INum(count+1L),IT(wb_core::notify_time_to_rfc3339(now)),IT(r[0])])?
+    Ok((false,count+1L))
+  })
+}
+
+pub fn ack_card_callback(w : World, store : wb_core::Store, config : wb_core::Config, p : CardCallbackPayload,
+  now : wb_core::NotifyTime) -> Result[CardAckResult,wb_core::CoreError] {
+  let (kind,job) = validate_callback_auth_and_job(w,store,config,p,true)?
+  let id = p.job_id.to_string()
+  let (toast,detail) = match kind {
+    InvDraft(_) => ("已暂存字段变更：" + p.action,"Job #" + id + " 草稿字段已更新（未归档/未写台账），请选择归类按钮完成归档。")
+    InvFinal(_) => ("已接收归类操作：" + p.action + "（后台处理中）","Job #" + id + " 操作 `" + p.action + "` 已接收，正在归档并更新台账。")
+    InvBatch(_) => ("已接收批次操作：" + p.action,"批次 " + p.batch_id + " 操作 `" + p.action + "` 已接收，正在后台执行。")
+  }
+  let card = match (kind,job) {
+    (InvDraft(action),Some(j)) => {
+      let preview = inv_card_edit(j,action,p)?
+      render_invoice_classify_card(preview,inv_card_warnings(preview,detail),config.channels.invoice)?
+    }
+    _ => json::JObj([
+      json::field("schema",json::JStr("2.0")),
+      json::field("header",json::JObj([json::field("title",json::JObj([
+        json::field("tag",json::JStr("plain_text")),json::field("content",json::JStr("处理中 / 已确认"))]))])),
+      json::field("body",json::JObj([json::field("elements",json::JArr([json::JObj([
+        json::field("tag",json::JStr("markdown")),json::field("content",json::JStr(detail))])]))])),
+    ])
+  }
+  // Invalid drafts must not consume either of the two token updates.
+  let (patch,count) = inv_card_ack_count(store,p,now)?
+  Ok(CardAckResult::{
+    ack_within_3s:true, patch_via_open_message_id:patch, callback_update_count:count, toast:toast,
+    updated_card:json::JObj([json::field("toast",json::JObj([
+      json::field("type",json::JStr("info")),json::field("content",json::JStr(toast))])),json::field("card",card)]),
+  })
+}
+
+fn inv_card_commit(w : World, store : wb_core::Store, j : wb_core::InvoiceJobRow, p : CardCallbackPayload,
+  key : Option[String], draft : Bool) -> Result[Unit,wb_core::CoreError] {
+  let now = wb_core::now_rfc3339_utc(w)
+  inv_tx(store,fn(db : wb_core::SqliteDb) -> Result[Unit,wb_core::CoreError] {
+    if key is Some(k) {
+      let _ = inv_exec(db,"INSERT INTO runtime_kv(k,v,updated_at) VALUES(?,?,?)",[IT(k),IT(j.id.to_string()),IT(now)])?
+    }
+    // Reload the draft in the transaction so a simultaneous DM description isn't lost.
+    let mut next = j
+    if draft {
+      let live = inv_query(db,"SELECT " + INV_COLUMNS + " FROM invoice_jobs WHERE id=?",[INum(j.id)],inv_job_row)?
+      if live.is_empty() { return Err(wb_core::NotFound("invoice job vanished")) }
+      next = inv_card_edit(live[0],p.action.trim(),p)?
+    }
+    let cents = match next.amount_cents { Some(n) => INum(n), None => INull }
+    let mut args = [IT(next.expense_type),IT(next.expense_content),IT(next.payment_method),IT(next.target_folder),
+      IT(next.item_content),cents,INum(if next.needs_manual_amount { 1L } else { 0L }),IT(next.remarks),IT(now)]
+    let mut sql = "UPDATE invoice_jobs SET expense_type=?,expense_content=?,payment_method=?,target_folder=?," +
+      "item_content=?,amount_cents=?,needs_manual_amount=?,remarks=?,updated_at=?"
+    if !draft {
+      sql = sql + ",reimburse_mode=?,file_path=?,status=?,excel_writeback_status=?,error_msg=''"
+      args.push(IT(j.reimburse_mode.unwrap_or("")))
+      args.push(IT(j.file_path))
+      args.push(IT(j.status))
+      args.push(IT(j.excel_writeback_status))
+    }
+    args.push(INum(j.id))
+    args.push(IT(p.open_message_id.trim()))
+    if inv_exec(db,sql+" WHERE id=? AND trim(card_message_id)=? AND status='card_sent'",args)? != 1 {
+      return Err(wb_core::InvalidInput("invoice job left card_sent state concurrently"))
+    }
+    Ok(())
+  })
+}
+
+fn inv_card_classify_locked(w : World, ctx : TaskContext, store : wb_core::Store,
+  p : CardCallbackPayload) -> Result[wb_core::InvoiceJobRow,wb_core::CoreError] {
+  let dry = inv_dry(ctx)
+  let (kind,job) = validate_callback_auth_and_job(w,store,ctx.config,p,!dry)?
+  let j = match job { Some(v) => v, None => return Err(wb_core::InvalidInput("batch action on classify card")) }
+  let key = callback_replay_key(p,kind)
+  let mode = match kind {
+    InvDraft(action) => {
+      if dry { return inv_card_edit(j,action,p) }
+      inv_card_commit(w,store,j,p,key,true)?
+      return inv_card_job(store,j.id)
+    }
+    InvFinal(m) => m.unwrap_or(p.reimburse_mode.unwrap_or(""))
+    InvBatch(_) => return Err(wb_core::InvalidInput("unsupported batch action"))
+  }
+  if !["real","offset","ignore"].contains(mode) || mode != p.reimburse_mode.unwrap_or(mode) {
+    return Err(wb_core::InvalidInput("invalid or conflicting reimburse_mode"))
+  }
+  let cfg = ctx.config.channels.invoice
+  let edited = inv_card_edit(j,p.action.trim(),p)?
+  if mode != "ignore" {
+    if edited.amount_cents.is_none() || edited.needs_manual_amount {
+      return Err(wb_core::InvalidInput("manual amount confirmation required before archiving to Excel"))
+    }
+    if j.has_invoice && !buyer_matches_expected_with_uscc(j.buyer_name,j.buyer_tax_id,cfg.expected_buyer_name,cfg.expected_buyer_tax_id)
+      && !edited.remarks.contains("[buyer_confirmed]") {
+      return Err(wb_core::InvalidInput("buyer mismatch requires explicit confirmation before archiving to Excel"))
+    }
+  }
+  let sub = target_folder_for(mode,j.has_invoice,Some(p.offset_subkind.unwrap_or(j.target_folder.trim())))
+  let root = wb_core::validate_invoice_root_dir(w,resolve_path_template(w,cfg.root_dir,ctx.assistant_home))?
+  let dest = wb_core::path_join(root,sub)
+  let filename = wb_core::path_basename(j.file_path)
+  if filename.is_empty() || filename == "." || filename == ".." { return Err(wb_core::InvalidInput("invalid invoice filename")) }
+  let mut path = wb_core::path_join(dest,filename)
+  let mut moved = false
+  if !dry {
+    ensure_invoice_folders(w,root)?
+    match fs::try_lstat(w,j.file_path) {
+      Ok(Some(_)) => {
+        path = move_collision_safe(w,j.file_path,dest,j.source_sha256)?
+        moved = path != j.file_path
+      }
+      Ok(None) => ()
+      Err(e) => return Err(wb_core::Io(e.message))
+    }
+  }
+  let next = wb_core::InvoiceJobRow::{
+    ..edited, reimburse_mode:Some(mode), target_folder:sub, file_path:path,
+    item_content:match p.item_content { Some(v) => wb_core::redact(v).text, None => j.item_content },
+    status:if mode == "ignore" { "ignored" } else if dry { "archived_excel" } else { "classified_pending" },
+    excel_writeback_status:if dry { j.excel_writeback_status } else if mode == "ignore" { "pending" } else { "deferred_locked" },
+  }
+  if dry { return Ok(next) }
+  if inv_card_commit(w,store,next,p,key,false) is Err(e) {
+    if moved && fs::rename_noreplace(w,path,j.file_path).is_err() {
+      if fs::copy_file_exclusive(w,path,j.file_path).is_err() || fs::remove_file(w,path).is_err() {
+        return Err(wb_core::Io("invoice move rollback failed: " + col_error(e)))
+      }
+    }
+    return Err(e)
+  }
+  inv_card_job(store,j.id)
+}
+
+pub fn apply_card_classification(w : World, ctx : TaskContext, store : wb_core::Store,
+  p : CardCallbackPayload) -> Result[wb_core::InvoiceJobRow,wb_core::CoreError] {
+  if inv_dry(ctx) { return inv_card_classify_locked(w,ctx,store,p) }
+  let lock = wb_core::flock_acquire(w,wb_core::resolve_lock_path(w,ctx.assistant_home,"invoice_card.lock"),false)?
+  let result = inv_card_classify_locked(w,ctx,store,p)
+  // The deferred row is durable before releasing the card lock. Never nest excel.lock.
+  wb_core::flock_release(lock)
+  let j = result?
+  if j.status != "classified_pending" { return Ok(j) }
+  let _ = inv_append_pending(w,ctx,store,j)?
+  inv_card_job(store,j.id)
+}
+
+pub fn capture_dm_receipt_description(w : World, ctx : TaskContext, store : wb_core::Store,
+  sender_open_id : String, text : String, reply_to_message_id : Option[String]) -> Result[Option[Int64],wb_core::CoreError] {
+  let expected = ctx.config.channels.feishu.user_open_id.trim()
+  if expected.is_empty() || expected != sender_open_id.trim() {
+    return Err(wb_core::InvalidInput("unauthorized DM sender for receipt description"))
+  }
+  let clean = wb_core::redact(text.trim()).text
+  if clean.is_empty() { return Ok(None) }
+  let mid = reply_to_message_id.unwrap_or("")
+  let sql = "SELECT id FROM invoice_jobs WHERE has_invoice=0 AND ((?1!='' AND card_message_id=?1) OR " +
+    "status IN ('classified_pending','card_sent')) ORDER BY (?1!='' AND card_message_id=?1) DESC,id DESC LIMIT 1"
+  if inv_dry(ctx) {
+    let rows = inv_select(store,sql,[IT(mid)],1)?
+    return Ok(if rows.is_empty() { None } else { rows[0][0].to_int64() })
+  }
+  let lock = wb_core::flock_acquire(w,wb_core::resolve_lock_path(w,ctx.assistant_home,"invoice_card.lock"),false)?
+  let now = wb_core::now_rfc3339_utc(w)
+  let result = inv_tx(store,fn(db : wb_core::SqliteDb) -> Result[Option[Int64],wb_core::CoreError] {
+    let rows = inv_rows(db,sql,[IT(mid)],1)?
+    if rows.is_empty() { return Ok(None) }
+    let _ = inv_exec(db,"UPDATE invoice_jobs SET item_content=?,updated_at=? WHERE id=?",[IT(clean),IT(now),IT(rows[0][0])])?
+    Ok(rows[0][0].to_int64())
+  })
+  wb_core::flock_release(lock)
+  result
+}

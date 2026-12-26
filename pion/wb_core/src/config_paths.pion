@@ -1,0 +1,629 @@
+///| Path / string validators and path-template resolution: port of the free functions in
+///| core/src/config.rs (resolve_path_template, normalize_and_resolve_path, is_forbidden_scan_root,
+///| validate_managed_dir_for_chmod, validate_invoice_root_dir, validate_card_select_options,
+///| validate_ledger_filename, is_loopback_host, parse_notify_window, ...).
+
+import "fs"
+import "os"
+
+// ---------------------------------------------------------------------------
+// UTF-8 / Unicode helpers (Rust `str::trim`, `char::is_control`, `char::is_whitespace`)
+// ---------------------------------------------------------------------------
+
+fn cfg_codepoints(s : String) -> Array[Int] {
+  let out : Array[Int] = []
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    let b = s[i]
+    if b < 128 {
+      out.push(b)
+      i += 1
+    } else if b >= 240 && i + 3 < n {
+      out.push(((b & 7) << 18) | ((s[i + 1] & 63) << 12) | ((s[i + 2] & 63) << 6) | (s[i + 3] & 63))
+      i += 4
+    } else if b >= 224 && b < 240 && i + 2 < n {
+      out.push(((b & 15) << 12) | ((s[i + 1] & 63) << 6) | (s[i + 2] & 63))
+      i += 3
+    } else if b >= 192 && b < 224 && i + 1 < n {
+      out.push(((b & 31) << 6) | (s[i + 1] & 63))
+      i += 2
+    } else {
+      out.push(b)
+      i += 1
+    }
+  }
+  out
+}
+
+fn cfg_cps_to_string(cps : Array[Int], start : Int, end : Int) -> String {
+  let sb = StringBuilder()
+  for i in start..end {
+    let c = cps[i]
+    if c < 128 {
+      sb.write_byte(c.to_byte())
+    } else if c < 2048 {
+      sb.write_byte((192 | (c >> 6)).to_byte())
+      sb.write_byte((128 | (c & 63)).to_byte())
+    } else if c < 65536 {
+      sb.write_byte((224 | (c >> 12)).to_byte())
+      sb.write_byte((128 | ((c >> 6) & 63)).to_byte())
+      sb.write_byte((128 | (c & 63)).to_byte())
+    } else {
+      sb.write_byte((240 | (c >> 18)).to_byte())
+      sb.write_byte((128 | ((c >> 12) & 63)).to_byte())
+      sb.write_byte((128 | ((c >> 6) & 63)).to_byte())
+      sb.write_byte((128 | (c & 63)).to_byte())
+    }
+  }
+  sb.to_string()
+}
+
+fn cfg_is_control_cp(c : Int) -> Bool {
+  c < 32 || (c >= 127 && c <= 159)
+}
+
+fn cfg_is_whitespace_cp(c : Int) -> Bool {
+  (c >= 9 && c <= 13) || c == 32 || c == 133 || c == 160 || c == 5760 || (c >= 8192 && c <= 8202) ||
+  c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288
+}
+
+pub fn cfg_has_control_char(s : String) -> Bool {
+  for c in cfg_codepoints(s) {
+    if cfg_is_control_cp(c) {
+      return true
+    }
+  }
+  false
+}
+
+fn cfg_has_whitespace_char(s : String) -> Bool {
+  for c in cfg_codepoints(s) {
+    if cfg_is_whitespace_cp(c) {
+      return true
+    }
+  }
+  false
+}
+
+/// Rust `str::trim` (Unicode White_Space).
+pub fn cfg_trim(s : String) -> String {
+  let cps = cfg_codepoints(s)
+  let mut a = 0
+  let mut b = cps.length()
+  while a < b && cfg_is_whitespace_cp(cps[a]) {
+    a += 1
+  }
+  while b > a && cfg_is_whitespace_cp(cps[b - 1]) {
+    b -= 1
+  }
+  if a == 0 && b == cps.length() {
+    return s
+  }
+  cfg_cps_to_string(cps, a, b)
+}
+
+fn cfg_is_ascii_alnum(b : Int) -> Bool {
+  (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+fn cfg_trim_end_slashes(s : String) -> String {
+  let mut end = s.length()
+  while end > 0 && s[end - 1] == 47 {
+    end -= 1
+  }
+  s.slice(0, end)
+}
+
+fn cfg_split_chars(s : String, sep : Int) -> Array[String] {
+  let out : Array[String] = []
+  let mut start = 0
+  for i in 0..s.length() {
+    if s[i] == sep {
+      out.push(s.slice(start, i))
+      start = i + 1
+    }
+  }
+  out.push(s.slice(start, s.length()))
+  out
+}
+
+fn cfg_replace_char(s : String, from : Int, to : Int) -> String {
+  let sb = StringBuilder::with_capacity(s.length())
+  for i in 0..s.length() {
+    let c = s[i]
+    if c == from {
+      sb.write_byte(to.to_byte())
+    } else {
+      sb.write_byte(c.to_byte())
+    }
+  }
+  sb.to_string()
+}
+
+fn cfg_contains_dotdot_segment(path_like : String) -> Bool {
+  let norm = cfg_replace_char(path_like, 92, 47)
+  for seg in cfg_split_chars(norm, 47) {
+    if seg == ".." {
+      return true
+    }
+  }
+  false
+}
+
+fn cfg_home_env(w : World) -> String {
+  match env_get(w, "HOME") {
+    Some(h) => h
+    None => "."
+  }
+}
+
+/// Component-wise `Path::starts_with` for already-normalised absolute paths.
+pub fn cfg_path_starts_with(path : String, prefix : String) -> Bool {
+  if path == prefix {
+    return true
+  }
+  if prefix == "/" {
+    return path.starts_with("/")
+  }
+  path.starts_with(prefix + "/")
+}
+
+// ---------------------------------------------------------------------------
+// Assistant home
+// ---------------------------------------------------------------------------
+
+/// `ASSISTANT_HOME` (trimmed, non-empty) else `$HOME/.local-ai-workbench`. A non-empty `override`
+/// wins over both (used by tests and the daemon's --assistant-home style flags).
+pub fn resolve_assistant_home(w : World, override : Option[String]) -> String {
+  match override {
+    Some(o) => {
+      let t = cfg_trim(o)
+      if t.length() > 0 {
+        return t
+      }
+    }
+    None => ()
+  }
+  match env_get(w, "ASSISTANT_HOME") {
+    Some(v) => {
+      let t = cfg_trim(v)
+      if t.length() > 0 {
+        return t
+      }
+    }
+    None => ()
+  }
+  path_join(cfg_home_env(w), ".local-ai-workbench")
+}
+
+// ---------------------------------------------------------------------------
+// Path templates
+// ---------------------------------------------------------------------------
+
+fn cfg_replace_all(s : String, needle : String, value : String) -> String {
+  if needle.length() == 0 || !s.contains(needle) {
+    return s
+  }
+  let sb = StringBuilder()
+  let n = s.length()
+  let m = needle.length()
+  let mut i = 0
+  while i < n {
+    if i + m <= n && s.slice(i, i + m) == needle {
+      sb.write_string(value)
+      i += m
+    } else {
+      sb.write_byte(s[i].to_byte())
+      i += 1
+    }
+  }
+  sb.to_string()
+}
+
+fn cfg_replace_env_var_token(input : String, var_name : String, value : String) -> String {
+  let braced = "${" + var_name + "}"
+  let step1 = cfg_replace_all(input, braced, value)
+  let bare = "$" + var_name
+  if !step1.contains(bare) {
+    return step1
+  }
+  let sb = StringBuilder::with_capacity(step1.length())
+  let n = step1.length()
+  let m = bare.length()
+  let mut i = 0
+  while i < n {
+    if i + m <= n && step1.slice(i, i + m) == bare {
+      let after = i + m
+      let boundary_ok = after >= n || !(cfg_is_ascii_alnum(step1[after]) || step1[after] == 95)
+      if boundary_ok {
+        sb.write_string(value)
+        i = after
+        continue
+      }
+    }
+    sb.write_byte(step1[i].to_byte())
+    i += 1
+  }
+  sb.to_string()
+}
+
+/// Expands `~`, `~/x`, `${ASSISTANT_HOME}`/`$ASSISTANT_HOME` and `${HOME}`/`$HOME` (identifier-boundary aware).
+pub fn resolve_path_template(w : World, raw : String, assistant_home : String) -> String {
+  let trimmed = cfg_trim(raw)
+  let home = cfg_home_env(w)
+  let home_clean = if home.length() > 1 { cfg_trim_end_slashes(home) } else { home }
+  let assistant_clean = if assistant_home.length() > 1 { cfg_trim_end_slashes(assistant_home) } else { assistant_home }
+  let tilde_expanded = if trimmed == "~" {
+    home_clean
+  } else if trimmed.starts_with("~/") {
+    home_clean + "/" + trimmed.slice(2, trimmed.length())
+  } else {
+    trimmed
+  }
+  let with_assistant = cfg_replace_env_var_token(tilde_expanded, "ASSISTANT_HOME", assistant_clean)
+  cfg_replace_env_var_token(with_assistant, "HOME", home_clean)
+}
+
+/// Lexical normalisation of an absolute path; `..` above the root is rejected (None).
+fn cfg_lexical_normalize(abs : String) -> Option[String] {
+  let stack : Array[String] = []
+  for seg in cfg_split_chars(abs, 47) {
+    if seg.length() == 0 || seg == "." {
+      continue
+    }
+    if seg == ".." {
+      if stack.length() == 0 {
+        return None
+      }
+      let _ = stack.pop()
+    } else {
+      stack.push(seg)
+    }
+  }
+  if stack.length() == 0 {
+    return Some("/")
+  }
+  Some("/" + stack.join("/"))
+}
+
+/// Lexical normalisation + symlink resolution of the longest existing ancestor (resolves macOS
+/// /var -> /private/var, /tmp -> /private/tmp), re-appending the not-yet-existing tail.
+pub fn normalize_and_resolve_path(w : World, path : String) -> Option[String] {
+  if path.length() == 0 {
+    return None
+  }
+  let abs = if path.starts_with("/") {
+    path
+  } else {
+    match os::cwd(w) {
+      Ok(cwd) => path_join(cwd, path)
+      Err(_) => return None
+    }
+  }
+  let lexical = match cfg_lexical_normalize(abs) {
+    Some(l) => l
+    None => return None
+  }
+  let mut probe = lexical
+  let tail : Array[String] = []
+  while true {
+    match fs::canonicalize_existing(w, probe) {
+      Ok(canon) => {
+        let mut resolved = canon
+        let mut i = tail.length() - 1
+        while i >= 0 {
+          resolved = path_join(resolved, tail[i])
+          i -= 1
+        }
+        return Some(resolved)
+      }
+      Err(_) => ()
+    }
+    if probe == "/" {
+      return Some(lexical)
+    }
+    tail.push(path_basename(probe))
+    probe = path_parent(probe)
+  }
+  Some(lexical)
+}
+
+fn cfg_forbidden_system_dirs() -> Array[String] {
+  ["/", "/tmp", "/private/tmp", "/var", "/private/var", "/var/tmp", "/private/var/tmp", "/etc", "/private/etc", "/usr", "/System", "/Library"]
+}
+
+fn cfg_forbidden_system_prefixes() -> Array[String] {
+  ["/etc", "/private/etc", "/usr", "/System", "/Library", "/bin", "/sbin", "/dev", "/private/var/db", "/private/var/root"]
+}
+
+fn cfg_is_forbidden_system_dir(w : World, resolved : String) -> Bool {
+  for f in cfg_forbidden_system_dirs() {
+    if resolved == f {
+      return true
+    }
+  }
+  match env_get(w, "HOME") {
+    Some(home) => {
+      match normalize_and_resolve_path(w, home) {
+        Some(canon_home) => {
+          if resolved == canon_home {
+            return true
+          }
+        }
+        None => ()
+      }
+    }
+    None => ()
+  }
+  false
+}
+
+fn cfg_in_forbidden_prefix(resolved : String) -> Bool {
+  for p in cfg_forbidden_system_prefixes() {
+    if cfg_path_starts_with(resolved, p) {
+      return true
+    }
+  }
+  false
+}
+
+fn cfg_in_home_library(w : World, resolved : String) -> Bool {
+  match env_get(w, "HOME") {
+    Some(home) => {
+      match normalize_and_resolve_path(w, home) {
+        Some(canon_home) => cfg_path_starts_with(resolved, path_join(canon_home, "Library"))
+        None => false
+      }
+    }
+    None => false
+  }
+}
+
+/// True if `path` cannot be normalised or resolves to a forbidden system dir/prefix, `$HOME`,
+/// `$HOME/Library`, `/Users`, `/Volumes` or `assistant_home` itself.
+pub fn is_forbidden_scan_root(w : World, path : String, assistant_home : Option[String]) -> Bool {
+  let resolved = match normalize_and_resolve_path(w, path) {
+    Some(r) => r
+    None => return true
+  }
+  if cfg_is_forbidden_system_dir(w, resolved) || resolved == "/Volumes" || resolved == "/Users" {
+    return true
+  }
+  if cfg_in_forbidden_prefix(resolved) {
+    return true
+  }
+  if cfg_in_home_library(w, resolved) {
+    return true
+  }
+  match assistant_home {
+    Some(ah) => {
+      match normalize_and_resolve_path(w, ah) {
+        Some(canon_ah) => {
+          if resolved == canon_ah {
+            return true
+          }
+        }
+        None => ()
+      }
+    }
+    None => ()
+  }
+  false
+}
+
+/// True ONLY when `dir` resolves inside `assistant_home` or `~/Library/Application Support/LocalAIWorkbench`.
+pub fn validate_managed_dir_for_chmod(w : World, dir : String, assistant_home : String) -> Bool {
+  let resolved_dir = match normalize_and_resolve_path(w, dir) {
+    Some(r) => r
+    None => return false
+  }
+  if cfg_is_forbidden_system_dir(w, resolved_dir) {
+    return false
+  }
+  match normalize_and_resolve_path(w, assistant_home) {
+    Some(resolved_home) => {
+      if !cfg_is_forbidden_system_dir(w, resolved_home) && cfg_path_starts_with(resolved_dir, resolved_home) {
+        return true
+      }
+    }
+    None => ()
+  }
+  match env_get(w, "HOME") {
+    Some(home) => {
+      let trimmed = cfg_trim(home)
+      if trimmed.length() > 0 {
+        let app_support = path_join(path_join(path_join(trimmed, "Library"), "Application Support"), "LocalAIWorkbench")
+        match normalize_and_resolve_path(w, app_support) {
+          Some(resolved_app) => {
+            if cfg_path_starts_with(resolved_dir, resolved_app) {
+              return true
+            }
+          }
+          None => ()
+        }
+      }
+    }
+    None => ()
+  }
+  false
+}
+
+/// Rejects `/`, `/tmp`, `/etc`, `/usr`, `/System`, `/Library`, `$HOME` itself, `$HOME/Library/**` and
+/// system subtrees while permitting normal user subdirs and nested temp dirs. Returns the resolved path.
+pub fn validate_invoice_root_dir(w : World, root_dir : String) -> Result[String, CoreError] {
+  if root_dir.length() == 0 {
+    return Err(ConfigInvalid("invoice.root_dir must not be empty"))
+  }
+  let resolved = match normalize_and_resolve_path(w, root_dir) {
+    Some(r) => r
+    None => return Err(ConfigInvalid("invoice.root_dir could not be resolved: " + root_dir))
+  }
+  if cfg_is_forbidden_system_dir(w, resolved) || resolved == "/Volumes" {
+    return Err(ConfigInvalid("invoice.root_dir '" + root_dir + "' resolves to forbidden system/home root '" + resolved + "'"))
+  }
+  if cfg_in_forbidden_prefix(resolved) {
+    return Err(ConfigInvalid("invoice.root_dir '" + root_dir + "' resolves inside forbidden system directory '" + resolved + "'"))
+  }
+  if cfg_in_home_library(w, resolved) {
+    return Err(ConfigInvalid("invoice.root_dir '" + root_dir + "' resolves inside forbidden $HOME/Library directory '" + resolved + "'"))
+  }
+  Ok(resolved)
+}
+
+// ---------------------------------------------------------------------------
+// Value validators
+// ---------------------------------------------------------------------------
+
+/// Feishu Card 2.0 `select_static` option lists: <= 50 entries, each 1..=64 non-control chars, unique after trim.
+pub fn validate_card_select_options(field : String, opts : Array[String]) -> Result[Unit, CoreError] {
+  if opts.length() > 50 {
+    return Err(ConfigInvalid(field + " must contain at most 50 options, got " + opts.length().to_string()))
+  }
+  let seen : Array[String] = []
+  for raw in opts {
+    let trimmed = cfg_trim(raw)
+    if trimmed.length() == 0 || cfg_codepoints(trimmed).length() > 64 || cfg_has_control_char(trimmed) {
+      return Err(ConfigInvalid(field + " contains invalid option '" + raw + "' (must be 1..=64 non-control chars)"))
+    }
+    if seen.contains(trimmed) {
+      return Err(ConfigInvalid(field + " contains duplicate option '" + trimmed + "'"))
+    }
+    seen.push(trimmed)
+  }
+  Ok(())
+}
+
+fn cfg_lower_ascii(s : String) -> String {
+  ascii_lower(s)
+}
+
+/// A single safe `.xlsx` filename without separators, traversal, control chars or hidden/lock prefixes.
+pub fn validate_ledger_filename(name : String) -> Result[String, CoreError] {
+  let trimmed = cfg_trim(name)
+  if trimmed.length() == 0 || trimmed.contains("/") || trimmed.contains("\\") || trimmed.contains("..") ||
+  trimmed.starts_with(".") || trimmed.starts_with("~$") || cfg_has_control_char(trimmed) {
+    return Err(ConfigInvalid("invalid invoice.ledger_filename '" + name + "'"))
+  }
+  if trimmed.length() <= 5 || !cfg_lower_ascii(trimmed).ends_with(".xlsx") {
+    return Err(ConfigInvalid("invoice.ledger_filename must end with .xlsx, got '" + name + "'"))
+  }
+  Ok(trimmed)
+}
+
+pub fn is_loopback_host(host : String) -> Bool {
+  let mut a = 0
+  let mut b = host.length()
+  while a < b && host[a] == 91 {
+    a += 1
+  }
+  while b > a && host[b - 1] == 93 {
+    b -= 1
+  }
+  let t = host.slice(a, b)
+  ascii_lower(t) == "localhost" || t == "127.0.0.1" || t == "::1"
+}
+
+fn cfg_parse_hhmm(part : String) -> Option[Int] {
+  let t = cfg_trim(part)
+  let pieces = cfg_split_chars(t, 58)
+  if pieces.length() != 2 {
+    return None
+  }
+  let hs = pieces[0]
+  let ms = pieces[1]
+  if hs.length() < 1 || hs.length() > 2 || ms.length() < 1 || ms.length() > 2 {
+    return None
+  }
+  for i in 0..hs.length() {
+    if hs[i] < 48 || hs[i] > 57 {
+      return None
+    }
+  }
+  for i in 0..ms.length() {
+    if ms[i] < 48 || ms[i] > 57 {
+      return None
+    }
+  }
+  let h = match hs.to_int() {
+    Some(v) => v
+    None => return None
+  }
+  let m = match ms.to_int() {
+    Some(v) => v
+    None => return None
+  }
+  if h > 23 || m > 59 {
+    return None
+  }
+  Some(h * 60 + m)
+}
+
+/// "HH:MM-HH:MM" => (start, end) in minutes since local midnight. start == end is rejected.
+pub fn parse_notify_window(spec : String) -> Result[(Int, Int), CoreError] {
+  let parts = cfg_split_chars(cfg_trim(spec), 45)
+  if parts.length() != 2 {
+    return Err(ConfigInvalid("notify_window must be HH:MM-HH:MM, got: " + spec))
+  }
+  let start = match cfg_parse_hhmm(parts[0]) {
+    Some(s) => s
+    None => return Err(ConfigInvalid("invalid notify_window start: " + parts[0]))
+  }
+  let end = match cfg_parse_hhmm(parts[1]) {
+    Some(e) => e
+    None => return Err(ConfigInvalid("invalid notify_window end: " + parts[1]))
+  }
+  if start == end {
+    return Err(ConfigInvalid("notify_window start and end must differ, got: " + spec))
+  }
+  Ok((start, end))
+}
+
+pub fn is_valid_github_repo_slug(raw : String) -> Bool {
+  let trimmed = cfg_trim(raw)
+  if trimmed.length() == 0 || trimmed != raw {
+    return false
+  }
+  let slash = trimmed.index_of("/")
+  if slash < 0 {
+    return false
+  }
+  let owner = trimmed.slice(0, slash)
+  let repo = trimmed.slice(slash + 1, trimmed.length())
+  if owner.length() == 0 || repo.length() == 0 || repo.contains("/") {
+    return false
+  }
+  if owner == "." || owner == ".." || repo == "." || repo == ".." || trimmed.contains("..") {
+    return false
+  }
+  for i in 0..owner.length() {
+    let b = owner[i]
+    if !(cfg_is_ascii_alnum(b) || b == 45 || b == 95) {
+      return false
+    }
+  }
+  for i in 0..repo.length() {
+    let b = repo[i]
+    if !(cfg_is_ascii_alnum(b) || b == 45 || b == 95 || b == 46) {
+      return false
+    }
+  }
+  true
+}
+
+pub fn validate_integration_path(raw : String, field : String, reject_whitespace : Bool) -> Result[Unit, CoreError] {
+  let trimmed = cfg_trim(raw)
+  if trimmed.length() == 0 {
+    return Ok(())
+  }
+  if trimmed.starts_with("-") || cfg_has_control_char(trimmed) {
+    return Err(ConfigInvalid(field + " must not start with '-' or contain control characters"))
+  }
+  if reject_whitespace && cfg_has_whitespace_char(trimmed) {
+    return Err(ConfigInvalid(field + " must not contain whitespace"))
+  }
+  if cfg_contains_dotdot_segment(trimmed) {
+    return Err(ConfigInvalid(field + " must not contain '..' traversal"))
+  }
+  Ok(())
+}

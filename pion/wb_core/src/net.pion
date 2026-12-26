@@ -1,0 +1,358 @@
+///| Network interface & IP/SSRF classification matching core/src/net.rs & R1.
+
+import "dial"
+
+pub fn has_active_external_interface() -> Bool {
+  has_external_interface()
+}
+
+pub fn parse_ipv4(s : String) -> Option[(Int, Int, Int, Int)] {
+  let parts = s.split(".")
+  if parts.length() != 4 {
+    return None
+  }
+  let nums : Array[Int] = []
+  for p in parts {
+    if p.length() == 0 || p.length() > 3 {
+      return None
+    }
+    if p.length() > 1 && p[0] == 48 {
+      return None
+    }
+    let mut v = 0
+    for i in 0..p.length() {
+      let c = p[i]
+      if c < 48 || c > 57 {
+        return None
+      }
+      v = v * 10 + (c - 48)
+    }
+    if v < 0 || v > 255 {
+      return None
+    }
+    nums.push(v)
+  }
+  Some((nums[0], nums[1], nums[2], nums[3]))
+}
+
+pub fn is_disallowed_ipv4_octets(a : Int, b : Int, c : Int, d : Int) -> Bool {
+  let _ = d
+  // 0.0.0.0/8 (unspecified / "this" network)
+  if a == 0 {
+    return true
+  }
+  // 127.0.0.0/8 (loopback)
+  if a == 127 {
+    return true
+  }
+  // 10.0.0.0/8 (RFC1918)
+  if a == 10 {
+    return true
+  }
+  // 172.16.0.0/12 (RFC1918)
+  if a == 172 && b >= 16 && b <= 31 {
+    return true
+  }
+  // 192.168.0.0/16 (RFC1918)
+  if a == 192 && b == 168 {
+    return true
+  }
+  // 169.254.0.0/16 (link-local & cloud metadata)
+  if a == 169 && b == 254 {
+    return true
+  }
+  // 100.64.0.0/10 (CGNAT)
+  if a == 100 && b >= 64 && b <= 127 {
+    return true
+  }
+  // 192.0.0.0/24, 192.0.2.0/24, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24
+  if a == 192 && b == 0 && (c == 0 || c == 2) {
+    return true
+  }
+  if a == 198 && (b == 18 || b == 19) {
+    return true
+  }
+  // 224.0.0.0/4 (multicast) and 240.0.0.0/4 (reserved/broadcast)
+  if a >= 224 {
+    return true
+  }
+  false
+}
+
+pub fn is_loopback_ip(ip_raw : String) -> Bool {
+  let s = strip_brackets(ip_raw.trim())
+  match parse_ipv4(s) {
+    Some((a, _, _, _)) => return a == 127
+    None => ()
+  }
+  let low = ascii_lower(s)
+  if low == "::1" || low == "0:0:0:0:0:0:0:1" {
+    return true
+  }
+  if low.starts_with("::ffff:") {
+    match parse_ipv4(low.slice(7, low.length())) {
+      Some((a, _, _, _)) => return a == 127
+      None => ()
+    }
+  }
+  false
+}
+
+fn parse_hex_group(s : String) -> Option[Int] {
+  if s.length() == 0 || s.length() > 4 {
+    return None
+  }
+  let mut v = 0
+  for i in 0..s.length() {
+    let c = s[i]
+    let d = if c >= 48 && c <= 57 {
+      c - 48
+    } else if c >= 97 && c <= 102 {
+      c - 97 + 10
+    } else if c >= 65 && c <= 70 {
+      c - 65 + 10
+    } else {
+      return None
+    }
+    v = (v << 4) | d
+  }
+  Some(v)
+}
+
+/// Parses an IPv6 string (including `::` compression and IPv4-mapped tail) into 8 16-bit segments.
+pub fn parse_ipv6(raw : String) -> Option[Array[Int]] {
+  let s = strip_brackets(raw.trim())
+  if s.length() == 0 || !s.contains(":") {
+    return None
+  }
+  // Strip optional zone id (%en0)
+  let pct = s.index_of("%")
+  let base = if pct >= 0 { s.slice(0, pct) } else { s }
+  let mut dcolon = -1
+  let mut i = 0
+  while i + 1 < base.length() {
+    if base[i] == 58 && base[i + 1] == 58 {
+      if dcolon >= 0 {
+        return None
+      }
+      dcolon = i
+      i += 2
+    } else {
+      i += 1
+    }
+  }
+  let left_s = if dcolon >= 0 { base.slice(0, dcolon) } else { base }
+  let right_s = if dcolon >= 0 { base.slice(dcolon + 2, base.length()) } else { "" }
+
+  let left : Array[Int] = []
+  if left_s.length() > 0 {
+    let parts = left_s.split(":")
+    for idx in 0..parts.length() {
+      let p = parts[idx]
+      if idx == parts.length() - 1 && p.contains(".") && dcolon < 0 {
+        match parse_ipv4(p) {
+          Some((a, b, c, d)) => {
+            left.push((a << 8) | b)
+            left.push((c << 8) | d)
+          }
+          None => return None
+        }
+      } else {
+        match parse_hex_group(p) {
+          Some(g) => left.push(g)
+          None => return None
+        }
+      }
+    }
+  }
+
+  let right : Array[Int] = []
+  if right_s.length() > 0 {
+    let parts = right_s.split(":")
+    for idx in 0..parts.length() {
+      let p = parts[idx]
+      if idx == parts.length() - 1 && p.contains(".") {
+        match parse_ipv4(p) {
+          Some((a, b, c, d)) => {
+            right.push((a << 8) | b)
+            right.push((c << 8) | d)
+          }
+          None => return None
+        }
+      } else {
+        match parse_hex_group(p) {
+          Some(g) => right.push(g)
+          None => return None
+        }
+      }
+    }
+  }
+
+  if dcolon < 0 {
+    if left.length() != 8 {
+      return None
+    }
+    return Some(left)
+  }
+  let zeros = 8 - left.length() - right.length()
+  if zeros < 1 {
+    return None
+  }
+  let segs : Array[Int] = []
+  for g in left {
+    segs.push(g)
+  }
+  for _ in 0..zeros {
+    segs.push(0)
+  }
+  for g in right {
+    segs.push(g)
+  }
+  Some(segs)
+}
+
+pub fn is_disallowed_ip(ip_raw : String) -> Bool {
+  let s = strip_brackets(ip_raw.trim())
+  match parse_ipv4(s) {
+    Some((a, b, c, d)) => return is_disallowed_ipv4_octets(a, b, c, d)
+    None => ()
+  }
+  match parse_ipv6(s) {
+    Some(segs) => {
+      // Unspecified ::
+      let mut all_zero = true
+      for g in segs {
+        if g != 0 {
+          all_zero = false
+          break
+        }
+      }
+      if all_zero {
+        return true
+      }
+      // Loopback ::1
+      let mut first7_zero = true
+      for idx in 0..7 {
+        if segs[idx] != 0 {
+          first7_zero = false
+          break
+        }
+      }
+      if first7_zero && segs[7] == 1 {
+        return true
+      }
+      // IPv4-mapped ::ffff:a.b.c.d
+      if segs[0] == 0 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 65535 {
+        let a = (segs[6] >> 8) & 255
+        let b = segs[6] & 255
+        let c = (segs[7] >> 8) & 255
+        let d = segs[7] & 255
+        return is_disallowed_ipv4_octets(a, b, c, d)
+      }
+      // IPv4-compatible ::a.b.c.d
+      if segs[0] == 0 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0 {
+        return true
+      }
+      // Link-local fe80::/10
+      if (segs[0] & 65472) == 65152 {
+        return true
+      }
+      // Unique local fc00::/7
+      if (segs[0] & 65024) == 64512 {
+        return true
+      }
+      // Multicast ff00::/8
+      if (segs[0] & 65280) == 65280 {
+        return true
+      }
+      // NAT64 well-known 64:ff9b::/96
+      if segs[0] == 100 && segs[1] == 65435 && segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0 {
+        let a = (segs[6] >> 8) & 255
+        let b = segs[6] & 255
+        let c = (segs[7] >> 8) & 255
+        let d = segs[7] & 255
+        return is_disallowed_ipv4_octets(a, b, c, d)
+      }
+      false
+    }
+    None => true // fail closed on unparseable IP
+  }
+}
+
+pub fn is_local_or_private_host(host : String) -> Bool {
+  let trimmed = trim_trailing_dots(strip_brackets(host.trim()))
+  if trimmed.length() == 0 {
+    return true
+  }
+  let low = ascii_lower(trimmed)
+  if low == "localhost" || low.ends_with(".localhost") || low.ends_with(".local") {
+    return true
+  }
+  match parse_ipv4(trimmed) {
+    Some((a, b, c, d)) => return is_disallowed_ipv4_octets(a, b, c, d)
+    None => ()
+  }
+  if trimmed.contains(":") {
+    return is_disallowed_ip(trimmed)
+  }
+  false
+}
+
+pub fn probe_tcp_target(w : World, host : String, port : Int, timeout_ms : Int) -> Bool {
+  match dial::tcp_connect_timeout(w, host, port, timeout_ms) {
+    Ok(fd) => {
+      tcp_close(w, fd)
+      true
+    }
+    Err(_) => false
+  }
+}
+
+pub fn strip_brackets(s : String) -> String {
+  if s.length() >= 2 && s[0] == 91 && s[s.length() - 1] == 93 {
+    s.slice(1, s.length() - 1)
+  } else {
+    s
+  }
+}
+
+fn trim_trailing_dots(s : String) -> String {
+  let mut end = s.length()
+  while end > 0 && s[end - 1] == 46 {
+    end -= 1
+  }
+  s.slice(0, end)
+}
+
+pub fn ascii_lower(s : String) -> String {
+  let sb = StringBuilder::with_capacity(s.length())
+  for i in 0..s.length() {
+    let c = s[i]
+    if c >= 65 && c <= 90 {
+      sb.write_byte((c + 32).to_byte())
+    } else {
+      sb.write_byte(c.to_byte())
+    }
+  }
+  sb.to_string()
+}
+
+test "net_ip_and_ssrf_classification" {
+  if !is_disallowed_ip("127.0.0.1") { panic("loopback v4") }
+  if !is_disallowed_ip("10.0.0.1") { panic("rfc1918 10") }
+  if !is_disallowed_ip("172.16.5.1") { panic("rfc1918 172") }
+  if !is_disallowed_ip("192.168.1.1") { panic("rfc1918 192") }
+  if !is_disallowed_ip("169.254.169.254") { panic("metadata") }
+  if !is_disallowed_ip("100.64.0.1") { panic("cgnat") }
+  if !is_disallowed_ip("::1") { panic("loopback v6") }
+  if !is_disallowed_ip("::ffff:127.0.0.1") { panic("v4-mapped loopback") }
+  if !is_disallowed_ip("::ffff:169.254.169.254") { panic("v4-mapped metadata") }
+  if !is_disallowed_ip("fc00::1") { panic("ula") }
+  if !is_disallowed_ip("fe80::1") { panic("link-local v6") }
+  if is_disallowed_ip("1.1.1.1") { panic("public v4 blocked") }
+  if is_disallowed_ip("8.8.8.8") { panic("public v4 blocked") }
+  if is_disallowed_ip("2606:4700:4700::1111") { panic("public v6 blocked") }
+  if !is_loopback_ip("127.0.0.1") || !is_loopback_ip("::1") || !is_loopback_ip("::ffff:127.0.0.1") {
+    panic("loopback detection failed")
+  }
+}

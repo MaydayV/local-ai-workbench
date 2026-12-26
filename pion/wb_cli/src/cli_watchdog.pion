@@ -1,0 +1,466 @@
+///| Watchdog health checks, Chinese reason humanization, local fallback alerts,
+///| and inode-preserving oversized log rotation matching cli/src/main.rs.
+
+import "fs"
+import "os"
+import "wb_core"
+
+pub let WATCHDOG_ALERT_TITLE_ZH : String = "AI助理 后台自检告警"
+pub let MAX_LOG_FILE_BYTES : Int64 = 5242880L // 5 MiB
+
+pub struct WatchdogReport {
+  pub healthy : Bool
+  pub daemon_running : Bool
+  pub reasons : Array[String]
+  pub fallback_notified : Bool
+  pub assistant_home : String
+}
+
+fn split_once_str(s : String, sep : String) -> Option[(String, String)] {
+  let pos = s.index_of(sep)
+  if pos < 0 {
+    None
+  } else {
+    Some((s.slice(0, pos), s.slice(pos + sep.length(), s.length())))
+  }
+}
+
+fn strip_prefix_str(s : String, prefix : String) -> Option[String] {
+  if s.starts_with(prefix) {
+    Some(s.slice(prefix.length(), s.length()))
+  } else {
+    None
+  }
+}
+
+fn strip_suffix_str(s : String, suffix : String) -> String {
+  if s.ends_with(suffix) {
+    s.slice(0, s.length() - suffix.length())
+  } else {
+    s
+  }
+}
+
+pub fn humanize_watchdog_reason_zh(reason : String) -> String {
+  let trimmed = reason.trim()
+  match strip_prefix_str(trimmed, "monitor_config.json load failed: ") {
+    Some(rest) => return "配置文件 monitor_config.json 读取失败：" + rest
+    None => ()
+  }
+  if trimmed == "assistant.db missing" {
+    return "本地数据库 assistant.db 缺失"
+  }
+  if trimmed == "assistant.db SQLite/FTS5 integrity check failed" {
+    return "本地数据库完整性或全文索引校验失败"
+  }
+  match strip_prefix_str(trimmed, "assistant.db integrity query failed: ") {
+    Some(rest) => return "本地数据库完整性查询失败：" + rest
+    None => ()
+  }
+  match strip_prefix_str(trimmed, "assistant.db open/integrity failed: ") {
+    Some(rest) => return "本地数据库打开或校验失败：" + rest
+    None => ()
+  }
+  if trimmed == "health.json is stale (>24h)" {
+    return "健康状态超过 24 小时未更新"
+  }
+  if trimmed == "health.json missing valid updated_at timestamp" {
+    return "健康状态缺少有效更新时间"
+  }
+  if trimmed == "health.json reports db_integrity_ok=false" {
+    return "健康状态报告本地数据库完整性异常"
+  }
+  match strip_prefix_str(trimmed, "source ") {
+    Some(rest) => {
+      match split_once_str(rest, " has ") {
+        Some((source_key, count_part)) => {
+          let count = strip_suffix_str(count_part, " consecutive failures")
+          let label = if source_key == "collect_wechat" {
+            "微信采集"
+          } else if source_key == "collect_whatsapp" {
+            "WhatsApp 采集"
+          } else if source_key == "collect_feishu" {
+            "飞书与邮箱"
+          } else if source_key == "collect_dev" {
+            "研发与 Git"
+          } else if source_key == "pipeline_invoice" {
+            "发票流水线"
+          } else if source_key == "pipeline_voice" {
+            "录音与纪要"
+          } else if source_key == "job_digest_and_health" {
+            "晨报与自检"
+          } else {
+            source_key
+          }
+          return label + "连续失败 " + count + " 次"
+        }
+        None => ()
+      }
+    }
+    None => ()
+  }
+  if trimmed == "daemon is not running (locks/daemon.lock not held)" {
+    return "后台常驻服务未运行"
+  }
+  if trimmed == "daemon.last_heartbeat_at is stale (>24h)" {
+    return "后台服务心跳超过 24 小时未更新"
+  }
+  if trimmed == "daemon.last_heartbeat_at is missing or invalid" {
+    return "后台服务心跳时间缺失或无效"
+  }
+  if trimmed == "lark_event_connected is false in live non-paused mode" {
+    return "飞书实时事件监听未连接（正式运行中）"
+  }
+  if trimmed == "health.json is missing" {
+    return "健康状态文件缺失"
+  }
+  match strip_prefix_str(trimmed, "health.json corrupt: ") {
+    Some(rest) => return "健康状态文件已损坏：" + rest
+    None => ()
+  }
+  match strip_prefix_str(trimmed, "health.json unreadable: ") {
+    Some(rest) => return "健康状态文件无法读取：" + rest
+    None => ()
+  }
+  trimmed
+}
+
+fn trigger_osascript_argv_fallback(w : World, title : String, body : String) -> Bool {
+  let red_title = wb_core::redact(title).text.replace("\x00", "")
+  let red_body = wb_core::redact(body).text.replace("\x00", "")
+  let req = wb_core::ProcRequest::{
+    program: "osascript",
+    args: [
+      "-e",
+      "on run argv",
+      "-e",
+      "display notification (item 1 of argv) with title (item 2 of argv)",
+      "-e",
+      "end run",
+      "--",
+      red_body,
+      red_title,
+    ],
+    cwd: "",
+    extra_env: [],
+    timeout_ms: 10000,
+    max_output_bytes: 65536,
+  }
+  match wb_core::run_command(w, req) {
+    Ok(out) => !out.timed_out && out.exit_code == 0
+    Err(_) => false
+  }
+}
+
+fn copy_and_truncate_log(w : World, src_path : String, tmp_path : String, backup_path : String) -> Result[Unit, String] {
+  let src_opts = fs::OpenOptions::{ ..fs::open_options(), read: true, write: true, nofollow: true }
+  let src = match fs::open(w, src_path, src_opts) {
+    Ok(f) => f
+    Err(e) => return Err(e.message)
+  }
+  let dst_opts = fs::OpenOptions::{
+    ..fs::open_options(),
+    read: false,
+    write: true,
+    create: true,
+    truncate: true,
+    nofollow: true,
+    mode: 384, // 0o600
+  }
+  let dst = match fs::open(w, tmp_path, dst_opts) {
+    Ok(f) => f
+    Err(e) => {
+      let _ = fs::close(w, src)
+      return Err(e.message)
+    }
+  }
+
+  let mut copy_err : Option[String] = None
+  while true {
+    match fs::read(w, src, 65536) {
+      Ok(fs::ReadChunk::Data(chunk)) => {
+        match fs::write_all(w, dst, chunk) {
+          Ok(_) => ()
+          Err(e) => {
+            copy_err = Some(e.message)
+            break
+          }
+        }
+      }
+      Ok(fs::ReadChunk::Eof) => break
+      Err(e) => {
+        copy_err = Some(e.message)
+        break
+      }
+    }
+  }
+  if copy_err.is_none() {
+    let _ = fs::file_set_permissions(w, dst, 384)
+    match fs::sync(w, dst) {
+      Ok(_) => ()
+      Err(e) => copy_err = Some(e.message)
+    }
+  }
+  let _ = fs::close(w, dst)
+  match copy_err {
+    Some(msg) => {
+      let _ = fs::close(w, src)
+      let _ = fs::remove_file(w, tmp_path)
+      return Err(msg)
+    }
+    None => ()
+  }
+  match fs::rename(w, tmp_path, backup_path) {
+    Ok(_) => ()
+    Err(e) => {
+      let _ = fs::close(w, src)
+      let _ = fs::remove_file(w, tmp_path)
+      return Err(e.message)
+    }
+  }
+  let trunc_res = fs::set_len(w, src, 0L)
+  let _ = fs::close(w, src)
+  match trunc_res {
+    Ok(_) => Ok(())
+    Err(e) => Err(e.message)
+  }
+}
+
+/// Copy-truncates any regular `*.log` file under `<home>/logs/` exceeding `max_bytes`,
+/// keeping one `.1` backup (mode 0600) while preserving the original inode.
+pub fn rotate_oversized_logs(w : World, home : String, max_bytes : Int64) -> Int {
+  let logs_dir = wb_core::path_join(home, "logs")
+  match fs::lstat(w, logs_dir) {
+    Ok(meta) => {
+      match meta.kind {
+        fs::Dir => ()
+        _ => return 0
+      }
+    }
+    Err(_) => return 0
+  }
+  let entries = match fs::read_dir(w, logs_dir) {
+    Ok(es) => es
+    Err(_) => return 0
+  }
+  let mut rotated = 0
+  for ent in entries {
+    let name_str = ent.name
+    if !name_str.ends_with(".log") {
+      continue
+    }
+    let path = wb_core::path_join(logs_dir, name_str)
+    let meta = match fs::lstat(w, path) {
+      Ok(m) => m
+      Err(_) => continue
+    }
+    match meta.kind {
+      fs::File => ()
+      _ => continue
+    }
+    if meta.size <= max_bytes {
+      continue
+    }
+    let backup_path = wb_core::path_join(logs_dir, name_str + ".1")
+    match fs::lstat(w, backup_path) {
+      Ok(bm) => {
+        match bm.kind {
+          fs::File => ()
+          _ => continue
+        }
+      }
+      Err(_) => ()
+    }
+    let tmp_path = wb_core::path_join(logs_dir, "." + name_str + ".1.tmp." + os::pid(w).to_string())
+    match copy_and_truncate_log(w, path, tmp_path, backup_path) {
+      Ok(_) => rotated += 1
+      Err(err_msg) => {
+        let _ = fs::remove_file(w, tmp_path)
+        io_eprintln(w, "warn: failed to rotate oversized log file " + name_str + ": " + wb_core::redact(err_msg).text)
+      }
+    }
+  }
+  rotated
+}
+
+fn is_regular_file(w : World, p : String) -> Bool {
+  match fs::stat(w, p) {
+    Ok(m) => match m.kind { fs::File => true; _ => false }
+    Err(_) => false
+  }
+}
+
+pub fn run_watchdog(w : World, home : String, cli_dry_run : Bool, now : wb_core::NotifyTime) -> WatchdogReport {
+  rotate_oversized_logs(w, home, MAX_LOG_FILE_BYTES)
+  let daemon_lock = wb_core::resolve_lock_path(w, home, "daemon.lock")
+  let daemon_running = match wb_core::flock_acquire(w, daemon_lock, true) {
+    Ok(g) => {
+      wb_core::flock_release(g)
+      false
+    }
+    Err(wb_core::LockBusy(_)) => true
+    Err(_) => false
+  }
+
+  let reasons : Array[String] = []
+  let config : Option[wb_core::Config] = match wb_core::Config::load_snapshot(w, home) {
+    Ok(cfg) => Some(cfg)
+    Err(err) => {
+      reasons.push("monitor_config.json load failed: " + wb_core::core_error_message(err))
+      None
+    }
+  }
+
+  let db_path = wb_core::path_join(home, "assistant.db")
+  if !is_regular_file(w, db_path) {
+    reasons.push("assistant.db missing")
+  } else {
+    match wb_core::store_open(w, db_path) {
+      Ok(store) => {
+        match wb_core::check_integrity(store) {
+          Ok(integrity) => {
+            if !(integrity.sqlite_integrity_ok && integrity.fts_integrity_ok && integrity.counts_match) {
+              reasons.push("assistant.db SQLite/FTS5 integrity check failed")
+            }
+          }
+          Err(err) => reasons.push("assistant.db integrity query failed: " + wb_core::core_error_message(err))
+        }
+      }
+      Err(err) => reasons.push("assistant.db open/integrity failed: " + wb_core::core_error_message(err))
+    }
+  }
+
+  let live_non_paused = match config {
+    Some(c) => !c.global.paused && !c.global.dry_run
+    None => false
+  }
+
+  let health_path = wb_core::path_join(home, "health.json")
+  match wb_core::read_health_or_quarantine(w, health_path) {
+    Ok(health) => {
+      match wb_core::parse_rfc3339_epoch_secs(health.updated_at.trim()) {
+        Some(ts) => {
+          if now.epoch_secs - ts > 86400L {
+            reasons.push("health.json is stale (>24h)")
+          }
+        }
+        None => reasons.push("health.json missing valid updated_at timestamp")
+      }
+
+      if !health.checks.db_integrity_ok {
+        reasons.push("health.json reports db_integrity_ok=false")
+      }
+
+      for source_key in health.sources.keys() {
+        match health.sources.get(source_key) {
+          Some(src) => {
+            let enabled = match config {
+              Some(c) => {
+                match c.tasks.get(source_key) {
+                  Some(t) => t.enabled
+                  None => true
+                }
+              }
+              None => true
+            }
+            if enabled && src.consecutive_fails >= 2 {
+              reasons.push("source " + source_key + " has " + src.consecutive_fails.to_string() + " consecutive failures")
+            }
+          }
+          None => ()
+        }
+      }
+
+      let daemon_expected = live_non_paused || daemon_running || health.daemon.pid > 0
+      if daemon_expected {
+        if !daemon_running {
+          reasons.push("daemon is not running (locks/daemon.lock not held)")
+        }
+        match wb_core::parse_rfc3339_epoch_secs(health.daemon.last_heartbeat_at.trim()) {
+          Some(hb) => {
+            if now.epoch_secs - hb > 86400L {
+              reasons.push("daemon.last_heartbeat_at is stale (>24h)")
+            }
+          }
+          None => reasons.push("daemon.last_heartbeat_at is missing or invalid")
+        }
+      }
+
+      let is_direct_mode = match config {
+        Some(c) => wb_core::feishu_is_direct_api(c.channels.feishu)
+        None => health.checks.feishu_transport_mode == wb_core::FEISHU_MODE_DIRECT_API
+      }
+      let require_user_identity = match config {
+        Some(c) => wb_core::feishu_config_requires_user_identity(c)
+        None => true
+      }
+      if is_direct_mode {
+        // F11: Check bot probe result once a direct health probe has recorded feishu_transport_mode.
+        if health.checks.feishu_transport_mode == wb_core::FEISHU_MODE_DIRECT_API && !health.checks.feishu_bot_ok {
+          reasons.push("feishu direct_api bot probe unhealthy (feishu_bot_ok=false)")
+        }
+        if require_user_identity {
+          let st = health.checks.feishu_user_oauth_status
+          if st == "expired" || st == "uncertain_refresh" || st == "missing" || st == "missing_app_secret" || st == "keychain_error" || st == "error" {
+            reasons.push("feishu direct_api OAuth unhealthy: " + st)
+          }
+        }
+      }
+      if live_non_paused && health.network_online && !health.daemon.lark_event_connected {
+        reasons.push("lark_event_connected is false in live non-paused mode")
+      }
+    }
+    Err(wb_core::NotFound(_)) => {
+      reasons.push("health.json is missing")
+      if live_non_paused && !daemon_running {
+        reasons.push("daemon is not running (locks/daemon.lock not held)")
+      }
+    }
+    Err(wb_core::CorruptState(msg)) => {
+      reasons.push("health.json corrupt: " + msg)
+    }
+    Err(err) => {
+      reasons.push("health.json unreadable: " + wb_core::core_error_message(err))
+    }
+  }
+
+  let redacted_reasons : Array[String] = []
+  for r in reasons {
+    redacted_reasons.push(wb_core::redact(r).text)
+  }
+  let healthy = redacted_reasons.length() == 0
+  let effective_dry = cli_dry_run || match config {
+    Some(c) => c.global.dry_run
+    None => false
+  }
+  let mut fallback_notified = false
+  if !healthy && !effective_dry {
+    let zh_parts : Array[String] = []
+    for r in redacted_reasons {
+      zh_parts.push(humanize_watchdog_reason_zh(r))
+    }
+    let summary_zh = zh_parts.join("；")
+    match config {
+      Some(cfg) => {
+        let settings = wb_core::notify_settings_from_config(cfg)
+        match wb_core::trigger_local_fallback(w, settings, home, WATCHDOG_ALERT_TITLE_ZH, summary_zh) {
+          Ok(_) => fallback_notified = true
+          Err(_) => ()
+        }
+      }
+      None => {
+        if trigger_osascript_argv_fallback(w, WATCHDOG_ALERT_TITLE_ZH, summary_zh) {
+          fallback_notified = true
+        }
+      }
+    }
+  }
+
+  WatchdogReport::{
+    healthy: healthy,
+    daemon_running: daemon_running,
+    reasons: redacted_reasons,
+    fallback_notified: fallback_notified,
+    assistant_home: home,
+  }
+}

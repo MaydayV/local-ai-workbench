@@ -1,0 +1,62 @@
+import "wb_core"
+import "json"
+
+fn inv_helper(w : World, cfg : wb_core::Config) -> String {
+  let raw = col_first([env_get(w,"WORKBENCH_HELPER_BIN").unwrap_or(""),cfg.channels.integrations.swift_helper_bin,"workbench-helper"])
+  resolve_executable_bin(w,raw,wb_core::resolve_assistant_home(w,None))
+}
+
+pub fn extract_pdf_text_tier1(w : World, config : wb_core::Config, file : String) -> Option[String] {
+  let req = wb_core::proc_request(inv_helper(w,config),["pdf-text","--file",file])
+  let out = match wb_core::run_command(w,req) { Ok(o) => o, Err(_) => return None }
+  if out.timed_out || out.output_truncated || out.exit_code != 0 { return None }
+  let result = col_json(wb_core::proc_stdout_str(out))
+  if !col_bool(result,"ok") { return None }
+  for row in col_arr(col_get(result,"results")) {
+    if col_str(row,"file") != file || !col_bool(row,"ok") || !col_str(row,"error").trim().is_empty() { continue }
+    let text = col_str(row,"text")
+    if col_num(row,"non_whitespace_chars") >= 20L && wb_core::notify_char_count(inv_compact(text)) >= 20 {
+      return Some(text)
+    }
+  }
+  None
+}
+
+fn inv_ocr_call(w : World, bin : String, files : Array[String], found : Map[String,String]) -> Result[Unit,wb_core::CoreError] {
+  let args = ["vision-ocr","--dpi","200"]
+  for file in files { args.push("--file"); args.push(file) }
+  let timeout = if files.length() > 4 { 15000*files.length() } else { 60000 }
+  let out = wb_core::run_command(w,wb_core::ProcRequest::{..wb_core::proc_request(bin,args),timeout_ms:timeout})?
+  if out.timed_out { return Err(wb_core::Proc("vision-ocr timed out")) }
+  if out.output_truncated { return Err(wb_core::Proc("vision-ocr output truncated")) }
+  let response = col_json(wb_core::proc_stdout_str(out))
+  let rows = col_arr(col_get(response,"results"))
+  if rows.is_empty() && (!col_bool(response,"ok") || out.exit_code != 0) {
+    return Err(wb_core::Proc("invalid or failed vision-ocr response (exit="+out.exit_code.to_string()+")"))
+  }
+  let texts : Array[String] = []
+  for row in rows {
+    let file = col_str(row,"file")
+    if !files.contains(file) || !wb_core::json_opt_bool(row,"ok",true) || !col_str(row,"error").trim().is_empty() { continue }
+    texts.clear()
+    for page in col_arr(col_get(row,"pages")) {
+      if col_get(page,"text") is json::JStr(s) { texts.push(s) }
+    }
+    if !texts.is_empty() { found.set(file,texts.join("\n")) }
+  }
+  Ok(())
+}
+
+pub fn run_vision_ocr_batch(w : World, config : wb_core::Config, files : Array[String]) -> Result[Map[String,String],wb_core::CoreError] {
+  let found : Map[String,String] = Map::new()
+  if files.is_empty() { return Ok(found) }
+  let bin = inv_helper(w,config)
+  let batch = inv_ocr_call(w,bin,files,found)
+  if files.length() == 1 { batch? } else {
+    // One corrupt input cannot discard the rest of a batch.
+    for file in files {
+      if found.get(file).is_none() { let _ = inv_ocr_call(w,bin,[file],found) }
+    }
+  }
+  Ok(found)
+}

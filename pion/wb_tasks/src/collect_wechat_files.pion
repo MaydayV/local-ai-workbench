@@ -1,0 +1,493 @@
+///| collect_wechat attachment archival: base64 decoding, filename / message-id sanitising and the
+///| chunked `messages.read_file` download into `attachments/wechat/<chat-hash>/`.
+
+import "crypto"
+import "json"
+import "wb_core"
+
+pub let CW_READ_FILE_CHUNK_BYTES : Int = 786432
+pub let CW_MAX_ATTACHMENT_BYTES : Int = 31457280
+let CW_MAX_READ_FILE_CHUNKS : Int = 64
+pub let CW_MAX_FILENAME_BYTES : Int = 120
+
+pub fn cw_sha256_hex_16(input : String) -> String {
+  crypto::sha256_hex(input.to_bytes()).slice(0, 16)
+}
+
+/// Keeps ASCII alphanumerics, `_` and `-` (first 48), falling back to a SHA-256 prefix.
+pub fn cw_sanitize_msg_id(raw : String) -> String {
+  let sb = StringBuilder::with_capacity(48)
+  let mut kept = 0
+  for i in 0..raw.length() {
+    if kept >= 48 {
+      break
+    }
+    let c = raw[i]
+    let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 45
+    if ok {
+      sb.write_byte(c.to_byte())
+      kept += 1
+    }
+  }
+  let cleaned = sb.to_string()
+  if cleaned.length() == 0 {
+    cw_sha256_hex_16(raw)
+  } else {
+    cleaned
+  }
+}
+
+/// `Path::new(p).file_name()` for a `/`-separated path ("" for None).
+fn cw_path_file_name(p : String) -> String {
+  let mut last = ""
+  for comp in p.split("/") {
+    if comp.length() == 0 || comp == "." {
+      continue
+    }
+    last = comp
+  }
+  if last == ".." {
+    return ""
+  }
+  last
+}
+
+fn cw_is_char_boundary(s : String, i : Int) -> Bool {
+  i == 0 || i >= s.length() || (s[i] & 192) != 128
+}
+
+fn cw_trim_start_dots(s : String) -> String {
+  let mut a = 0
+  while a < s.length() && s[a] == 46 {
+    a += 1
+  }
+  s.slice(a, s.length())
+}
+
+fn cw_trim_underscores(s : String) -> String {
+  let mut a = 0
+  let mut b = s.length()
+  while a < b && s[a] == 95 {
+    a += 1
+  }
+  while b > a && s[b - 1] == 95 {
+    b -= 1
+  }
+  s.slice(a, b)
+}
+
+fn cw_trim_end_dot_underscore(s : String) -> String {
+  let mut b = s.length()
+  while b > 0 && (s[b - 1] == 46 || s[b - 1] == 95) {
+    b -= 1
+  }
+  s.slice(0, b)
+}
+
+pub fn cw_sanitize_attachment_filename(raw : String) -> String {
+  let normalized = raw.replace("\\", "/")
+  let base = cw_path_file_name(normalized)
+  let sb = StringBuilder::with_capacity(base.length())
+  let n = base.length()
+  let mut i = 0
+  while i < n {
+    let (cp, l) = wb_core::notify_cp_at(base, i)
+    if cp == 46 || cp == 45 || cp == 95 || wb_core::notify_is_alnum_cp(cp) {
+      sb.write_string(base.slice(i, i + l))
+    } else {
+      sb.write_string("_")
+    }
+    i += l
+  }
+  let mut cleaned = sb.to_string()
+  while cleaned.contains("..") {
+    cleaned = cleaned.replace("..", "_")
+  }
+  let trimmed = cw_trim_underscores(cw_trim_start_dots(cleaned))
+  if trimmed.length() == 0 {
+    return "attachment.bin"
+  }
+  if trimmed.length() <= CW_MAX_FILENAME_BYTES {
+    return trimmed
+  }
+  // Preserve a short extension while truncating the stem on a UTF-8 boundary.
+  let mut dot = -1
+  let mut k = trimmed.length() - 1
+  while k >= 0 {
+    if trimmed[k] == 46 {
+      dot = k
+      break
+    }
+    k -= 1
+  }
+  if dot >= 0 {
+    let stem = trimmed.slice(0, dot)
+    let ext = trimmed.slice(dot + 1, trimmed.length())
+    if ext.length() > 0 && ext.length() <= 16 && CW_MAX_FILENAME_BYTES > ext.length() + 2 {
+      let max_stem = CW_MAX_FILENAME_BYTES - ext.length() - 1
+      let mut cut = if max_stem < stem.length() { max_stem } else { stem.length() }
+      while cut > 0 && !cw_is_char_boundary(stem, cut) {
+        cut -= 1
+      }
+      let prefix = cw_trim_end_dot_underscore(stem.slice(0, cut))
+      if prefix.length() > 0 {
+        return prefix + "." + ext
+      }
+    }
+  }
+  let mut cut = if CW_MAX_FILENAME_BYTES < trimmed.length() { CW_MAX_FILENAME_BYTES } else { trimmed.length() }
+  while cut > 0 && !cw_is_char_boundary(trimmed, cut) {
+    cut -= 1
+  }
+  let truncated = cw_trim_end_dot_underscore(trimmed.slice(0, cut))
+  if truncated.length() == 0 {
+    "attachment.bin"
+  } else {
+    truncated
+  }
+}
+
+// ---------------------------------------------------------------------------
+// base64 (standard + URL-safe alphabets, strict padding)
+// ---------------------------------------------------------------------------
+
+fn cw_base64_val(b : Int) -> Int {
+  if b >= 65 && b <= 90 {
+    return b - 65
+  }
+  if b >= 97 && b <= 122 {
+    return b - 97 + 26
+  }
+  if b >= 48 && b <= 57 {
+    return b - 48 + 52
+  }
+  if b == 43 || b == 45 {
+    return 62
+  }
+  if b == 47 || b == 95 {
+    return 63
+  }
+  -1
+}
+
+fn cw_is_ascii_ws(b : Int) -> Bool {
+  b == 32 || b == 9 || b == 10 || b == 12 || b == 13
+}
+
+fn cw_b64_byte_err() -> wb_core::CoreError {
+  wb_core::Proc("invalid base64 byte")
+}
+
+pub fn cw_decode_base64(input : String) -> Result[Bytes, wb_core::CoreError] {
+  let filtered : Array[Int] = []
+  for i in 0..input.length() {
+    let b = input[i]
+    if !cw_is_ascii_ws(b) {
+      filtered.push(b)
+    }
+  }
+  let out = StringBuilder::with_capacity(filtered.length() / 4 * 3 + 3)
+  if filtered.length() == 0 {
+    return Ok(out.to_bytes())
+  }
+  let flen = filtered.length()
+  if flen % 4 == 1 {
+    return Err(wb_core::Proc("invalid base64 length in wechat messages.read_file"))
+  }
+  let mut pad = 0
+  if flen >= 2 && filtered[flen - 1] == 61 && filtered[flen - 2] == 61 {
+    pad = 2
+  } else if flen >= 1 && filtered[flen - 1] == 61 {
+    pad = 1
+  }
+  let data_len = flen - pad
+  for i in 0..data_len {
+    if filtered[i] == 61 {
+      return Err(wb_core::Proc("invalid interior padding in wechat messages.read_file base64"))
+    }
+  }
+  if pad > 0 && flen % 4 != 0 {
+    return Err(wb_core::Proc("misaligned base64 padding in wechat messages.read_file"))
+  }
+  let mut i = 0
+  while i < data_len {
+    let rem = data_len - i
+    if rem == 1 {
+      return Err(wb_core::Proc("invalid base64 trailing quantum in wechat messages.read_file"))
+    }
+    let a = cw_base64_val(filtered[i])
+    let b = cw_base64_val(filtered[i + 1])
+    if a < 0 || b < 0 {
+      return Err(cw_b64_byte_err())
+    }
+    if rem == 2 {
+      out.write_byte((((a << 2) | (b >> 4)) & 255).to_byte())
+      break
+    }
+    let c = cw_base64_val(filtered[i + 2])
+    if c < 0 {
+      return Err(cw_b64_byte_err())
+    }
+    if rem == 3 {
+      out.write_byte((((a << 2) | (b >> 4)) & 255).to_byte())
+      out.write_byte((((b << 4) | (c >> 2)) & 255).to_byte())
+      break
+    }
+    let d = cw_base64_val(filtered[i + 3])
+    if d < 0 {
+      return Err(cw_b64_byte_err())
+    }
+    out.write_byte((((a << 2) | (b >> 4)) & 255).to_byte())
+    out.write_byte((((b << 4) | (c >> 2)) & 255).to_byte())
+    out.write_byte((((c << 6) | d) & 255).to_byte())
+    i += 4
+  }
+  Ok(out.to_bytes())
+}
+
+// ---------------------------------------------------------------------------
+// read_file download
+// ---------------------------------------------------------------------------
+
+fn cw_pick(v : json::JsonValue, keys : Array[String]) -> Option[json::JsonValue] {
+  for k in keys {
+    match json::obj_get(v, k) {
+      Some(x) => return Some(x)
+      None => ()
+    }
+  }
+  None
+}
+
+fn cw_val_u64(o : Option[json::JsonValue]) -> Option[Int64] {
+  match o {
+    Some(json::JInt(n)) => if n >= 0L { Some(n) } else { None }
+    _ => None
+  }
+}
+
+fn cw_val_bool(o : Option[json::JsonValue]) -> Option[Bool] {
+  match o {
+    Some(json::JBool(b)) => Some(b)
+    _ => None
+  }
+}
+
+fn cw_val_str_trim_nonempty(o : Option[json::JsonValue]) -> Option[String] {
+  match o {
+    Some(json::JStr(s)) => {
+      let t = s.trim()
+      if t.length() == 0 { None } else { Some(t) }
+    }
+    _ => None
+  }
+}
+
+/// Downloads one attachment through `messages.read_file` (never `allow_download`), enforcing the
+/// 30 MiB cap / source_version / offset invariants fail-closed, then archives it under
+/// `<home>/attachments/wechat/<sha256-16(chat)>/<msg>_<name>` (dirs 0700, file 0600, flock).
+pub fn cw_download_and_save_attachment(
+  w : World,
+  mcp : CwMcp,
+  assistant_home : String,
+  account_id : String,
+  conversation_id : String,
+  msg_id : String,
+  att : CwAttachment,
+  fallback_file_name : Option[String],
+  instance_id : String,
+  login_generation : String,
+) -> Result[String, wb_core::CoreError] {
+  let buf = StringBuilder::with_capacity(65536)
+  let mut byte_offset = 0L
+  let mut source_version : Option[String] = None
+  let mut server_file_name : Option[String] = None
+  let mut declared_total_size : Option[Int64] = None
+  let mut finished = false
+
+  for _chunk_idx in 0..CW_MAX_READ_FILE_CHUNKS {
+    let fields : Array[json::JsonField] = [
+      json::field("account_id", json::JStr(account_id)),
+      json::field("conversation_id", json::JStr(conversation_id)),
+      json::field("media_ref", json::JStr(att.media_ref)),
+      json::field("byte_offset", json::JInt(byte_offset)),
+      json::field("byte_length", json::JInt(CW_READ_FILE_CHUNK_BYTES.to_int64())),
+      json::field("allow_download", json::JBool(false)),
+    ]
+    match source_version {
+      Some(sv) => {
+        if sv.length() > 0 {
+          fields.push(json::field("source_version", json::JStr(sv)))
+        }
+      }
+      None => ()
+    }
+    let args = cw_attach_session_ctx(json::JObj(fields), instance_id, login_generation)
+    let jv = cw_mcp_call_readonly(w, mcp, "messages.read_file", args)?
+
+    let total_size = cw_val_u64(json::obj_get(jv, "total_size"))
+    match total_size {
+      Some(ts) => {
+        if ts > CW_MAX_ATTACHMENT_BYTES.to_int64() {
+          return Err(wb_core::InvalidInput("wechat attachment total_size " + ts.to_string() + " exceeds 30 MiB cap"))
+        }
+        declared_total_size = Some(ts)
+      }
+      None => ()
+    }
+
+    match cw_val_str_trim_nonempty(json::obj_get(jv, "source_version")) {
+      Some(sv) => {
+        match source_version {
+          Some(prev) => {
+            if prev != sv {
+              return Err(wb_core::Proc("wechat attachment source_version changed mid-read"))
+            }
+          }
+          None => source_version = Some(sv)
+        }
+      }
+      None => ()
+    }
+
+    if server_file_name is None {
+      let named = cw_pick(jv, ["file_name", "filename", "name"])
+      let picked = match named {
+        Some(x) => Some(x)
+        None => {
+          match json::obj_get(jv, "resource") {
+            Some(r) => json::obj_get(r, "name")
+            None => None
+          }
+        }
+      }
+      server_file_name = cw_val_str_trim_nonempty(picked)
+    }
+
+    let blob_in_resource = match json::obj_get(jv, "resource") {
+      Some(r) => json::obj_get(r, "blob")
+      None => None
+    }
+    let b64_pick = match blob_in_resource {
+      Some(x) => Some(x)
+      None => cw_pick(jv, ["content_base64", "data", "blob"])
+    }
+    let b64 = match b64_pick {
+      Some(json::JStr(s)) => s
+      _ => return Err(wb_core::Proc("wechat messages.read_file response missing base64 chunk"))
+    }
+
+    // Pre-check the base64 payload against the remaining 30 MiB budget before decoding.
+    let remaining_bytes = if buf.length() >= CW_MAX_ATTACHMENT_BYTES { 0 } else { CW_MAX_ATTACHMENT_BYTES - buf.length() }
+    let max_non_ws_b64 = ((remaining_bytes + 2) / 3) * 4
+    let max_raw_b64 = max_non_ws_b64 + max_non_ws_b64 / 32 + 16
+    if b64.length() > max_raw_b64 {
+      return Err(wb_core::InvalidInput("wechat attachment base64 chunk exceeds remaining 30 MiB budget"))
+    }
+    let mut non_ws_len = 0
+    for i in 0..b64.length() {
+      if !cw_is_ascii_ws(b64[i]) {
+        non_ws_len += 1
+      }
+    }
+    if non_ws_len > max_non_ws_b64 {
+      return Err(wb_core::InvalidInput("wechat attachment base64 chunk exceeds remaining 30 MiB budget"))
+    }
+
+    let chunk = cw_decode_base64(b64)?
+    if buf.length() + chunk.length() > CW_MAX_ATTACHMENT_BYTES {
+      return Err(wb_core::InvalidInput("wechat attachment decoded bytes exceed 30 MiB cap"))
+    }
+    buf.write_bytes(chunk)
+
+    let eof = cw_val_bool(cw_pick(jv, ["eof", "is_eof"]))
+    let has_more = cw_val_bool(json::obj_get(jv, "has_more"))
+    let next_offset = cw_val_u64(json::obj_get(jv, "next_offset"))
+
+    let reached_total = match total_size {
+      Some(ts) => buf.length().to_int64() >= ts
+      None => false
+    }
+    if eof == Some(true) || has_more == Some(false) || reached_total {
+      finished = true
+      break
+    }
+    let next_advances = match next_offset {
+      Some(no) => no > byte_offset
+      None => false
+    }
+    let wants_more = eof == Some(false) || has_more == Some(true) || next_advances
+    if !wants_more {
+      finished = true
+      break
+    }
+    if chunk.length() == 0 {
+      return Err(wb_core::Proc("wechat messages.read_file returned empty chunk while more data remained (fail-closed)"))
+    }
+    match next_offset {
+      Some(no) => {
+        if no <= byte_offset {
+          return Err(wb_core::Proc("wechat messages.read_file next_offset did not advance"))
+        }
+        byte_offset = no
+      }
+      None => byte_offset = byte_offset + chunk.length().to_int64()
+    }
+  }
+
+  if !finished {
+    return Err(wb_core::Proc("wechat messages.read_file exceeded max chunk count"))
+  }
+  if buf.length() == 0 {
+    return Err(wb_core::Proc("wechat messages.read_file returned empty attachment"))
+  }
+  match declared_total_size {
+    Some(ts) => {
+      if buf.length().to_int64() < ts {
+        return Err(wb_core::Proc("wechat messages.read_file truncated: received " + buf.length().to_string() + " of declared " + ts.to_string() + " bytes (fail-closed)"))
+      }
+    }
+    None => ()
+  }
+
+  let raw_name = if att.file_name.trim().length() > 0 {
+    att.file_name.trim()
+  } else {
+    match server_file_name {
+      Some(s) => s
+      None => {
+        let fb = match fallback_file_name {
+          Some(f) => f.trim()
+          None => ""
+        }
+        if fb.length() > 0 { fb } else { att.media_ref.trim() }
+      }
+    }
+  }
+
+  let chat_hash = cw_sha256_hex_16(conversation_id)
+  let safe_msg_id = cw_sanitize_msg_id(msg_id)
+  let safe_name = cw_sanitize_attachment_filename(raw_name)
+  let file_basename = safe_msg_id + "_" + safe_name
+
+  let att_root = wb_core::path_join(assistant_home, "attachments")
+  let wx_root = wb_core::path_join(att_root, "wechat")
+  let chat_dir = wb_core::path_join(wx_root, chat_hash)
+  for d in [att_root, wx_root, chat_dir] {
+    wb_core::ensure_private_dir(w, d)?
+  }
+
+  let dest = wb_core::path_join(chat_dir, file_basename)
+  if wb_core::path_parent(dest) != chat_dir {
+    return Err(wb_core::InvalidInput("attachment destination escaped target directory"))
+  }
+  let lock_path = wb_core::resolve_lock_path(w, assistant_home, "wechat_attachments.lock")
+  let lock_guard = wb_core::flock_acquire(w, lock_path, false)?
+  let wrote = wb_core::atomic_write_private_bytes(w, dest, buf.to_bytes(), 384)
+  wb_core::flock_release(lock_guard)
+  match wrote {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  Ok("attachments/wechat/" + chat_hash + "/" + file_basename)
+}

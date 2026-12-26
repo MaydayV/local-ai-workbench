@@ -1,0 +1,137 @@
+///| Tests for notify_card.pion: template rendering, card redaction, URL sanitizing.
+
+import "json"
+
+fn ntf_parse(s : String) -> json::JsonValue {
+  match json::parse(s) {
+    Ok(v) => v
+    Err(e) => panic("bad test json: " + e)
+  }
+}
+
+fn ntf_str_at(v : json::JsonValue, keys : Array[String]) -> String {
+  let mut cur = v
+  for k in keys {
+    match json::obj_get(cur, k) {
+      Some(n) => cur = n
+      None => panic("missing key " + k)
+    }
+  }
+  match cur {
+    json::JStr(s) => s
+    _ => panic("not a string at " + keys.join("."))
+  }
+}
+
+test "redact_card_node_redacts_text_placeholder_and_sanitizes_urls_keeping_behaviors" {
+  let fake_sk = "sk" + "-" + "test1234567890abcdef"
+  let card = ntf_parse(
+    "{\"text\":\"Call 13800138000\",\"placeholder\":\"Enter key " + fake_sk + "\",\"card_link\":{\"url\":\"https://alice:hunter2@example.com/view?token=sec123&tab=1\"},\"open_url\":\"https://example.com/a?api_key=abc999&ok=yes\",\"behaviors\":[{\"type\":\"callback\",\"value\":{\"token\":\"keep_callback_tok\"}}]}",
+  )
+  let red = redact_card_json(card)
+  assert(!ntf_str_at(red, ["text"]).contains("13800138000"), "text redacted")
+  assert(!ntf_str_at(red, ["placeholder"]).contains(fake_sk), "placeholder redacted")
+  let link = ntf_str_at(red, ["card_link", "url"])
+  assert(!link.contains("hunter2") && !link.contains("sec123") && link.contains("tab=1"), "link: " + link)
+  let open_url = ntf_str_at(red, ["open_url"])
+  assert(!open_url.contains("abc999") && open_url.contains("ok=yes"), "open_url: " + open_url)
+  match json::obj_get(red, "behaviors") {
+    Some(b) => assert(json::stringify(b) == "[{\"type\":\"callback\",\"value\":{\"token\":\"keep_callback_tok\"}}]", "behaviors preserved byte-for-byte"),
+    None => panic("behaviors missing")
+  }
+}
+
+test "redact_card_preserves_trusted_callback_and_style_even_when_secret_like" {
+  // Callback payloads and styles are trusted interactive fields and must survive verbatim,
+  // even if they look like secrets/phones (the confirmation callback would break otherwise).
+  let card = ntf_parse(
+    "{\"schema\":\"2.0\",\"body\":{\"elements\":[{\"tag\":\"button\",\"text\":{\"tag\":\"plain_text\",\"content\":\"Call 13800138000\"},\"style\":{\"color\":\"13800138000\"},\"behaviors\":[{\"type\":\"callback\",\"value\":{\"action\":\"confirm\",\"phone\":\"13800138000\"}}]}]}}",
+  )
+  let red = redact_card_json(card)
+  let s = json::stringify(red)
+  assert(s.contains("\"phone\":\"13800138000\""), "behaviors value preserved: " + s)
+  assert(s.contains("\"color\":\"13800138000\""), "style preserved: " + s)
+  assert(!s.contains("\"content\":\"Call 13800138000\""), "visible text still redacted: " + s)
+  assert(s.contains("[PHONE_1]"), "placeholder in visible text: " + s)
+}
+
+test "redact_card_content_only_in_text_nodes_and_summary" {
+  let card = ntf_parse(
+    "{\"config\":{\"summary\":{\"content\":\"tel 13800138000\"}},\"elements\":[{\"tag\":\"markdown\",\"content\":\"a 13800000001\"},{\"tag\":\"lark_md\",\"content\":\"b 13800000002\"},{\"tag\":\"plain_text\",\"content\":\"c 13800000003\"},{\"tag\":\"div\",\"content\":\"d 13800000004\"}]}",
+  )
+  let s = json::stringify(redact_card_json(card))
+  assert(!s.contains("13800138000") && !s.contains("13800000001") && !s.contains("13800000002") && !s.contains("13800000003"), "text nodes/summary redacted: " + s)
+  // Same as Rust: `content` of non-text tags is not touched.
+  assert(s.contains("13800000004"), "div content untouched (Rust parity): " + s)
+}
+
+test "redact_card_i18n_content" {
+  let card = ntf_parse("{\"tag\":\"markdown\",\"i18n_content\":{\"zh_cn\":\"tel 13800138000\",\"en_us\":\"x\",\"n\":5}}")
+  let red = redact_card_json(card)
+  let s = json::stringify(red)
+  assert(!s.contains("13800138000"), "i18n redacted: " + s)
+  assert(s.contains("\"n\":5") && s.contains("\"en_us\":\"x\""), "non-string i18n kept: " + s)
+}
+
+test "redact_card_multi_url_array_and_nested_url_objects" {
+  let card = ntf_parse(
+    "{\"multi_url\":{\"url\":\"https://a.example/p?sig=1&x=2\",\"pc_url\":\"https://u:p@b.example/\",\"android_url\":[\"https://c.example/?password=pw\"]}}",
+  )
+  let s = json::stringify(redact_card_json(card))
+  assert(!s.contains("sig=1") && s.contains("x=2"), "sig removed: " + s)
+  assert(!s.contains("u:p@"), "userinfo removed: " + s)
+  assert(!s.contains("password=pw") && s.contains("https://c.example/"), "array url cleaned: " + s)
+}
+
+test "sanitize_card_url_cases" {
+  assert(sanitize_card_url("https://alice:hunter2@example.com/view?token=sec123&tab=1") == "https://example.com/view?tab=1", "userinfo+token")
+  assert(sanitize_card_url("https://example.com/a?api_key=1&Token=2&ACCESS_TOKEN=3&secret=4&key=5&password=6&authorization=7&sig=8&signature=9&apikey=0") == "https://example.com/a", "all sensitive removed, no dangling ?")
+  assert(sanitize_card_url("https://example.com/a?keep=1&sig=2#frag") == "https://example.com/a?keep=1#frag", "fragment kept")
+  assert(sanitize_card_url("  https://example.com/x  ") == "https://example.com/x", "trimmed")
+  assert(sanitize_card_url("https://example.com") == "https://example.com/", "path normalized")
+  // not a URL -> text redaction fallback
+  let r = sanitize_card_url("call 13800138000 now")
+  assert(!r.contains("13800138000") && r.contains("[PHONE_1]"), "fallback redaction: " + r)
+}
+
+test "render_card_template_single_pass_and_json_safe" {
+  let tpl = "{\"header\":{\"title\":{\"tag\":\"plain_text\",\"content\":\"{{title}}\"}},\"body\":[\"{{body}}\",\"{{missing}}\",\"x{{ title }}y\",\"{{{title}}\"],\"n\":1}"
+  let vars = [("title", "He said \"hi\"\nline2 \\ back"), ("{{body}}", "has {{title}} inside")]
+  let card = ntf_ok(render_card_template(tpl, vars))
+  assert(ntf_str_at(card, ["header", "title", "content"]) == "He said \"hi\"\nline2 \\ back", "value inserted verbatim")
+  match json::obj_get(card, "body") {
+    Some(json::JArr(items)) => {
+      assert(json::json_equal(items[0], json::JStr("has {{title}} inside")), "no double substitution")
+      assert(json::json_equal(items[1], json::JStr("{{missing}}")), "unknown placeholder stays")
+      assert(json::json_equal(items[2], json::JStr("x{{ title }}y")), "spaces are not normalised")
+      assert(json::json_equal(items[3], json::JStr("{He said \"hi\"\nline2 \\ back")), "triple brace: first brace literal")
+    }
+    _ => panic("body not array")
+  }
+  // rendered output is valid JSON again
+  match json::parse(json::stringify(card)) {
+    Ok(v) => assert(json::json_equal(v, card), "roundtrip")
+    Err(e) => panic(e)
+  }
+}
+
+test "render_card_template_errors" {
+  match render_card_template("[1,2]", []) {
+    Err(Notify(m)) => assert(m == "card template root must be a JSON object", m)
+    _ => panic("array root must fail")
+  }
+  match render_card_template("{bad", []) {
+    Err(Json(_)) => ()
+    _ => panic("invalid json must fail with Json")
+  }
+}
+
+test "notify_replace_placeholders_edge_cases" {
+  let m : Map[String, String] = Map::new()
+  m.set("a", "A")
+  assert(notify_replace_placeholders_single_pass("{{a}}{{a}}", m) == "AA", "twice")
+  assert(notify_replace_placeholders_single_pass("{{a", m) == "{{a", "unterminated")
+  assert(notify_replace_placeholders_single_pass("中{{a}}文", m) == "中A文", "utf8 around")
+  assert(notify_replace_placeholders_single_pass("{{{{a}}", m) == "{{A", "inner placeholder after stray braces")
+  assert(notify_replace_placeholders_single_pass("{{a}}", Map::new()) == "{{a}}", "empty vars is identity")
+}

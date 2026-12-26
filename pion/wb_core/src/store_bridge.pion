@@ -1,0 +1,444 @@
+///| Integration bridge wiring Store <-> NotifyStore, Config -> NotifySettings,
+///| and Store atomic R8 LLM quota pre-reservation <-> llm_chat_json_ex.
+
+import "fs"
+import "os"
+
+pub fn notify_settings_from_config_for_home(cfg : Config, assistant_home : String) -> NotifySettings {
+  NotifySettings::{
+    lark_cli_bin: cfg.channels.integrations.lark_cli_bin,
+    transport_mode: cfg.channels.feishu.transport_mode,
+    bot_app_id: cfg.channels.feishu.bot_app_id,
+    assistant_home: assistant_home,
+    user_open_id: cfg.channels.feishu.user_open_id,
+    swift_helper_bin: cfg.channels.integrations.swift_helper_bin,
+    notify_window: cfg.global.notify_window,
+    paused: cfg.global.paused,
+    dry_run: cfg.global.dry_run,
+    allow_hard_p0_night: cfg.global.allow_hard_p0_night,
+    flood_threshold_msgs: cfg.global.flood_threshold_msgs,
+    flood_threshold_hours: cfg.global.flood_threshold_hours,
+  }
+}
+
+pub fn notify_settings_from_config(cfg : Config) -> NotifySettings {
+  notify_settings_from_config_for_home(cfg, "")
+}
+
+fn parse_kv_counter(raw : Option[String]) -> Int {
+  match raw {
+    Some(s) => {
+      let t = s.trim()
+      if t.length() == 0 {
+        return 0
+      }
+      let mut v = 0
+      for i in 0..t.length() {
+        let c = t[i]
+        if c < 48 || c > 57 {
+          return 0
+        }
+        v = v * 10 + (c - 48)
+      }
+      v
+    }
+    None => 0
+  }
+}
+
+impl NotifyStore for Store {
+  fn is_key_blocked(self : Store, dedup_key~ : String) -> Result[Bool, CoreError] {
+    with_db(self, fn(db : SqliteDb) -> Result[Bool, CoreError] {
+      let st = sqlite_prepare(
+        db,
+        "SELECT COUNT(*) FROM notifications WHERE dedup_key = ?1 AND status IN ('sending', 'sent', 'uncertain_timeout')",
+      )?
+      let _ = stmt_bind_text(st, 1, dedup_key.trim())?
+      let has = stmt_step(st)
+      let res = match has {
+        Ok(true) => Ok(stmt_col_int64(st, 0) > 0L)
+        Ok(false) => Ok(false)
+        Err(e) => Err(e)
+      }
+      stmt_finalize(st)
+      res
+    })
+  }
+
+  fn count_queued(self : Store) -> Int {
+    match with_db(self, fn(db : SqliteDb) -> Result[Int, CoreError] {
+      let n = sqlite_query_int64(db, "SELECT COUNT(*) FROM notifications WHERE status = 'queued'")?
+      Ok(n.to_int())
+    }) {
+      Ok(n) => n
+      Err(_) => 0
+    }
+  }
+
+  fn mark_dry_run(
+    self : Store,
+    req~ : NotifyRequest,
+    title~ : String,
+    body~ : String,
+    now~ : String,
+  ) -> Result[Bool, CoreError] {
+    valid_time(now)?
+    let key = req.dedup_key.trim()
+    if key.is_empty() {
+      return Err(InvalidInput("empty dedup key"))
+    }
+    write_store(self, fn(db : SqliteDb) -> Result[Bool, CoreError] {
+      let cur = query(db, "SELECT status FROM notifications WHERE dedup_key = ?1", [Txt(key)], read_string)?
+      match first_row(cur) {
+        None => {
+          let changed = execute(
+            db,
+            "INSERT INTO notifications(dedup_key,channel,priority,title,body_summary,status,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,'dry_run',?6,?6)",
+            [Txt(key), Txt(req.channel), Txt(req.priority), scrub(title), scrub(body), Txt(now)],
+          )?
+          Ok(changed == 1)
+        }
+        Some(st_str) => {
+          if st_str == "dry_run" {
+            let changed = execute(
+              db,
+              "UPDATE notifications SET channel=?2,priority=?3,title=?4,body_summary=?5,updated_at=?6 WHERE dedup_key=?1 AND status='dry_run'",
+              [Txt(key), Txt(req.channel), Txt(req.priority), scrub(title), scrub(body), Txt(now)],
+            )?
+            Ok(changed == 1)
+          } else if st_str == "queued" || st_str == "failed" {
+            let ns_key = "dry_run:" + key
+            let ns_cur = query(db, "SELECT status FROM notifications WHERE dedup_key = ?1", [Txt(ns_key)], read_string)?
+            match first_row(ns_cur) {
+              None => {
+                let changed = execute(
+                  db,
+                  "INSERT INTO notifications(dedup_key,channel,priority,title,body_summary,status,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,'dry_run',?6,?6)",
+                  [Txt(ns_key), Txt(req.channel), Txt(req.priority), scrub(title), scrub(body), Txt(now)],
+                )?
+                Ok(changed == 1)
+              }
+              Some(ns_st) => {
+                if ns_st == "dry_run" {
+                  let changed = execute(
+                    db,
+                    "UPDATE notifications SET channel=?2,priority=?3,title=?4,body_summary=?5,updated_at=?6 WHERE dedup_key=?1 AND status='dry_run'",
+                    [Txt(ns_key), Txt(req.channel), Txt(req.priority), scrub(title), scrub(body), Txt(now)],
+                  )?
+                  Ok(changed == 1)
+                } else {
+                  Ok(false)
+                }
+              }
+            }
+          } else {
+            Ok(false)
+          }
+        }
+      }
+    })
+  }
+
+  fn defer_quiet_hours(
+    self : Store,
+    req~ : NotifyRequest,
+    title~ : String,
+    body~ : String,
+    callback_token~ : String,
+    callback_expires_at~ : Option[String],
+    payload_json~ : String,
+    available_after~ : String,
+    now~ : String,
+  ) -> Result[Bool, CoreError] {
+    let cb : Option[(String, String)] = match callback_expires_at {
+      Some(exp) if !callback_token.trim().is_empty() => Some((callback_token, exp))
+      _ => None
+    }
+    let nn = NewNotification::{
+      dedup_key: req.dedup_key,
+      channel: req.channel,
+      priority: req.priority,
+      title: title,
+      body_summary: body,
+      callback: cb,
+    }
+    enqueue_pending(self, nn, payload_json, available_after, now)
+  }
+
+  fn reserve_sending(
+    self : Store,
+    req~ : NotifyRequest,
+    title~ : String,
+    body~ : String,
+    callback_token~ : String,
+    callback_expires_at~ : Option[String],
+    now~ : String,
+  ) -> Result[Bool, CoreError] {
+    let cb : Option[(String, String)] = match callback_expires_at {
+      Some(exp) if !callback_token.trim().is_empty() => Some((callback_token, exp))
+      _ => None
+    }
+    let nn = NewNotification::{
+      dedup_key: req.dedup_key,
+      channel: req.channel,
+      priority: req.priority,
+      title: title,
+      body_summary: body,
+      callback: cb,
+    }
+    reserve_notification(self, nn, now)
+  }
+
+  fn record_sent(
+    self : Store,
+    dedup_key~ : String,
+    open_message_id~ : String,
+    done_at~ : String,
+  ) -> Result[Bool, CoreError] {
+    finish_notification(self, dedup_key, "sent", open_message_id, done_at)
+  }
+
+  fn record_confirmed_failure(
+    self : Store,
+    dedup_key~ : String,
+    done_at~ : String,
+  ) -> Result[Option[Int], CoreError] {
+    let changed = finish_notification(self, dedup_key, "failed", "", done_at)?
+    if !changed {
+      return Ok(None)
+    }
+    let raw = get_kv(self, "notify_consecutive_failures")?
+    Ok(Some(parse_kv_counter(raw)))
+  }
+
+  fn record_uncertain_timeout(
+    self : Store,
+    dedup_key~ : String,
+    done_at~ : String,
+  ) -> Result[Unit, CoreError] {
+    let _ = finish_notification(self, dedup_key, "uncertain_timeout", "", done_at)?
+    Ok(())
+  }
+
+  fn list_sending(self : Store) -> Result[Array[NotifySendingRow], CoreError] {
+    select_store(
+      self,
+      "SELECT dedup_key, updated_at FROM notifications WHERE status = 'sending'",
+      [],
+      fn(st : SqliteStmt) -> NotifySendingRow {
+        NotifySendingRow::{ dedup_key: stmt_col_text(st, 0), updated_at: stmt_col_text(st, 1) }
+      },
+    )
+  }
+
+  fn reap_stale_sending(
+    self : Store,
+    stale~ : Array[NotifySendingRow],
+    now~ : String,
+  ) -> Result[Int, CoreError] {
+    valid_time(now)?
+    write_store(self, fn(db : SqliteDb) -> Result[Int, CoreError] {
+      let mut reaped = 0
+      for r in stale {
+        let changed = execute(
+          db,
+          "UPDATE notifications SET status='uncertain_timeout', updated_at=?1 WHERE dedup_key=?2 AND status='sending' AND updated_at=?3",
+          [Txt(now), Txt(r.dedup_key), Txt(r.updated_at)],
+        )?
+        reaped += changed
+      }
+      if reaped > 0 {
+        let _ = execute(
+          db,
+          "UPDATE pending_queue SET status='cancelled', updated_at=?1 WHERE status='queued' AND dedup_key IN (SELECT dedup_key FROM notifications WHERE status='uncertain_timeout')",
+          [Txt(now)],
+        )?
+      }
+      Ok(reaped)
+    })
+  }
+
+  fn fetch_pending(
+    self : Store,
+    now~ : String,
+    force~ : Bool,
+    item_id~ : Option[Int64],
+  ) -> Result[Array[NotifyPendingRow], CoreError] {
+    let rows = list_pending_queue(self, now, force, item_id)?
+    let out : Array[NotifyPendingRow] = []
+    for r in rows {
+      out.push(NotifyPendingRow::{
+        id: r.id,
+        dedup_key: r.dedup_key,
+        priority: r.priority,
+        title: r.title,
+        payload_json: r.payload_json,
+        created_at: r.created_at,
+      })
+    }
+    Ok(out)
+  }
+
+  fn mark_flood_flushed(
+    self : Store,
+    rows~ : Array[NotifyPendingRow],
+    now~ : String,
+  ) -> Result[Unit, CoreError] {
+    let ids : Array[Int64] = []
+    for r in rows {
+      ids.push(r.id)
+    }
+    flush_pending(self, ids, now)
+  }
+
+  fn reserve_pending_item(
+    self : Store,
+    id~ : Int64,
+    dedup_key~ : String,
+    is_interactive~ : Bool,
+    refreshed_expires_at~ : String,
+    now~ : String,
+  ) -> Result[Bool, CoreError] {
+    let exp : Option[String] = if is_interactive { Some(refreshed_expires_at) } else { None }
+    let ok = reserve_pending_item(self, id, dedup_key, exp, now)?
+    if !ok {
+      let _ = cancel_pending(self, id, now)?
+    }
+    Ok(ok)
+  }
+
+  fn mark_pending_flushed(self : Store, id~ : Int64, now~ : String) -> Result[Unit, CoreError] {
+    valid_time(now)?
+    let _ = change(
+      self,
+      "UPDATE pending_queue SET status='flushed', updated_at=?1 WHERE id=?2",
+      [Txt(now), Num(id)],
+    )?
+    Ok(())
+  }
+
+  fn mark_pending_cancelled(self : Store, id~ : Int64, now~ : String) -> Result[Unit, CoreError] {
+    valid_time(now)?
+    let _ = change(
+      self,
+      "UPDATE pending_queue SET status='cancelled', updated_at=?1 WHERE id=?2",
+      [Txt(now), Num(id)],
+    )?
+    Ok(())
+  }
+
+  fn cancel_malformed_pending_item(
+    self : Store,
+    id~ : Int64,
+    dedup_key~ : String,
+    now~ : String,
+  ) -> Result[Unit, CoreError] {
+    valid_time(now)?
+    write_store(self, fn(db : SqliteDb) -> Result[Unit, CoreError] {
+      let _ = execute(
+        db,
+        "UPDATE pending_queue SET status='cancelled', updated_at=?1 WHERE id=?2",
+        [Txt(now), Num(id)],
+      )?
+      let _ = execute(
+        db,
+        "UPDATE notifications SET status='failed', updated_at=?1 WHERE dedup_key=?2 AND status='queued'",
+        [Txt(now), Txt(dedup_key.trim())],
+      )?
+      Ok(())
+    })
+  }
+}
+
+/// Executes an LLM chat call with R8 strict per-attempt atomic quota pre-reservation in SQLite.
+/// Every actual transport attempt (including retries) must commit `reserve_llm_call` first.
+pub fn llm_chat_with_store_quota(
+  w : World,
+  store : Store,
+  client : LlmClient,
+  task_id : String,
+  model_override : Option[String],
+  messages : Array[ChatMessage],
+) -> Result[LlmCompletion, LlmFailure] {
+  let usage = match current_llm_usage(w, store) {
+    Ok((d, m)) => (d.to_int(), m.to_int())
+    Err(e) => return Err(llm_fail(e, 0, false, false))
+  }
+  llm_chat_json_ex(w, client, usage, model_override, messages, fn(_attempt : Int) -> Result[Unit, CoreError] {
+    let now = now_rfc3339_local(w)
+    match reserve_llm_call(store, task_id, client.daily_call_cap.to_int64(), client.monthly_call_cap.to_int64(), now) {
+      Ok(_) => Ok(())
+      Err(e) => Err(e)
+    }
+  })
+}
+
+test "store_bridge_notify_and_r8_quota_integration" (w : World) {
+  let dir = "/tmp/wb-pion-bridge-" + os::pid(w).to_string() + "-" + clock_now_ms(w).to_string()
+  let _ = ensure_private_dir(w, dir)
+  let db_path = path_join(dir, "workbench.sqlite")
+  let store = match store_open(w, db_path) {
+    Ok(s) => s
+    Err(e) => {
+      let _ = fs::remove_all(w, dir)
+      panic(core_error_message(e))
+    }
+  }
+
+  let cfg = config_fallback_default()
+  let ns = notify_settings_from_config(cfg)
+  if ns.notify_window != cfg.global.notify_window {
+    let _ = fs::remove_all(w, dir)
+    panic("notify_settings_from_config mismatch")
+  }
+
+  // Test real SQLite Store implementing NotifyStore dry-run + reserve + uncertain_timeout
+  let req = NotifyRequest::{
+    dedup_key: "bridge:k1",
+    channel: "feishu",
+    priority: "P1",
+    title: "测试通知",
+    body_summary: "电话 13800138000",
+    is_hard_p0: false,
+    dry_run: false,
+  }
+  let now = "2026-12-25T12:00:00+08:00"
+  let reserved = match store.reserve_sending(
+    req=req,
+    title=req.title,
+    body=req.body_summary,
+    callback_token="tok_1",
+    callback_expires_at=Some("2026-12-28T12:00:00+08:00"),
+    now=now,
+  ) {
+    Ok(b) => b
+    Err(e) => {
+      let _ = fs::remove_all(w, dir)
+      panic(core_error_message(e))
+    }
+  }
+  if !reserved {
+    let _ = fs::remove_all(w, dir)
+    panic("expected reserve_sending=true")
+  }
+  let blocked = match store.is_key_blocked(dedup_key="bridge:k1") {
+    Ok(b) => b
+    Err(e) => {
+      let _ = fs::remove_all(w, dir)
+      panic(core_error_message(e))
+    }
+  }
+  if !blocked {
+    let _ = fs::remove_all(w, dir)
+    panic("expected key blocked while sending")
+  }
+  let _ = store.record_uncertain_timeout(dedup_key="bridge:k1", done_at="2026-12-25T12:01:00+08:00")
+  let still_blocked = match store.is_key_blocked(dedup_key="bridge:k1") {
+    Ok(b) => b
+    Err(_) => false
+  }
+  let _ = fs::remove_all(w, dir)
+  if !still_blocked {
+    panic("uncertain_timeout must keep dedup lock")
+  }
+}

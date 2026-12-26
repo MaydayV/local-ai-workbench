@@ -1,0 +1,509 @@
+///| entities.json: lenient parse (ConfigStore.swift / EntitiesConfig semantics: unknown keys are
+///| preserved in `extra_fields`), validation, and locked (locks/entities.lock) save / merge.
+///| `entities_load_json` is the hardened read used by the collectors (core persona/context readers).
+
+import "fs"
+import "json"
+
+let CFG_MAX_ENTITIES_JSON_BYTES : Int64 = 2097152L
+
+pub struct ProductEntity {
+  pub mut model : String
+  pub mut aliases : Array[String]
+  pub mut extra_fields : Array[json::JsonField]
+}
+
+pub struct ExcludedWorkScope {
+  pub mut work_scope : String
+  pub mut owner : String
+  pub mut note : String
+}
+
+pub struct EntitiesConfig {
+  pub mut company : String
+  pub mut products : Array[ProductEntity]
+  pub mut contacts : Array[json::JsonValue]
+  pub mut excluded_work_scopes : Array[ExcludedWorkScope]
+  pub mut extra_fields : Array[json::JsonField]
+}
+
+pub fn entities_config_default() -> EntitiesConfig {
+  EntitiesConfig::{ company: "", products: [], contacts: [], excluded_work_scopes: [], extra_fields: [] }
+}
+
+pub fn entities_path(home : String) -> String {
+  path_join(home, "entities.json")
+}
+
+fn cfg_lenient_strs(v : json::JsonValue) -> Array[String] {
+  match cfg_str_array("", v) {
+    Ok(a) => a
+    Err(_) => []
+  }
+}
+
+fn cfg_product_from_json(v : json::JsonValue) -> Option[ProductEntity] {
+  match v {
+    json::JObj(fields) => {
+      let mut model = ""
+      let mut aliases : Array[String] = []
+      let extra : Array[json::JsonField] = []
+      for f in fields {
+        if f.key == "model" {
+          match f.value {
+            json::JStr(s) => model = s
+            _ => ()
+          }
+        } else if f.key == "aliases" {
+          aliases = cfg_lenient_strs(f.value)
+        } else {
+          extra.push(f)
+        }
+      }
+      Some(ProductEntity::{ model: model, aliases: aliases, extra_fields: extra })
+    }
+    _ => None
+  }
+}
+
+fn cfg_scope_from_json(v : json::JsonValue) -> Option[ExcludedWorkScope] {
+  match v {
+    json::JObj(_) => Some(ExcludedWorkScope::{
+      work_scope: json_opt_str(v, "scope", ""),
+      owner: json_opt_str(v, "owner", ""),
+      note: json_opt_str(v, "note", ""),
+    })
+    _ => None
+  }
+}
+
+/// Swift-style lenient decode: a known key of the wrong type (or a list containing a bad element)
+/// falls back to its default; every other top-level key lands in `extra_fields` untouched.
+pub fn entities_config_from_json(v : json::JsonValue) -> Result[EntitiesConfig, String] {
+  let fields = match v {
+    json::JObj(f) => f
+    _ => return Err("entities.json root must be a JSON object")
+  }
+  let out = entities_config_default()
+  for f in fields {
+    if f.key == "company" {
+      match f.value {
+        json::JStr(s) => out.company = s
+        _ => ()
+      }
+    } else if f.key == "products" {
+      match f.value {
+        json::JArr(items) => {
+          let tmp : Array[ProductEntity] = []
+          let mut ok = true
+          for it in items {
+            match cfg_product_from_json(it) {
+              Some(p) => tmp.push(p)
+              None => ok = false
+            }
+          }
+          if ok {
+            out.products = tmp
+          }
+        }
+        _ => ()
+      }
+    } else if f.key == "contacts" {
+      match f.value {
+        json::JArr(items) => {
+          let mut ok = true
+          for it in items {
+            match it {
+              json::JObj(_) => ()
+              _ => ok = false
+            }
+          }
+          if ok {
+            out.contacts = items
+          }
+        }
+        _ => ()
+      }
+    } else if f.key == "excluded_work_scopes" {
+      match f.value {
+        json::JArr(items) => {
+          let tmp : Array[ExcludedWorkScope] = []
+          let mut ok = true
+          for it in items {
+            match cfg_scope_from_json(it) {
+              Some(s) => tmp.push(s)
+              None => ok = false
+            }
+          }
+          if ok {
+            out.excluded_work_scopes = tmp
+          }
+        }
+        _ => ()
+      }
+    } else {
+      out.extra_fields.push(f)
+    }
+  }
+  Ok(out)
+}
+
+pub fn entities_config_to_json(e : EntitiesConfig) -> json::JsonValue {
+  let products : Array[json::JsonValue] = []
+  for p in e.products {
+    let fields : Array[json::JsonField] = []
+    for x in p.extra_fields {
+      fields.push(x)
+    }
+    fields.push(json::field("model", json::JStr(p.model)))
+    fields.push(json::field("aliases", cfg_j_strs(p.aliases)))
+    products.push(json::JObj(fields))
+  }
+  let scopes : Array[json::JsonValue] = []
+  for s in e.excluded_work_scopes {
+    scopes.push(json::JObj([
+      json::field("scope", json::JStr(s.work_scope)),
+      json::field("owner", json::JStr(s.owner)),
+      json::field("note", json::JStr(s.note)),
+    ]))
+  }
+  let out : Array[json::JsonField] = []
+  for x in e.extra_fields {
+    if x.key != "company" && x.key != "products" && x.key != "contacts" && x.key != "excluded_work_scopes" {
+      out.push(x)
+    }
+  }
+  out.push(json::field("company", json::JStr(e.company)))
+  out.push(json::field("products", json::JArr(products)))
+  out.push(json::field("contacts", json::JArr(e.contacts)))
+  out.push(json::field("excluded_work_scopes", json::JArr(scopes)))
+  json::JObj(out)
+}
+
+/// Structural checks applied before saving: every product has a non-blank model without control
+/// chars, aliases are non-blank without control chars, contacts are objects, scopes have a non-blank scope.
+pub fn entities_config_validate(e : EntitiesConfig) -> Result[Unit, CoreError] {
+  if cfg_has_control_char(e.company) {
+    return Err(ConfigInvalid("entities.company must not contain control characters"))
+  }
+  for p in e.products {
+    if cfg_trim(p.model).length() == 0 || cfg_has_control_char(p.model) {
+      return Err(ConfigInvalid("entities.products[].model must be non-empty without control characters"))
+    }
+    for a in p.aliases {
+      if cfg_trim(a).length() == 0 || cfg_has_control_char(a) {
+        return Err(ConfigInvalid("entities.products['" + p.model + "'].aliases must be non-empty without control characters"))
+      }
+    }
+  }
+  for c in e.contacts {
+    match c {
+      json::JObj(_) => ()
+      _ => return Err(ConfigInvalid("entities.contacts[] must be objects"))
+    }
+  }
+  for s in e.excluded_work_scopes {
+    if cfg_trim(s.work_scope).length() == 0 {
+      return Err(ConfigInvalid("entities.excluded_work_scopes[].scope must not be empty"))
+    }
+  }
+  Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Reads
+// ---------------------------------------------------------------------------
+
+/// Hardened collector read: regular non-symlink file, <= 2 MiB, valid JSON; anything else => None.
+pub fn entities_load_json(w : World, home : String) -> Option[json::JsonValue] {
+  let path = entities_path(home)
+  match fs::try_lstat(w, path) {
+    Ok(Some(m)) => {
+      let is_file = match m.kind {
+        fs::FileKind::File => true
+        _ => false
+      }
+      if !is_file || m.size > CFG_MAX_ENTITIES_JSON_BYTES {
+        return None
+      }
+    }
+    _ => return None
+  }
+  match fs::read_to_string(w, path) {
+    Ok(s) => {
+      match json::parse(s) {
+        Ok(v) => Some(v)
+        Err(_) => None
+      }
+    }
+    Err(_) => None
+  }
+}
+
+/// Missing file => default (empty) entities; unreadable / not a JSON object => error (no quarantine).
+pub fn entities_load_config(w : World, home : String) -> Result[EntitiesConfig, CoreError] {
+  let path = entities_path(home)
+  if !fs_exists(w, path) {
+    return Ok(entities_config_default())
+  }
+  let text = match fs::read_to_string(w, path) {
+    Ok(s) => s
+    Err(e) => return Err(Io("read(" + path + "): " + e.message))
+  }
+  let v = match json::parse(text) {
+    Ok(v) => v
+    Err(e) => return Err(Json("entities.json: " + e))
+  }
+  match entities_config_from_json(v) {
+    Ok(c) => Ok(c)
+    Err(m) => Err(Json("entities.json: " + m))
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Locked writes (locks/entities.lock)
+// ---------------------------------------------------------------------------
+
+/// Existing entities.json must be a regular file holding a JSON object, else the write is refused
+/// (never clobbers a corrupt/symlinked file). Missing => Ok(None).
+fn cfg_read_entities_root_locked(w : World, path : String) -> Result[Option[json::JsonValue], CoreError] {
+  match fs::try_lstat(w, path) {
+    Ok(None) => Ok(None)
+    Ok(Some(m)) => {
+      let is_file = match m.kind {
+        fs::FileKind::File => true
+        _ => false
+      }
+      if !is_file {
+        return Err(Io("entities.json 不是普通文件（可能为符号链接），已阻止覆盖"))
+      }
+      let text = match fs::read_to_string(w, path) {
+        Ok(s) => s
+        Err(e) => return Err(Io("read(" + path + "): " + e.message))
+      }
+      match json::parse(text) {
+        Ok(json::JObj(f)) => Ok(Some(json::JObj(f)))
+        _ => Err(Io("entities.json 解析失败，已阻止覆盖"))
+      }
+    }
+    Err(e) => Err(Io("stat(entities.json) failed: " + e.message))
+  }
+}
+
+fn cfg_write_entities_json(w : World, path : String, v : json::JsonValue) -> Result[Unit, CoreError] {
+  let _ = atomic_write_private_bytes(w, path, (cfg_json_pretty(v) + "\n").to_bytes(), 384)?
+  Ok(())
+}
+
+pub fn entities_save_config(w : World, home : String, e : EntitiesConfig) -> Result[Unit, CoreError] {
+  entities_config_validate(e)?
+  let path = entities_path(home)
+  let body = entities_config_to_json(e)
+  let g = flock_acquire(w, resolve_lock_path(w, home, "entities.lock"), false)?
+  let r = match cfg_read_entities_root_locked(w, path) {
+    Ok(_) => cfg_write_entities_json(w, path, body)
+    Err(err) => Err(err)
+  }
+  flock_release(g)
+  r
+}
+
+/// Strips control/format characters (bidi, zero-width), collapses whitespace to single spaces
+/// and caps the length at `max_chars` code points.
+pub fn entities_sanitize_chat_name(raw : String, max_chars : Int) -> String {
+  let kept : Array[Int] = []
+  for c in cfg_codepoints(raw) {
+    let cc = cfg_is_control_cp(c)
+    let cf = c == 173 || (c >= 1536 && c <= 1541) || c == 1564 || c == 1757 || c == 1807 || c == 2274 || c == 6158 ||
+    (c >= 8203 && c <= 8207) || (c >= 8234 && c <= 8238) || (c >= 8288 && c <= 8292) || (c >= 8294 && c <= 8303) ||
+    c == 65279 || (c >= 65529 && c <= 65531) || c == 917505 || (c >= 917536 && c <= 917631)
+    if cc || cf {
+      if c == 9 || c == 10 || c == 13 {
+        kept.push(c)
+      }
+    } else {
+      kept.push(c)
+    }
+  }
+  let words : Array[Array[Int]] = []
+  let mut cur : Array[Int] = []
+  for c in kept {
+    if cfg_is_whitespace_cp(c) {
+      if cur.length() > 0 {
+        words.push(cur)
+        cur = []
+      }
+    } else {
+      cur.push(c)
+    }
+  }
+  if cur.length() > 0 {
+    words.push(cur)
+  }
+  let joined : Array[Int] = []
+  for i in 0..words.length() {
+    if i > 0 {
+      joined.push(32)
+    }
+    for c in words[i] {
+      joined.push(c)
+    }
+  }
+  if joined.length() <= max_chars {
+    return cfg_cps_to_string(joined, 0, joined.length())
+  }
+  cfg_trim(cfg_cps_to_string(joined, 0, max_chars))
+}
+
+fn cfg_obj_or_empty(root : json::JsonValue, key : String, label : String) -> Result[json::JsonValue, CoreError] {
+  match json::obj_get(root, key) {
+    None => Ok(json::JObj([]))
+    Some(json::JNull) => Ok(json::JObj([]))
+    Some(json::JObj(f)) => Ok(json::JObj(f))
+    Some(_) => Err(Io("entities.json 的 " + label + " 不是对象，已阻止覆盖"))
+  }
+}
+
+/// Atomically merges sanitized `chat_names` and per-chat `chat_catalog` entries into entities.json under
+/// entities.lock, preserving every other key; refuses symlinks / corrupt JSON / non-object maps;
+/// writes only when something changed. Returns (all string chat_names, chat_catalog object).
+pub fn entities_merge_chat_metadata(
+  w : World,
+  home : String,
+  chat_names : Map[String, String],
+  chat_catalog : Map[String, json::JsonValue],
+) -> Result[(Map[String, String], json::JsonValue), CoreError] {
+  let sanitized : Map[String, String] = Map::new()
+  for raw_id in json::sorted_keys(chat_names) {
+    let cid = cfg_trim(raw_id)
+    let name = match chat_names.get(raw_id) {
+      Some(n) => entities_sanitize_chat_name(n, 120)
+      None => ""
+    }
+    if cid.length() > 0 && name.length() > 0 {
+      sanitized.set(cid, name)
+    }
+  }
+  if sanitized.length() == 0 && chat_catalog.length() == 0 {
+    let empty : Map[String, String] = Map::new()
+    return Ok((empty, json::JObj([])))
+  }
+  let path = entities_path(home)
+  let g = flock_acquire(w, resolve_lock_path(w, home, "entities.lock"), false)?
+  let r = cfg_merge_chat_metadata_locked(w, path, sanitized, chat_catalog)
+  flock_release(g)
+  r
+}
+
+fn cfg_merge_chat_metadata_locked(
+  w : World,
+  path : String,
+  sanitized : Map[String, String],
+  chat_catalog : Map[String, json::JsonValue],
+) -> Result[(Map[String, String], json::JsonValue), CoreError] {
+  let mut root = match cfg_read_entities_root_locked(w, path)? {
+    Some(r) => r
+    None => json::JObj([])
+  }
+  let mut names_obj = cfg_obj_or_empty(root, "chat_names", "chat_names")?
+  let mut catalog_obj = cfg_obj_or_empty(root, "chat_catalog", "chat_catalog")?
+  let had_names = json::obj_get(root, "chat_names").is_some()
+  let had_catalog = json::obj_get(root, "chat_catalog").is_some()
+  let mut dirty = false
+  for cid in json::sorted_keys(sanitized) {
+    let name = match sanitized.get(cid) {
+      Some(n) => n
+      None => ""
+    }
+    let same = match json::obj_get(names_obj, cid) {
+      Some(json::JStr(s)) => s == name
+      _ => false
+    }
+    if !same {
+      names_obj = cfg_obj_set(names_obj, cid, json::JStr(name))
+      dirty = true
+    }
+  }
+  for raw_id in json::sorted_keys(chat_catalog) {
+    let cid = cfg_trim(raw_id)
+    if cid.length() == 0 {
+      continue
+    }
+    let incoming = match chat_catalog.get(raw_id) {
+      Some(x) => x
+      None => json::JObj([])
+    }
+    let existing = json::obj_get(catalog_obj, cid)
+    let mut entry = match existing {
+      Some(json::JObj(f)) => json::JObj(f)
+      _ => json::JObj([])
+    }
+    let mut changed = existing.is_none()
+    match incoming {
+      json::JObj(fields) => {
+        for f in fields {
+          let cur = json::obj_get(entry, f.key)
+          match f.value {
+            json::JStr(sv) => {
+              let same = match cur {
+                Some(json::JStr(c)) => c == sv
+                _ => false
+              }
+              if !same {
+                entry = cfg_obj_set(entry, f.key, f.value)
+                changed = true
+              }
+            }
+            json::JBool(bv) => {
+              let same = match cur {
+                Some(json::JBool(c)) => c == bv
+                _ => false
+              }
+              if !same {
+                entry = cfg_obj_set(entry, f.key, f.value)
+                changed = true
+              }
+            }
+            _ => {
+              entry = cfg_obj_set(entry, f.key, f.value)
+              changed = true
+            }
+          }
+        }
+      }
+      _ => ()
+    }
+    if changed {
+      catalog_obj = cfg_obj_set(catalog_obj, cid, entry)
+      dirty = true
+    }
+  }
+  if dirty {
+    if sanitized.length() > 0 || had_names {
+      root = cfg_obj_set(root, "chat_names", names_obj)
+    }
+    if chat_catalog.length() > 0 || had_catalog {
+      root = cfg_obj_set(root, "chat_catalog", catalog_obj)
+    }
+    cfg_write_entities_json(w, path, root)?
+  }
+  let result : Map[String, String] = Map::new()
+  match names_obj {
+    json::JObj(fields) => {
+      for f in fields {
+        match f.value {
+          json::JStr(s) => result.set(f.key, s)
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  Ok((result, catalog_obj))
+}
+
+pub fn entities_merge_chat_names(w : World, home : String, updates : Map[String, String]) -> Result[Map[String, String], CoreError] {
+  let empty : Map[String, json::JsonValue] = Map::new()
+  let (names, _) = entities_merge_chat_metadata(w, home, updates, empty)?
+  Ok(names)
+}

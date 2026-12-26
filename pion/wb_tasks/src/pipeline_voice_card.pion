@@ -1,0 +1,861 @@
+///| Voice confirmation card pending-job persistence, deferred message_id lookup/binding,
+///| Feishu card callback handling (with atomic SQLite tx + idempotency + flock),
+///| and voice record speaker / voiceprint binding mirroring tasks/src/pipeline_voice.rs.
+
+import "fs"
+import "json"
+import "wb_core"
+
+// ---------------------------------------------------------------------------
+// Scoped SQLite Helpers (single-tx BEGIN IMMEDIATE for multi-table callbacks)
+// ---------------------------------------------------------------------------
+
+enum PvSqlArg {
+  PvTxt(String)
+  PvNum(Int64)
+}
+
+fn pv_db[T](
+  store : wb_core::Store,
+  write : Bool,
+  op : (wb_core::SqliteDb) -> Result[T, wb_core::CoreError],
+) -> Result[T, wb_core::CoreError] {
+  let flags = if write { wb_core::SQLITE_OPEN_READWRITE } else { wb_core::SQLITE_OPEN_READONLY }
+  let db = wb_core::sqlite_open_flags(store.db_path, flags | wb_core::SQLITE_OPEN_FULLMUTEX | 16777216)?
+  let res = match wb_core::sqlite_busy_timeout(db, 5000) {
+    Err(e) => Err(e)
+    Ok(_) => op(db)
+  }
+  wb_core::sqlite_close(db)?
+  res
+}
+
+fn pv_tx[T](
+  store : wb_core::Store,
+  op : (wb_core::SqliteDb) -> Result[T, wb_core::CoreError],
+) -> Result[T, wb_core::CoreError] {
+  pv_db(store, true, fn(db : wb_core::SqliteDb) -> Result[T, wb_core::CoreError] {
+    wb_core::sqlite_exec(db, "PRAGMA foreign_keys=ON; BEGIN IMMEDIATE")?
+    match op(db) {
+      Ok(v) => {
+        wb_core::sqlite_exec(db, "COMMIT")?
+        Ok(v)
+      }
+      Err(e) => {
+        let _ = wb_core::sqlite_exec(db, "ROLLBACK")
+        Err(e)
+      }
+    }
+  })
+}
+
+fn pv_bind_args(st : wb_core::SqliteStmt, args : Array[PvSqlArg]) -> Result[Unit, wb_core::CoreError] {
+  for i, a in args {
+    match a {
+      PvTxt(s) => wb_core::stmt_bind_text(st, i + 1, s)?
+      PvNum(n) => wb_core::stmt_bind_int64(st, i + 1, n)?
+    }
+  }
+  Ok(())
+}
+
+fn pv_query_strings(
+  db : wb_core::SqliteDb,
+  sql : String,
+  args : Array[PvSqlArg],
+) -> Result[Array[String], wb_core::CoreError] {
+  let st = wb_core::sqlite_prepare(db, sql)?
+  let res : Result[Array[String], wb_core::CoreError] = match pv_bind_args(st, args) {
+    Err(e) => Err(e)
+    Ok(_) => {
+      let out : Array[String] = []
+      let mut err_opt : Option[wb_core::CoreError] = None
+      while true {
+        match wb_core::stmt_step(st) {
+          Ok(true) => out.push(wb_core::stmt_col_text(st, 0))
+          Ok(false) => break
+          Err(e) => {
+            err_opt = Some(e)
+            break
+          }
+        }
+      }
+      match err_opt {
+        Some(e) => Err(e)
+        None => Ok(out)
+      }
+    }
+  }
+  wb_core::stmt_finalize(st)
+  res
+}
+
+fn pv_exec(
+  db : wb_core::SqliteDb,
+  sql : String,
+  args : Array[PvSqlArg],
+) -> Result[Int, wb_core::CoreError] {
+  let st = wb_core::sqlite_prepare(db, sql)?
+  let res : Result[Int, wb_core::CoreError] = match pv_bind_args(st, args) {
+    Err(e) => Err(e)
+    Ok(_) => match wb_core::stmt_step(st) {
+      Ok(_) => Ok(wb_core::sqlite_changes(db))
+      Err(e) => Err(e)
+    }
+  }
+  wb_core::stmt_finalize(st)
+  res
+}
+
+// ---------------------------------------------------------------------------
+// Pending Job Persistence & Deferred Card Message ID Binding
+// ---------------------------------------------------------------------------
+
+fn pv_write_pending_voice_job(
+  w : World,
+  assistant_home : String,
+  job : PendingVoiceJob,
+) -> Result[String, wb_core::CoreError] {
+  if !is_safe_voice_job_id(job.voice_job_id) {
+    return Err(wb_core::InvalidInput("invalid voice_job_id: must match [A-Za-z0-9_-]+"))
+  }
+  let lock_path = wb_core::resolve_lock_path(w, assistant_home, "voice_job_" + job.voice_job_id + ".lock")
+  let lk = wb_core::flock_acquire(w, lock_path, false)?
+  let pending_dir = wb_core::path_join(assistant_home, "voice_pending")
+  let res : Result[String, wb_core::CoreError] = match wb_core::ensure_private_dir(w, pending_dir) {
+    Err(e) => Err(e)
+    Ok(_) => {
+      let job_path = wb_core::path_join(pending_dir, job.voice_job_id + ".json")
+      let encoded = json::stringify(pending_voice_job_to_json(job)) + "\n"
+      match wb_core::atomic_write_private_str(w, job_path, encoded, 384) {
+        Ok(_) => Ok(job_path)
+        Err(e) => Err(e)
+      }
+    }
+  }
+  wb_core::flock_release(lk)
+  res
+}
+
+pub fn lookup_sent_voice_card_message_id(
+  store : wb_core::Store,
+  voice_job_id : String,
+) -> Result[Option[String], wb_core::CoreError] {
+  if !is_safe_voice_job_id(voice_job_id) {
+    return Ok(None)
+  }
+  let dedup_key = "voice-confirm-" + voice_job_id
+  let rows = pv_db(store, false, fn(db : wb_core::SqliteDb) -> Result[Array[String], wb_core::CoreError] {
+    pv_query_strings(
+      db,
+      "SELECT open_message_id FROM notifications WHERE dedup_key = ?1 AND status = 'sent'",
+      [PvTxt(dedup_key)],
+    )
+  })?
+  if rows.length() == 0 {
+    return Ok(None)
+  }
+  let msg = rows[0].trim()
+  if msg.length() == 0 { Ok(None) } else { Ok(Some(msg)) }
+}
+
+fn pv_resolve_contained_pending_job_path(
+  w : World,
+  assistant_home : String,
+  voice_job_id : String,
+) -> Result[Option[String], wb_core::CoreError] {
+  let pending_dir = wb_core::path_join(assistant_home, "voice_pending")
+  let job_path = wb_core::path_join(pending_dir, voice_job_id + ".json")
+  if !fs_exists(w, job_path) {
+    return Ok(None)
+  }
+  let pending_dir_canon = match fs::canonicalize_existing(w, pending_dir) {
+    Ok(p) => p
+    Err(e) => return Err(wb_core::Io("canonicalize(" + pending_dir + "): " + e.message))
+  }
+  let job_path_canon = match fs::canonicalize_existing(w, job_path) {
+    Ok(p) => p
+    Err(e) => return Err(wb_core::Io("canonicalize(" + job_path + "): " + e.message))
+  }
+  if !wb_core::cfg_path_starts_with(job_path_canon, pending_dir_canon) || !pv_is_regular_file(w, job_path_canon) {
+    return Err(wb_core::InvalidInput("pending voice job path escapes voice_pending directory"))
+  }
+  Ok(Some(job_path_canon))
+}
+
+fn pv_read_pending_voice_job(w : World, job_path : String) -> Result[PendingVoiceJob, wb_core::CoreError] {
+  let raw = match fs::read_to_string(w, job_path) {
+    Ok(s) => s
+    Err(e) => return Err(wb_core::Io("read(" + job_path + "): " + e.message))
+  }
+  let jv = match json::parse(raw) {
+    Ok(v) => v
+    Err(e) => return Err(wb_core::Json(e))
+  }
+  match pending_voice_job_from_json(jv) {
+    Ok(job) => Ok(job)
+    Err(e) => Err(wb_core::Json(e))
+  }
+}
+
+/// Binds a flushed/sent `open_message_id` onto an unbound pending voice confirmation job.
+/// Called directly by Wave 4 `scheduler.pion` and `daemon.pion`.
+pub fn bind_deferred_voice_card_message_id(
+  w : World,
+  assistant_home : String,
+  dedup_key : String,
+  open_message_id : String,
+) -> Result[Bool, wb_core::CoreError] {
+  if !dedup_key.starts_with("voice-confirm-") {
+    return Ok(false)
+  }
+  let voice_job_id = dedup_key.slice(14, dedup_key.length())
+  let msg_id = open_message_id.trim()
+  if msg_id.length() == 0 || !is_safe_voice_job_id(voice_job_id) {
+    return Ok(false)
+  }
+  let lock_path = wb_core::resolve_lock_path(w, assistant_home, "voice_job_" + voice_job_id + ".lock")
+  let lk = wb_core::flock_acquire(w, lock_path, false)?
+  let res : Result[Bool, wb_core::CoreError] = match pv_resolve_contained_pending_job_path(w, assistant_home, voice_job_id) {
+    Err(e) => Err(e)
+    Ok(None) => Ok(false)
+    Ok(Some(job_path_canon)) => {
+      match pv_read_pending_voice_job(w, job_path_canon) {
+        Err(e) => Err(e)
+        Ok(job) => {
+          if job.voice_job_id != voice_job_id ||
+            job.status != "pending_confirm" ||
+            job.card_message_id.trim().length() > 0 {
+            Ok(false)
+          } else {
+            job.card_message_id = msg_id
+            let encoded = json::stringify(pending_voice_job_to_json(job)) + "\n"
+            match wb_core::atomic_write_private_str(w, job_path_canon, encoded, 384) {
+              Ok(_) => Ok(true)
+              Err(e) => Err(e)
+            }
+          }
+        }
+      }
+    }
+  }
+  wb_core::flock_release(lk)
+  res
+}
+
+fn pv_update_pending_card_message_id(
+  w : World,
+  assistant_home : String,
+  voice_job_id : String,
+  open_message_id : String,
+) -> Result[Unit, wb_core::CoreError] {
+  let dedup_key = "voice-confirm-" + voice_job_id
+  let _ = bind_deferred_voice_card_message_id(w, assistant_home, dedup_key, open_message_id)?
+  Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Locked 0600 Redacted Markdown Appenders
+// ---------------------------------------------------------------------------
+
+fn pv_append_redacted_markdown_idempotent_0600(
+  w : World,
+  assistant_home : String,
+  lock_name : String,
+  path : String,
+  marker : String,
+  content : String,
+) -> Result[Bool, wb_core::CoreError] {
+  let lock_path = wb_core::resolve_lock_path(w, assistant_home, lock_name)
+  let lk = wb_core::flock_acquire(w, lock_path, false)?
+  let res = pv_append_idempotent_inner(w, path, marker, content)
+  wb_core::flock_release(lk)
+  res
+}
+
+fn pv_append_idempotent_inner(
+  w : World,
+  path : String,
+  marker : String,
+  content : String,
+) -> Result[Bool, wb_core::CoreError] {
+  let parent = wb_core::path_parent(path)
+  if parent.length() > 0 && parent != "." {
+    match fs::create_dir_all(w, parent) {
+      Ok(_) => ()
+      Err(e) => return Err(wb_core::Io("create_dir_all(" + parent + "): " + e.message))
+    }
+  }
+  if pv_is_regular_file(w, path) {
+    let existing = match fs::read_to_string(w, path) {
+      Ok(s) => s
+      Err(e) => return Err(wb_core::Io("read(" + path + "): " + e.message))
+    }
+    if existing.contains(marker) {
+      return Ok(false)
+    }
+  }
+  let red_body = wb_core::redact(content).text
+  let entry = "\n" + marker + "\n" + red_body
+  let opts = fs::OpenOptions::{ ..fs::open_options(), read: false, append: true, create: true, mode: 384 }
+  let f = match fs::open(w, path, opts) {
+    Ok(h) => h
+    Err(e) => return Err(wb_core::Io("open(" + path + "): " + e.message))
+  }
+  let wr = match fs::write_str(w, f, entry) {
+    Ok(_) => match fs::sync(w, f) {
+      Ok(_) => Ok(())
+      Err(e) => Err(wb_core::Io("sync(" + path + "): " + e.message))
+    }
+    Err(e) => Err(wb_core::Io("write(" + path + "): " + e.message))
+  }
+  let _ = fs::close(w, f)
+  wr?
+  wb_core::chmod_path(path, 384)?
+  Ok(true)
+}
+
+fn pv_append_redacted_markdown_0600(
+  w : World,
+  assistant_home : String,
+  lock_name : String,
+  path : String,
+  content : String,
+) -> Result[Unit, wb_core::CoreError] {
+  let lock_path = wb_core::resolve_lock_path(w, assistant_home, lock_name)
+  let lk = wb_core::flock_acquire(w, lock_path, false)?
+  let res = pv_append_raw_inner(w, path, content)
+  wb_core::flock_release(lk)
+  res
+}
+
+fn pv_append_raw_inner(w : World, path : String, content : String) -> Result[Unit, wb_core::CoreError] {
+  let parent = wb_core::path_parent(path)
+  if parent.length() > 0 && parent != "." {
+    match fs::create_dir_all(w, parent) {
+      Ok(_) => ()
+      Err(e) => return Err(wb_core::Io("create_dir_all(" + parent + "): " + e.message))
+    }
+  }
+  let red = wb_core::redact(content).text
+  let opts = fs::OpenOptions::{ ..fs::open_options(), read: false, append: true, create: true, mode: 384 }
+  let f = match fs::open(w, path, opts) {
+    Ok(h) => h
+    Err(e) => return Err(wb_core::Io("open(" + path + "): " + e.message))
+  }
+  let wr = match fs::write_str(w, f, red) {
+    Ok(_) => match fs::sync(w, f) {
+      Ok(_) => Ok(())
+      Err(e) => Err(wb_core::Io("sync(" + path + "): " + e.message))
+    }
+    Err(e) => Err(wb_core::Io("write(" + path + "): " + e.message))
+  }
+  let _ = fs::close(w, f)
+  wr?
+  wb_core::chmod_path(path, 384)?
+  Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Voice Card Callback Handler
+// ---------------------------------------------------------------------------
+
+fn pv_normalize_item_priority(raw : String) -> String {
+  match raw.trim() {
+    "P0" => "P0"
+    "P1" => "P1"
+    "P3" => "P3"
+    _ => "P2"
+  }
+}
+
+fn pv_normalize_provenance(raw : String) -> String {
+  if raw.trim() == "user_direct" { "user_direct" } else { "external_untrusted" }
+}
+
+fn pv_normalize_promise_direction(raw : String) -> String {
+  match raw.trim() {
+    "they_owe" => "they_owe"
+    "outbound" => "outbound"
+    "inbound" => "inbound"
+    _ => "i_owe"
+  }
+}
+
+fn pv_normalize_promise_status(raw : String) -> String {
+  match raw.trim() {
+    "doing" => "doing"
+    "overdue" => "overdue"
+    "open" => "open"
+    "done" => "done"
+    "cancelled" => "cancelled"
+    _ => "todo"
+  }
+}
+
+pub fn handle_voice_card_callback(
+  w : World,
+  ctx : TaskContext,
+  store : wb_core::Store,
+  operator_open_id : String,
+  voice_job_id : String,
+  action : String,
+  open_message_id : Option[String],
+) -> Result[VoiceCallbackOutcome, wb_core::CoreError] {
+  let expected_uid = ctx.config.channels.feishu.user_open_id.trim()
+  if expected_uid.length() == 0 || operator_open_id.trim() != expected_uid {
+    return Err(wb_core::InvalidInput("unauthorized voice card callback operator_open_id"))
+  }
+
+  let action_trimmed = action.trim()
+  let next_status = match action_trimmed {
+    "voice_commit_items" => "committed"
+    "voice_daily_only" => "daily_only"
+    "voice_discard" => "discarded"
+    _ => return Err(wb_core::InvalidInput("unknown voice card callback action: " + action_trimmed))
+  }
+
+  if !is_safe_voice_job_id(voice_job_id) {
+    return Err(wb_core::InvalidInput("invalid voice_job_id: must match [A-Za-z0-9_-]+"))
+  }
+
+  let effective_dry = pv_effective_dry_run(ctx)
+  let job_guard : Option[wb_core::FlockGuard] = if effective_dry {
+    None
+  } else {
+    let lock_path = wb_core::resolve_lock_path(w, ctx.assistant_home, "voice_job_" + voice_job_id + ".lock")
+    Some(wb_core::flock_acquire(w, lock_path, false)?)
+  }
+
+  let res = pv_handle_voice_card_callback_locked(
+    w,
+    ctx,
+    store,
+    voice_job_id,
+    action_trimmed,
+    next_status,
+    open_message_id,
+    effective_dry,
+  )
+  match job_guard {
+    Some(g) => wb_core::flock_release(g)
+    None => ()
+  }
+  res
+}
+
+fn pv_handle_voice_card_callback_locked(
+  w : World,
+  ctx : TaskContext,
+  store : wb_core::Store,
+  voice_job_id : String,
+  action_trimmed : String,
+  next_status : String,
+  open_message_id : Option[String],
+  effective_dry : Bool,
+) -> Result[VoiceCallbackOutcome, wb_core::CoreError] {
+  let job_path_canon = match pv_resolve_contained_pending_job_path(w, ctx.assistant_home, voice_job_id)? {
+    Some(p) => p
+    None => return Err(wb_core::NotFound("pending voice job not found: " + voice_job_id))
+  }
+
+  let job = pv_read_pending_voice_job(w, job_path_canon)?
+  if job.voice_job_id != voice_job_id {
+    return Err(wb_core::InvalidInput("pending voice job_id mismatch"))
+  }
+
+  // Lazily bind quiet-hours deferred voice cards from authoritative `notifications` before verification.
+  if job.card_message_id.trim().length() == 0 {
+    match lookup_sent_voice_card_message_id(store, voice_job_id)? {
+      Some(hydrated_msg_id) => {
+        job.card_message_id = hydrated_msg_id
+        if !effective_dry {
+          let encoded = json::stringify(pending_voice_job_to_json(job)) + "\n"
+          let _ = wb_core::atomic_write_private_str(w, job_path_canon, encoded, 384)?
+        }
+      }
+      None => ()
+    }
+  }
+
+  let expected_msg_id = job.card_message_id.trim()
+  if expected_msg_id.length() == 0 {
+    return Err(wb_core::InvalidInput("voice job has no bound card_message_id"))
+  }
+  let incoming_msg_id = match open_message_id {
+    Some(s) => {
+      let t = s.trim()
+      if t.length() == 0 {
+        return Err(wb_core::InvalidInput("voice card callback requires non-empty open_message_id"))
+      }
+      t
+    }
+    None => return Err(wb_core::InvalidInput("voice card callback requires non-empty open_message_id"))
+  }
+  if incoming_msg_id != expected_msg_id {
+    return Err(wb_core::InvalidInput("voice card callback open_message_id mismatch"))
+  }
+
+  if job.status != "pending_confirm" {
+    return Err(wb_core::InvalidInput(
+      "voice job " + voice_job_id + " already processed (status=" + job.status + ")",
+    ))
+  }
+
+  let safe_date = pv_sanitize_recorded_date(job.recorded_date, pv_ctx_local_date(ctx))
+  let daily_dir = wb_core::path_join(ctx.assistant_home, "daily")
+  let planned_md_path : Option[String] = match action_trimmed {
+    "voice_commit_items" => Some(wb_core::path_join(daily_dir, "voice_confirmed_" + safe_date + ".md"))
+    "voice_daily_only" => Some(wb_core::path_join(daily_dir, "voice_daily_material_" + safe_date + ".md"))
+    _ => None
+  }
+
+  if effective_dry {
+    let (planned_items, planned_promises) = if action_trimmed == "voice_commit_items" {
+      (job.extracted_items.length(), job.extracted_promises.length())
+    } else {
+      (0, 0)
+    }
+    return Ok(VoiceCallbackOutcome::{
+      voice_job_id: job.voice_job_id,
+      action: action_trimmed,
+      new_status: next_status,
+      dry_run: true,
+      inserted_items: planned_items,
+      inserted_promises: planned_promises,
+      written_markdown_path: planned_md_path,
+    })
+  }
+
+  let now_rfc = ctx.now_rfc3339
+  let now_utc = wb_core::now_rfc3339_utc(w)
+  let db_done_key = "voice_cb_done:" + voice_job_id
+  let md_done_key = "voice_cb_md_done:" + voice_job_id
+  let md_marker = "<!-- voice_job_id:" + voice_job_id + " -->"
+  let mut inserted_items = 0
+  let mut inserted_promises = 0
+
+  if action_trimmed == "voice_commit_items" {
+    let (ins_i, ins_p) = pv_tx(store, fn(db : wb_core::SqliteDb) -> Result[(Int, Int), wb_core::CoreError] {
+      let existing = pv_query_strings(db, "SELECT v FROM runtime_kv WHERE k = ?1", [PvTxt(db_done_key)])?
+      if existing.length() > 0 {
+        let prev = existing[0]
+        if prev != action_trimmed {
+          return Err(wb_core::InvalidInput(
+            "voice job " + voice_job_id + " already committed with action " + prev,
+          ))
+        }
+        return Ok((0, 0))
+      }
+      let _ = pv_exec(
+        db,
+        "INSERT INTO runtime_kv (k, v, updated_at) VALUES (?1, ?2, ?3)",
+        [PvTxt(db_done_key), PvTxt(action_trimmed), PvTxt(now_utc)],
+      )?
+      let mut cnt_items = 0
+      for item in job.extracted_items {
+        let channel = if item.channel.trim().length() == 0 { "voice" } else { item.channel.trim() }
+        let kind = if item.kind.trim().length() == 0 { "voice_todo" } else { item.kind.trim() }
+        let raw_source = if item.source_ref.trim().length() == 0 { job.source_ref } else { item.source_ref.trim() }
+        let red_source_ref = wb_core::redact(raw_source).text
+        let raw_title = if item.title.trim().length() == 0 {
+          "语音确认事项 (" + safe_date + ")"
+        } else {
+          item.title.trim()
+        }
+        let red_title = wb_core::redact(raw_title).text
+        let red_summary = wb_core::redact(item.summary.trim()).text
+        let red_entity = wb_core::redact(item.entity.trim()).text
+        let red_action = wb_core::redact(item.action_needed.trim()).text
+        let red_owner = wb_core::redact(item.owner.trim()).text
+        let red_due = wb_core::redact(item.due.trim()).text
+        let _ = pv_exec(
+          db,
+          "INSERT INTO items (" +
+            "event_id, channel, chat_id, priority, kind, relation, title, summary, " +
+            "source_ref, provenance, status, occurred_at, created_at, updated_at, " +
+            "entity, action_needed, owner, due" +
+            ") VALUES (NULL, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'open', ?10, ?11, ?11, ?12, ?13, ?14, ?15)",
+          [
+            PvTxt(channel),
+            PvTxt(item.chat_id.trim()),
+            PvTxt(pv_normalize_item_priority(item.priority)),
+            PvTxt(kind),
+            PvTxt(item.relation.trim()),
+            PvTxt(red_title),
+            PvTxt(red_summary),
+            PvTxt(red_source_ref),
+            PvTxt(pv_normalize_provenance(item.provenance)),
+            PvTxt(now_rfc),
+            PvTxt(now_utc),
+            PvTxt(red_entity),
+            PvTxt(red_action),
+            PvTxt(red_owner),
+            PvTxt(red_due),
+          ],
+        )?
+        cnt_items += 1
+      }
+      let mut cnt_promises = 0
+      for promise in job.extracted_promises {
+        let text = promise.text.trim()
+        if text.length() == 0 {
+          continue
+        }
+        let raw_source = if promise.source_ref.trim().length() == 0 { job.source_ref } else { promise.source_ref.trim() }
+        let red_source_ref = wb_core::redact(raw_source).text
+        let red_text = wb_core::redact(text).text
+        let red_counterpart = wb_core::redact(promise.counterpart.trim()).text
+        let red_owner = wb_core::redact(promise.owner.trim()).text
+        let red_due = wb_core::redact(promise.due.trim()).text
+        let _ = pv_exec(
+          db,
+          "INSERT INTO promises (" +
+            "direction, status, text, counterpart, owner, due, source_ref, created_at, updated_at" +
+            ") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
+          [
+            PvTxt(pv_normalize_promise_direction(promise.direction)),
+            PvTxt(pv_normalize_promise_status(promise.status)),
+            PvTxt(red_text),
+            PvTxt(red_counterpart),
+            PvTxt(red_owner),
+            PvTxt(red_due),
+            PvTxt(red_source_ref),
+            PvTxt(now_utc),
+          ],
+        )?
+        cnt_promises += 1
+      }
+      Ok((cnt_items, cnt_promises))
+    })?
+    inserted_items = ins_i
+    inserted_promises = ins_p
+
+    match planned_md_path {
+      Some(md_path) => {
+        if wb_core::get_kv(store, md_done_key)?.is_none() {
+          let section = "## [confirmed:" + voice_job_id + "] " + job.source_ref + "\n\n" +
+            job.summary_markdown.trim() + "\n"
+          let _ = pv_append_redacted_markdown_idempotent_0600(
+            w,
+            ctx.assistant_home,
+            "voice_daily_md.lock",
+            md_path,
+            md_marker,
+            section,
+          )?
+          wb_core::set_kv(store, md_done_key, action_trimmed)?
+        }
+      }
+      None => ()
+    }
+  } else if action_trimmed == "voice_daily_only" {
+    match wb_core::get_kv(store, db_done_key)? {
+      Some(prev) => {
+        if prev != action_trimmed {
+          return Err(wb_core::InvalidInput(
+            "voice job " + voice_job_id + " already committed with action " + prev,
+          ))
+        }
+      }
+      None => ()
+    }
+    match planned_md_path {
+      Some(md_path) => {
+        if wb_core::get_kv(store, md_done_key)?.is_none() {
+          let section = "## [daily_only:" + voice_job_id + "] " + job.source_ref + "\n\n" +
+            job.summary_markdown.trim() + "\n"
+          let _ = pv_append_redacted_markdown_idempotent_0600(
+            w,
+            ctx.assistant_home,
+            "voice_daily_md.lock",
+            md_path,
+            md_marker,
+            section,
+          )?
+          wb_core::set_kv(store, md_done_key, action_trimmed)?
+        }
+      }
+      None => ()
+    }
+  } else if action_trimmed == "voice_discard" {
+    match wb_core::get_kv(store, db_done_key)? {
+      Some(prev) => {
+        if prev != action_trimmed {
+          return Err(wb_core::InvalidInput(
+            "voice job " + voice_job_id + " already committed with action " + prev,
+          ))
+        }
+      }
+      None => ()
+    }
+    match wb_core::get_kv(store, md_done_key)? {
+      Some(prev_md) => {
+        if prev_md != action_trimmed {
+          return Err(wb_core::InvalidInput(
+            "voice job " + voice_job_id + " already wrote markdown with action " + prev_md,
+          ))
+        }
+      }
+      None => ()
+    }
+  }
+
+  job.status = next_status
+  let encoded = json::stringify(pending_voice_job_to_json(job)) + "\n"
+  let _ = wb_core::atomic_write_private_str(w, job_path_canon, encoded, 384)?
+
+  Ok(VoiceCallbackOutcome::{
+    voice_job_id: job.voice_job_id,
+    action: action_trimmed,
+    new_status: next_status,
+    dry_run: false,
+    inserted_items: inserted_items,
+    inserted_promises: inserted_promises,
+    written_markdown_path: planned_md_path,
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Voice Record Speaker Rename & Voiceprint Binding (for Wave 4 daemon IPC)
+// ---------------------------------------------------------------------------
+
+/// Renames a `speaker_label` inside `voice_records.segments_json` and optionally saves/renames
+/// a voiceprint row from the stored segment embedding(s), mirroring cli/src/daemon.rs `bind_voice_speaker`.
+pub fn bind_voice_speaker(
+  w : World,
+  store : wb_core::Store,
+  record_id : Int64,
+  speaker_label : String,
+  display_name : String,
+  save_voiceprint : Bool,
+  explicit_voiceprint_id : Option[Int64],
+) -> Result[(Bool, Option[Int64]), wb_core::CoreError] {
+  let label_clean = speaker_label.trim()
+  let name_clean = display_name.trim()
+  if record_id <= 0L || label_clean.length() == 0 || name_clean.length() == 0 {
+    return Err(wb_core::InvalidInput("invalid speaker binding arguments"))
+  }
+  match explicit_voiceprint_id {
+    Some(vid) => if vid <= 0L { return Err(wb_core::InvalidInput("invalid voiceprint_id")) }
+    None => ()
+  }
+  let record = match wb_core::get_voice_record(store, record_id)? {
+    Some(r) => r
+    None => return Err(wb_core::NotFound("voice record #" + record_id.to_string() + " not found"))
+  }
+  let now_rfc = wb_core::now_rfc3339_local(w)
+  let seg_embeddings : Array[Array[Double]] = []
+  let mut label_found = false
+
+  match json::parse(record.segments_json) {
+    Ok(json::JArr(arr)) => {
+      for entry in arr {
+        if wb_core::json_opt_str(entry, "speaker_label", "") != label_clean {
+          continue
+        }
+        label_found = true
+        match json::obj_get(entry, "speaker_embedding") {
+          Some(json::JArr(emb_arr)) => {
+            let vec : Array[Double] = []
+            let mut valid = emb_arr.length() > 0
+            for item in emb_arr {
+              match item {
+                json::JFloat(f) => if f.is_finite() { vec.push(f) } else { valid = false; break }
+                json::JInt(i) => vec.push(i.to_double())
+                _ => { valid = false; break }
+              }
+            }
+            if valid && vec.length() == emb_arr.length() {
+              seg_embeddings.push(vec)
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+
+  if !label_found {
+    return Err(wb_core::NotFound(
+      "speaker_label '" + label_clean + "' not found in voice record #" + record_id.to_string(),
+    ))
+  }
+
+  let mut resolved_vp_id = explicit_voiceprint_id
+  match explicit_voiceprint_id {
+    Some(vid) => {
+      if save_voiceprint {
+        if !wb_core::rename_voiceprint(store, vid, name_clean, now_rfc)? {
+          return Err(wb_core::NotFound("voiceprint #" + vid.to_string() + " not found"))
+        }
+      } else {
+        let mut exists = false
+        for vp in wb_core::list_voiceprints(store)? {
+          if vp.id == vid {
+            exists = true
+            break
+          }
+        }
+        if !exists {
+          return Err(wb_core::NotFound("voiceprint #" + vid.to_string() + " not found"))
+        }
+      }
+    }
+    None => {
+      if save_voiceprint && seg_embeddings.length() > 0 {
+        let dim = seg_embeddings[0].length()
+        let matching : Array[Array[Double]] = []
+        for v in seg_embeddings {
+          if v.length() == dim {
+            matching.push(v)
+          }
+        }
+        let avg : Array[Double] = []
+        for _ in 0..dim {
+          avg.push(0.0)
+        }
+        for vec in matching {
+          for i in 0..dim {
+            avg[i] += vec[i]
+          }
+        }
+        let count = matching.length().to_double()
+        for i in 0..dim {
+          avg[i] = avg[i] / count
+        }
+        let mut norm_sq = 0.0
+        for x in avg {
+          norm_sq += x * x
+        }
+        let norm = norm_sq.sqrt()
+        if norm > 0.000001 && norm.is_finite() {
+          for i in 0..dim {
+            avg[i] = avg[i] / norm
+          }
+          let emb_vals : Array[json::JsonValue] = []
+          for x in avg {
+            emb_vals.push(json::JFloat(x))
+          }
+          let new_id = wb_core::insert_voiceprint(
+            store,
+            wb_core::NewVoiceprint::{
+              display_name: name_clean,
+              embedding_json: json::stringify(json::JArr(emb_vals)),
+              embedding_dim: dim.to_int64(),
+              sample_count: matching.length().to_int64(),
+              source_record_id: Some(record_id),
+              created_at: now_rfc,
+              updated_at: now_rfc,
+            },
+          )?
+          resolved_vp_id = Some(new_id)
+        }
+      }
+    }
+  }
+
+  let updated = wb_core::rename_voice_record_speaker(store, record_id, label_clean, name_clean, resolved_vp_id, now_rfc)?
+  Ok((updated, resolved_vp_id))
+}

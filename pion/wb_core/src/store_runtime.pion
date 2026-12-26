@@ -1,0 +1,104 @@
+pub fn get_kv(store : Store, key : String) -> Result[Option[String], CoreError] {
+  Ok(first_row(select_store(store, "SELECT v FROM runtime_kv WHERE k=?", [Txt(key)], read_string)?))
+}
+
+pub fn set_kv(store : Store, key : String, value : String) -> Result[Unit, CoreError] {
+  let _ = change(store, "INSERT INTO runtime_kv(k,v,updated_at) VALUES(?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now')) " +
+    "ON CONFLICT(k) DO UPDATE SET v=excluded.v,updated_at=excluded.updated_at", [Txt(key), Txt(value)])?
+  Ok(())
+}
+
+pub fn get_task_schedule(store : Store, task : String) -> Result[Option[TaskScheduleRow], CoreError] {
+  Ok(first_row(select_store(store, "SELECT " + TASK_SCHEDULE_COLS + " FROM task_schedule WHERE task_id=?", [Txt(task)], read_task_schedule)?))
+}
+
+pub fn upsert_task_schedule(store : Store, r : TaskScheduleRow) -> Result[Unit, CoreError] {
+  let _ = change(store, "INSERT INTO task_schedule (task_id, last_run_at, last_status, last_slot_key, updated_at) " +
+    "VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(task_id) DO UPDATE SET last_run_at = excluded.last_run_at, " +
+    "last_status = excluded.last_status, last_slot_key = excluded.last_slot_key, updated_at = excluded.updated_at",
+    [Txt(r.task_id), Txt(r.last_run_at), Txt(r.last_status), Txt(r.last_slot_key), Txt(r.updated_at)])?
+  Ok(())
+}
+
+pub fn clear_daily_digest_slot(store : Store, date : String) -> Result[Unit, CoreError] {
+  let d = date.trim()
+  if d.is_empty() { return Err(InvalidInput("empty digest date")) }
+  let target = if d.starts_with("daily:") { d } else { "daily:" + d }
+  write_store(store, fn(db : SqliteDb) -> Result[Unit, CoreError] {
+    let slot = sqlite_query_text(db,"SELECT last_slot_key FROM task_schedule WHERE task_id='job_digest_and_health'")?
+    let keep : Array[String] = []
+    for part in slot.split("|") {
+      if !part.trim().is_empty() && part.trim() != target { keep.push(part.trim()) }
+    }
+    let next = keep.join("|")
+    if next != slot {
+      let _ = execute(db,"UPDATE task_schedule SET last_slot_key=?,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE task_id='job_digest_and_health'",
+        [Txt(next)])?
+    }
+    Ok(())
+  })
+}
+
+pub fn record_run(store : Store, r : NewRun) -> Result[Int64, CoreError] {
+  let coverage = redact(r.coverage_range)
+  let err = redact(r.error_summary)
+  let extra = coverage.total_replacements.to_int64() + err.total_replacements.to_int64()
+  let total = if r.redacted_count > 9223372036854775807L - extra { 9223372036854775807L } else { r.redacted_count + extra }
+  insert_store(store, "INSERT INTO runs ( task_id, started_at, finished_at, duration_ms, exit_code, status, coverage_range, " +
+    "fetched_count, inserted_count, skipped_count, redacted_count, llm_calls, est_tokens, error_summary ) " +
+    "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+    [Txt(r.task_id), Txt(r.started_at), Txt(r.finished_at), Num(r.duration_ms), Num(r.exit_code.to_int64()), Txt(r.status),
+      Txt(coverage.text), Num(r.fetched_count), Num(r.inserted_count), Num(r.skipped_count), Num(total), Num(r.llm_calls), Num(r.est_tokens), Txt(err.text)])
+}
+
+pub fn list_runs_filtered(store : Store, task : Option[String], status : Option[String], limit : Int) -> Result[Array[RunRow], CoreError] {
+  select_store(store,"SELECT " + RUNS_COLS + " FROM runs WHERE (?1 IS NULL OR task_id=?1) AND (?2 IS NULL OR status=?2) " +
+    "ORDER BY COALESCE(unixepoch(started_at),0) DESC,id DESC LIMIT ?3",
+    [filter_text(task), filter_text(status), row_limit(limit)],read_runs)
+}
+
+pub fn list_runs(store : Store, task : Option[String], limit : Int) -> Result[Array[RunRow], CoreError] {
+  list_runs_filtered(store,task,None,limit)
+}
+
+fn ledger_counts(db : SqliteDb, day : String, month : String) -> Result[(Int64,Int64), CoreError] {
+  let sql = "SELECT (SELECT count(*) FROM llm_call_ledger WHERE ?1!='' AND substr(called_at,1,length(?1))=?1),(SELECT " +
+  "count(*) FROM llm_call_ledger WHERE ?2!='' AND substr(called_at,1,length(?2))=?2)"
+  required_row(query(db,sql,[Txt(day), Txt(month)],fn(st : SqliteStmt) -> (Int64,Int64) {
+    (stmt_col_int64(st,0),stmt_col_int64(st,1))
+  })?)
+}
+
+pub fn llm_usage_counts(store : Store, day : String, month : String) -> Result[(Int64,Int64), CoreError] {
+  with_db(store, fn(db : SqliteDb) -> Result[(Int64,Int64), CoreError] { ledger_counts(db,day,month) })
+}
+
+pub fn current_llm_usage(w : World, store : Store) -> Result[(Int64,Int64), CoreError] {
+  let now = now_rfc3339_local(w)
+  llm_usage_counts(store,now.slice(0,10),now.slice(0,7))
+}
+
+/// Call immediately before EACH transport attempt, including retries. Only Ok after COMMIT
+/// authorizes a send. Timeouts and unknown outcomes never refund a reservation.
+pub fn reserve_llm_call(store : Store, task : String, daily : Int64, monthly : Int64, now : String) -> Result[Int64, CoreError] {
+  if daily <= 0L || monthly <= 0L { return Err(Llm("LLM calls disabled")) }
+  valid_time(now)?
+  write_store(store, fn(db : SqliteDb) -> Result[Int64, CoreError] {
+    let (d,m) = ledger_counts(db,now.slice(0,10),now.slice(0,7))?
+    if d >= daily { return Err(Llm("daily call cap reached")) }
+    if m >= monthly { return Err(Llm("monthly call cap reached")) }
+    insert_row(db,"INSERT INTO llm_call_ledger(called_at,task_id,status) VALUES(?,?,'reserved')",[Txt(now), Txt(task)])
+  })
+}
+
+/// Import known prior attempts only. This API does not authorize new sends.
+pub fn record_extra_llm_attempts(store : Store, task : String, count : Int, now : String) -> Result[Unit, CoreError] {
+  valid_time(now)?
+  if count < 0 { return Err(InvalidInput("negative attempt count")) }
+  write_store(store, fn(db : SqliteDb) -> Result[Unit, CoreError] {
+    for _ in 0..count {
+      let _ = insert_row(db,"INSERT INTO llm_call_ledger(called_at,task_id,status) VALUES(?,?,'retry')",[Txt(now), Txt(task)])?
+    }
+    Ok(())
+  })
+}

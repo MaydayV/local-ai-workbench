@@ -1,0 +1,115 @@
+///| G5 invoice-group isolation invariants matching tasks/src/context.rs (R19).
+///| Ensures invoice group events/items/promises/issues never leak into general digest/triage.
+
+import "wb_core"
+
+pub let MIN_CONTEXT_EXCERPT_CHARS : Int = 2000
+pub let MAX_CONTEXT_EXCERPT_CHARS : Int = 32000
+
+pub fn context_section_char_limit(config : wb_core::Config) -> Int {
+  let raw = config.llm.triage_prompt_max_bytes / 25
+  if raw < MIN_CONTEXT_EXCERPT_CHARS {
+    MIN_CONTEXT_EXCERPT_CHARS
+  } else if raw > MAX_CONTEXT_EXCERPT_CHARS {
+    MAX_CONTEXT_EXCERPT_CHARS
+  } else {
+    raw
+  }
+}
+
+pub fn collect_g5_chat_ids(config : wb_core::Config) -> Array[String] {
+  let out : Array[String] = []
+  for cid in config.groups.g5_invoice {
+    let t = cid.trim()
+    if t.length() > 0 && !out.contains(t) {
+      out.push(t)
+    }
+  }
+  let inv = config.channels.invoice.chat_id.trim()
+  if inv.length() > 0 && !out.contains(inv) {
+    out.push(inv)
+  }
+  out
+}
+
+fn split_ref_tokens(s : String) -> Array[String] {
+  let out : Array[String] = []
+  let n = s.length()
+  let mut start = 0
+  for i in 0..n {
+    let b = s[i]
+    if b == 58 || b == 47 || b == 124 || b == 44 || b == 32 || b == 9 {
+      if i > start {
+        out.push(s.slice(start, i))
+      }
+      start = i + 1
+    }
+  }
+  if n > start {
+    out.push(s.slice(start, n))
+  }
+  out
+}
+
+pub fn is_g5_source_ref(source_ref : String, g5_chats : Array[String]) -> Bool {
+  let trimmed = source_ref.trim()
+  if trimmed.length() == 0 {
+    return false
+  }
+  let lower = wb_core::ascii_lower(trimmed)
+  if lower.starts_with("invoice:") || lower == "invoice" || lower.contains("g5_invoice") {
+    return true
+  }
+  for tok in split_ref_tokens(lower) {
+    if tok == "invoice" {
+      return true
+    }
+  }
+  for tok in split_ref_tokens(trimmed) {
+    if g5_chats.contains(tok) {
+      return true
+    }
+  }
+  false
+}
+
+pub fn is_g5_invoice_event(ev : wb_core::EventRow, g5_chats : Array[String]) -> Bool {
+  let ch = wb_core::ascii_lower(ev.channel.trim())
+  let gid = wb_core::ascii_lower(ev.group_id.trim())
+  let cid = ev.chat_id.trim()
+  ch == "invoice" || gid == "g5_invoice" || wb_core::ascii_lower(cid) == "g5_invoice" ||
+    g5_chats.contains(cid) || is_g5_source_ref(ev.source_ref, g5_chats)
+}
+
+pub fn is_g5_invoice_item(item : wb_core::ItemRow, g5_chats : Array[String]) -> Bool {
+  let ch = wb_core::ascii_lower(item.channel.trim())
+  let cid = item.chat_id.trim()
+  ch == "invoice" || wb_core::ascii_lower(cid) == "g5_invoice" || g5_chats.contains(cid) ||
+    wb_core::ascii_lower(item.relation).contains("g5_invoice") ||
+    wb_core::ascii_lower(item.entity).contains("g5_invoice") ||
+    is_g5_source_ref(item.source_ref, g5_chats)
+}
+
+pub fn is_g5_invoice_promise(p : wb_core::PromiseRow, g5_chats : Array[String]) -> Bool {
+  is_g5_source_ref(p.source_ref, g5_chats) ||
+    wb_core::ascii_lower(p.counterpart).contains("g5_invoice") ||
+    wb_core::ascii_lower(p.owner).contains("g5_invoice")
+}
+
+pub fn is_g5_invoice_issue(iss : wb_core::RecurringIssueRow, g5_chats : Array[String]) -> Bool {
+  let bt = iss.bucket.trim()
+  let bl = wb_core::ascii_lower(bt)
+  bl == "invoice" || bl.contains("g5_invoice") || g5_chats.contains(bt) ||
+    is_g5_source_ref(iss.source_ref, g5_chats)
+}
+
+test "g5_invoice_isolation_rules" {
+  let cfg = wb_core::config_fallback_default()
+  cfg.groups.g5_invoice.push("wx_inv_1")
+  cfg.channels.invoice.chat_id = "oc_demo_inv_main"
+  let g5 = collect_g5_chat_ids(cfg)
+  if !is_g5_source_ref("wechat:wx_inv_1:msg9", g5) { panic("must match g5 chat") }
+  if !is_g5_source_ref("feishu:oc_demo_inv_main:m1", g5) { panic("must match invoice.chat_id") }
+  if !is_g5_source_ref("invoice:123", g5) { panic("must match invoice prefix") }
+  if is_g5_source_ref("feishu:oc_general:m1", g5) { panic("false positive on general chat") }
+}

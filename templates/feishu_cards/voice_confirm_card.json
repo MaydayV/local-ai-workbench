@@ -1,0 +1,116 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true
+  },
+  "header": {
+    "template": "turquoise",
+    "title": {
+      "tag": "plain_text",
+      "content": "录音纪要结构化提炼确认"
+    }
+  },
+  "body": {
+    "direction": "vertical",
+    "vertical_spacing": "8px",
+    "elements": [
+      {
+        "tag": "markdown",
+        "content": "**任务编号**：#{{voice_job_id}}\n**录制日期**：{{recorded_date}}\n**来源**：{{source_ref}}\n\n{{summary_markdown}}"
+      },
+      {
+        "tag": "hr"
+      },
+      {
+        "tag": "column_set",
+        "flex_mode": "none",
+        "horizontal_spacing": "8px",
+        "columns": [
+          {
+            "tag": "column",
+            "width": "weighted",
+            "weight": 1,
+            "elements": [
+              {
+                "tag": "button",
+                "text": {
+                  "tag": "plain_text",
+                  "content": "写入当前事项与板块"
+                },
+                "type": "primary_filled",
+                "width": "fill",
+                "behaviors": [
+                  {
+                    "type": "callback",
+                    "value": {
+                      "kind": "voice_confirm",
+                      "action": "voice_commit_items",
+                      "voice_job_id": "{{voice_job_id}}"
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "tag": "column",
+            "width": "weighted",
+            "weight": 1,
+            "elements": [
+              {
+                "tag": "button",
+                "text": {
+                  "tag": "plain_text",
+                  "content": "仅存入今日日报素材"
+                },
+                "type": "default",
+                "width": "fill",
+                "behaviors": [
+                  {
+                    "type": "callback",
+                    "value": {
+                      "kind": "voice_confirm",
+                      "action": "voice_daily_only",
+                      "voice_job_id": "{{voice_job_id}}"
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "tag": "column",
+            "width": "weighted",
+            "weight": 1,
+            "elements": [
+              {
+                "tag": "button",
+                "text": {
+                  "tag": "plain_text",
+                  "content": "丢弃"
+                },
+                "type": "danger",
+                "width": "fill",
+                "behaviors": [
+                  {
+                    "type": "callback",
+                    "value": {
+                      "kind": "voice_confirm",
+                      "action": "voice_discard",
+                      "voice_job_id": "{{voice_job_id}}"
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "tag": "markdown",
+        "text_size": "notation",
+        "content": "<font color='grey'>离线录音多人说话未标明说话人时默认标为“责任人待确认”，请确认后落盘。</font>"
+      }
+    ]
+  }
+}

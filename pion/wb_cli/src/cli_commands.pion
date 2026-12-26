@@ -1,0 +1,1484 @@
+///| All 24 CLI subcommand handlers matching cli/src/main.rs and macos-console CLIRunner.swift.
+
+import "fs"
+import "ioerr"
+import "json"
+import "os"
+import "time"
+import "wb_core"
+import "wb_tasks"
+
+pub fn parse_since_arg(w : World, raw : String, now : wb_core::NotifyTime) -> Result[String, wb_core::CoreError] {
+  let trimmed = raw.trim()
+  if trimmed.length() == 0 {
+    return Err(wb_core::InvalidInput("--since value must not be empty"))
+  }
+
+  // Relative durations: Nd, Nw, Nh, Nm (case-insensitive, unsigned digits only)
+  if trimmed.length() >= 2 {
+    let unit = trimmed[trimmed.length() - 1]
+    let num_part = trimmed.slice(0, trimmed.length() - 1)
+    let mut all_digits = num_part.length() > 0
+    for i in 0..num_part.length() {
+      let b = num_part[i]
+      if b < 48 || b > 57 {
+        all_digits = false
+        break
+      }
+    }
+    if all_digits {
+      match num_part.to_int64() {
+        Some(n) => {
+          let delta_secs : Option[Int64] = if (unit == 100 || unit == 68) && n <= 36500L {
+            Some(n * 86400L)
+          } else if (unit == 119 || unit == 87) && n <= 5200L {
+            Some(n * 604800L)
+          } else if (unit == 104 || unit == 72) && n <= 876000L {
+            Some(n * 3600L)
+          } else if (unit == 109 || unit == 77) && n <= 52560000L {
+            Some(n * 60L)
+          } else {
+            None
+          }
+          match delta_secs {
+            Some(ds) => {
+              let target_epoch = now.epoch_secs - ds
+              let off = match os::utc_offset(w, target_epoch) {
+                Ok(o) => o
+                Err(_) => now.offset_secs
+              }
+              return Ok(wb_core::notify_time_to_rfc3339(wb_core::notify_time_new(target_epoch, off)))
+            }
+            None => ()
+          }
+        }
+        None => ()
+      }
+    }
+  }
+
+  // Exact RFC3339 (preserve original parsed offset)
+  match time::FixedDateTime::parse_rfc3339(trimmed) {
+    Ok(fdt) => return Ok(fdt.to_rfc3339())
+    Err(_) => ()
+  }
+
+  // Plain calendar date YYYY-MM-DD at local midnight 00:00:00
+  match time::Date::parse(trimmed) {
+    Ok(date) => {
+      let approx_epoch = date.to_epoch_days().to_int64() * 86400L - now.offset_secs.to_int64()
+      let off = match os::utc_offset(w, approx_epoch) {
+        Ok(o) => o
+        Err(_) => now.offset_secs
+      }
+      match wb_core::notify_time_from_civil(date.year, date.month, date.day, 0, 0, 0, off) {
+        Ok(nt) => return Ok(wb_core::notify_time_to_rfc3339(nt))
+        Err(_) => ()
+      }
+    }
+    Err(_) => ()
+  }
+
+  Err(wb_core::InvalidInput("invalid --since '" + raw + "' (expected e.g. 30d, 7d, 24h, YYYY-MM-DD, or RFC3339)"))
+}
+
+pub fn reset_task_cursor(store : wb_core::Store, tid : wb_tasks::TaskId) -> Result[Unit, wb_core::CoreError] {
+  let tid_str = wb_tasks::task_id_as_str(tid)
+  let (ok_cursor, proc_cursor) = if tid == wb_tasks::CollectWhatsapp {
+    ("0", "0")
+  } else {
+    ("", "")
+  }
+  let meta_json = if tid == wb_tasks::CollectWechat {
+    let base_meta = match wb_core::get_cursor(store, tid_str)? {
+      Some(c) => match json::parse(c.meta_json) {
+        Ok(json::JObj(fs)) => json::JObj(fs)
+        _ => json::JObj([])
+      }
+      None => json::JObj([])
+    }
+    let m1 = wb_core::cfg_obj_remove(base_meta, "chat_snapshots")
+    let m2 = wb_core::cfg_obj_remove(m1, "wave2_last_run_at")
+    let m3 = wb_core::cfg_obj_remove(m2, "wave3_last_run_at")
+    let m4 = wb_core::cfg_obj_remove(m3, "from_now_cutoff")
+    json::stringify(m4)
+  } else {
+    "{}"
+  }
+  let cursor = wb_core::CursorRow::{
+    source_key: tid_str,
+    latest_event_at: "",
+    source_updated_at: "",
+    last_ok_fetched_at: "",
+    last_ok_cursor: ok_cursor,
+    processed_cursor: proc_cursor,
+    writeback_status: "reset",
+    last_err: "",
+    consecutive_fails: 0L,
+    meta_json: meta_json,
+  }
+  let _ = wb_core::insert_events_with_cursor(store, [], Some(cursor))?
+  Ok(())
+}
+
+pub fn clear_whatsapp_stat_cache_for_catchup(store : wb_core::Store) -> Result[Unit, wb_core::CoreError] {
+  let tid_str = wb_tasks::task_id_as_str(wb_tasks::CollectWhatsapp)
+  let cur = match wb_core::get_cursor(store, tid_str)? {
+    Some(c) => c
+    None => return Ok(())
+  }
+  let meta = match json::parse(cur.meta_json) {
+    Ok(json::JObj(fs)) => json::JObj(fs)
+    _ => json::JObj([])
+  }
+  let m1 = wb_core::cfg_obj_remove(meta, "db_stat")
+  let m2 = wb_core::cfg_obj_remove(m1, "wal_stat")
+  let updated = wb_core::CursorRow::{ ..cur, meta_json: json::stringify(m2) }
+  let _ = wb_core::insert_events_with_cursor(store, [], Some(updated))?
+  Ok(())
+}
+
+pub fn validate_promise_direction(raw : Option[String]) -> Result[Option[String], wb_core::CoreError] {
+  let clean = match raw {
+    Some(s) => {
+      let t = s.trim()
+      if t.length() == 0 { return Ok(None) }
+      t
+    }
+    None => return Ok(None)
+  }
+  let lower = wb_core::ascii_lower(clean)
+  if lower == "i_owe" || lower == "they_owe" || lower == "outbound" || lower == "inbound" {
+    Ok(Some(lower))
+  } else {
+    Err(wb_core::InvalidInput("invalid --direction '" + clean + "' (expected i_owe or they_owe)"))
+  }
+}
+
+pub fn validate_promise_status(raw : Option[String]) -> Result[Option[String], wb_core::CoreError] {
+  let clean = match raw {
+    Some(s) => {
+      let t = s.trim()
+      if t.length() == 0 { return Ok(None) }
+      t
+    }
+    None => return Ok(None)
+  }
+  let lower = wb_core::ascii_lower(clean)
+  if lower == "todo" || lower == "doing" || lower == "overdue" || lower == "open" || lower == "done" || lower == "cancelled" {
+    Ok(Some(lower))
+  } else {
+    Err(wb_core::InvalidInput("invalid --status '" + clean + "' (expected todo, doing, overdue, open, done, or cancelled)"))
+  }
+}
+
+pub fn validate_run_status(raw : Option[String]) -> Result[Option[String], wb_core::CoreError] {
+  let clean = match raw {
+    Some(s) => {
+      let t = s.trim()
+      if t.length() == 0 { return Ok(None) }
+      t
+    }
+    None => return Ok(None)
+  }
+  let lower = wb_core::ascii_lower(clean)
+  if lower == "ok" || lower == "partial" || lower == "fail" || lower == "dry_run" || lower == "skipped" {
+    Ok(Some(lower))
+  } else {
+    Err(wb_core::InvalidInput("invalid --status '" + clean + "' (expected ok, partial, fail, dry_run, or skipped)"))
+  }
+}
+
+fn demo_config_json() -> json::JsonValue {
+  let task_entry = fn(enabled : Bool, interval : Int, timeout : Int) -> json::JsonValue {
+    json::JObj([
+      json::field("enabled", json::JBool(enabled)),
+      json::field("interval_sec", json::JInt(interval.to_int64())),
+      json::field("timeout_sec", json::JInt(timeout.to_int64())),
+      json::field("dry_run", json::JBool(true)),
+    ])
+  }
+  json::JObj([
+    json::field("schema_version", json::JInt(1L)),
+    json::field(
+      "global",
+      json::JObj([
+        json::field("paused", json::JBool(false)),
+        json::field("notify_window", json::JStr("09:00-23:00")),
+        json::field("allow_hard_p0_night", json::JBool(false)),
+        json::field("flood_threshold_msgs", json::JInt(50L)),
+        json::field("flood_threshold_hours", json::JInt(6L)),
+        json::field("max_concurrent_tasks", json::JInt(2L)),
+        json::field("redact_outbound", json::JBool(true)),
+        json::field("dry_run", json::JBool(true)),
+      ]),
+    ),
+    json::field(
+      "llm",
+      json::JObj([
+        json::field("base_url", json::JStr("https://api.example.com/v1")),
+        json::field("default_model", json::JStr("gpt-4o-mini")),
+        json::field("task_models", json::JObj([])),
+        json::field("daily_call_cap", json::JInt(120L)),
+        json::field("monthly_call_cap", json::JInt(2500L)),
+        json::field("max_response_bytes", json::JInt(8388608L)),
+        json::field("max_output_tokens", json::JInt(65536L)),
+        json::field("triage_prompt_max_bytes", json::JInt(400000L)),
+        json::field("triage_hist_limit_per_chat", json::JInt(50L)),
+        json::field("triage_new_events_per_group", json::JInt(100L)),
+        json::field("timeout_sec", json::JInt(180L)),
+        json::field("allow_insecure_local_test", json::JBool(false)),
+      ]),
+    ),
+    json::field(
+      "tasks",
+      json::JObj([
+        json::field("collect_wechat", task_entry(false, 900, 120)),
+        json::field("collect_whatsapp", task_entry(false, 900, 60)),
+        json::field("collect_feishu", task_entry(false, 900, 180)),
+        json::field("collect_dev", task_entry(false, 1800, 90)),
+        json::field("pipeline_invoice", task_entry(false, 900, 120)),
+        json::field("pipeline_voice", task_entry(false, 900, 600)),
+        json::field("job_digest_and_health", task_entry(true, 3600, 180)),
+      ]),
+    ),
+    json::field(
+      "channels",
+      json::JObj([
+        json::field("wechat", json::JObj([json::field("mcp_url", json::JStr("http://127.0.0.1:21454/mcp"))])),
+        json::field(
+          "whatsapp",
+          json::JObj([
+            json::field("db_path", json::JStr("")),
+            json::field("whitelist_jids", json::JArr([])),
+            json::field("max_batch_rows", json::JInt(500L)),
+          ]),
+        ),
+        json::field(
+          "feishu",
+          json::JObj([
+            json::field("bot_app_id", json::JStr("cli_demo_app")),
+            json::field("user_open_id", json::JStr("ou_demo_user")),
+          ]),
+        ),
+        json::field("dev", json::JObj([])),
+        json::field("invoice", json::JObj([json::field("expected_buyer_name", json::JStr("Acme Corp"))])),
+        json::field("voice", json::JObj([])),
+        json::field("integrations", json::JObj([])),
+      ]),
+    ),
+    json::field("groups", json::JObj([])),
+  ])
+}
+
+fn demo_entities_json() -> json::JsonValue {
+  json::JObj([
+    json::field("company", json::JStr("Acme Corp")),
+    json::field(
+      "products",
+      json::JArr([
+        json::JObj([
+          json::field("model", json::JStr("CourseA")),
+          json::field("aliases", json::JArr([json::JStr("Course-A"), json::JStr("CourseA Pro")])),
+        ]),
+        json::JObj([
+          json::field("model", json::JStr("DeskFlow")),
+          json::field("aliases", json::JArr([json::JStr("ServiceDesk")])),
+        ]),
+      ]),
+    ),
+    json::field(
+      "contacts",
+      json::JArr([
+        json::JObj([
+          json::field("name", json::JStr("Demo User")),
+          json::field("role", json::JStr("owner")),
+          json::field("feishu_open_id", json::JStr("ou_demo_user")),
+          json::field("email", json::JStr("demo@example.com")),
+        ]),
+        json::JObj([
+          json::field("name", json::JStr("Vendor Partner")),
+          json::field("role", json::JStr("supplier")),
+          json::field("wechat_id", json::JStr("wxid_demo_partner")),
+          json::field("whatsapp_jid", json::JStr("120363000000000001@g.us")),
+        ]),
+      ]),
+    ),
+  ])
+}
+
+pub fn init_home(w : World, home : String, demo : Bool) -> Result[Unit, wb_core::CoreError] {
+  let subs = [
+    "daily",
+    "weekly",
+    "monthly",
+    "backups",
+    "config_snapshots",
+    "voice_inbox/archive",
+    "voice_text",
+    "logs",
+    "locks",
+    "run",
+  ]
+  for sub in subs {
+    let dir = wb_core::path_join(home, sub)
+    match fs::create_dir_all(w, dir) {
+      Ok(_) => ()
+      Err(e) => return Err(wb_core::Io("create_dir_all(" + dir + "): " + e.message))
+    }
+  }
+  wb_core::chmod_path(wb_core::path_join(home, "locks"), 448)? // 0o700
+  wb_core::chmod_path(wb_core::path_join(home, "run"), 448)?   // 0o700
+
+  let store = wb_core::store_open(w, wb_core::path_join(home, "assistant.db"))?
+  let integrity = wb_core::check_integrity(store)?
+  let health_path = wb_core::path_join(home, "health.json")
+  if !fs_exists(w, health_path) {
+    let now_rfc = wb_core::now_rfc3339_local(w)
+    let db_ok = integrity.sqlite_integrity_ok && integrity.fts_integrity_ok && integrity.counts_match
+    let free_gb = wb_core::disk_free_gb(home)
+    let _ = wb_core::update_health_locked(w, home, fn(h : wb_core::HealthState) -> Unit {
+      h.updated_at = now_rfc
+      h.checks.db_integrity_ok = db_ok
+      h.checks.disk_free_gb = free_gb
+    })?
+  }
+
+  if demo {
+    let cfg_path = wb_core::path_join(home, "monitor_config.json")
+    if !fs_exists(w, cfg_path) {
+      let body = wb_core::cfg_json_pretty(demo_config_json()) + "\n"
+      let _ = wb_core::atomic_write_private_str(w, cfg_path, body, 384)?
+    }
+    let ent_path = wb_core::path_join(home, "entities.json")
+    if !fs_exists(w, ent_path) {
+      let body = wb_core::cfg_json_pretty(demo_entities_json()) + "\n"
+      let _ = wb_core::atomic_write_private_str(w, ent_path, body, 384)?
+    }
+  }
+  Ok(())
+}
+
+fn mark_cli_db_integrity_failed(w : World, home : String) -> Unit {
+  let now_rfc = wb_core::now_rfc3339_local(w)
+  let _ = wb_core::update_health_locked(w, home, fn(h : wb_core::HealthState) -> Unit {
+    h.updated_at = now_rfc
+    h.checks.db_integrity_ok = false
+  })
+}
+
+fn print_outcome(w : World, outcome : wb_tasks::TaskOutcome, compact_json : Bool) -> Unit {
+  let jv = wb_tasks::task_outcome_to_json(outcome)
+  if compact_json {
+    io_println(w, json::stringify(jv))
+  } else {
+    io_println(w, wb_core::cfg_json_pretty(jv))
+  }
+}
+
+fn cmd_run(
+  w : World,
+  home : String,
+  cli_dry_run : Bool,
+  task : String,
+  catch_up : Bool,
+  reset_cursor : Bool,
+  from_now : Bool,
+  force_digest : Bool,
+  compact_json : Bool,
+  daemon_managed : Bool,
+) -> Result[Unit, wb_core::CoreError] {
+  let _ = os::install_terminate_handler(w)
+  if from_now && (reset_cursor || catch_up) {
+    return Err(wb_core::InvalidInput("cannot combine --from-now with --reset-cursor or --catch-up"))
+  }
+  let tid = wb_tasks::task_id_from_str(task)?
+  let tid_str = wb_tasks::task_id_as_str(tid)
+
+  if from_now {
+    let lock_path = wb_core::resolve_lock_path(w, home, "task_" + tid_str + ".lock")
+    let lk = wb_core::flock_acquire(w, lock_path, true)?
+    let db_path = wb_core::path_join(home, "assistant.db")
+    let store = match wb_core::store_open(w, db_path) {
+      Ok(s) => s
+      Err(err) => {
+        if fs_exists(w, db_path) {
+          mark_cli_db_integrity_failed(w, home)
+        }
+        wb_core::flock_release(lk)
+        return Err(err)
+      }
+    }
+    let now_rfc = wb_core::now_rfc3339_local(w)
+    let adv_res = wb_core::advance_cursor_from_now(store, tid_str, now_rfc)
+    wb_core::flock_release(lk)
+    adv_res?
+    let outcome = wb_tasks::task_outcome_ok(tid, "cursor advanced (from_now)")
+    print_outcome(w, outcome, compact_json)
+    return Ok(())
+  }
+
+  let config = wb_core::Config::load_snapshot(w, home)?
+  if config.global.paused {
+    let outcome = wb_tasks::task_outcome_skipped(tid, "globally paused")
+    print_outcome(w, outcome, compact_json)
+    return Ok(())
+  }
+  if tid != wb_tasks::PipelineVoice {
+    if !cli_is_network_online(w, config) {
+      let outcome = wb_tasks::task_outcome_skipped(tid, "offline: no network connectivity")
+      print_outcome(w, outcome, compact_json)
+      return Ok(())
+    }
+  }
+  let task_dry_cfg = match config.tasks.get(tid_str) {
+    Some(tc) => tc.dry_run
+    None => false
+  }
+  let effective_dry_run = cli_dry_run || config.global.dry_run || task_dry_cfg
+
+  let lock_path = wb_core::resolve_lock_path(w, home, "task_" + tid_str + ".lock")
+  let lk_opt : Option[wb_core::FlockGuard] = if daemon_managed {
+    let expected_ppid = wb_core::get_ppid().to_string()
+    let env_pid = match env_get(w, "WORKBENCH_DAEMON_TASK_PID") {
+      Some(s) => s.trim()
+      None => ""
+    }
+    if env_pid != expected_ppid {
+      return Err(wb_core::InvalidInput("invalid --daemon-managed invocation: parent pid mismatch"))
+    }
+    match wb_core::flock_acquire(w, lock_path, true) {
+      Ok(g) => {
+        wb_core::flock_release(g)
+        return Err(wb_core::InvalidInput("invalid --daemon-managed invocation: task lock not held by parent daemon"))
+      }
+      Err(wb_core::LockBusy(_)) => None
+      Err(e) => return Err(e)
+    }
+  } else {
+    match wb_core::flock_acquire(w, lock_path, true) {
+      Ok(g) => Some(g)
+      Err(wb_core::LockBusy(_)) => {
+        let outcome = wb_tasks::task_outcome_skipped(tid, "task already running (flock busy)")
+        print_outcome(w, outcome, compact_json)
+        return Ok(())
+      }
+      Err(e) => return Err(e)
+    }
+  }
+
+  let db_path = wb_core::path_join(home, "assistant.db")
+  let store = match wb_core::store_open(w, db_path) {
+    Ok(s) => s
+    Err(err) => {
+      if fs_exists(w, db_path) {
+        mark_cli_db_integrity_failed(w, home)
+      }
+      match lk_opt { Some(g) => wb_core::flock_release(g); None => () }
+      return Err(err)
+    }
+  }
+
+  let prep_res : Result[Unit, wb_core::CoreError] = if reset_cursor {
+    reset_task_cursor(store, tid)
+  } else if catch_up && tid == wb_tasks::CollectWhatsapp {
+    clear_whatsapp_stat_cache_for_catchup(store)
+  } else {
+    Ok(())
+  }
+  match prep_res {
+    Ok(_) => ()
+    Err(e) => {
+      match lk_opt { Some(g) => wb_core::flock_release(g); None => () }
+      return Err(e)
+    }
+  }
+
+  let api_key = match wb_core::get_llm_api_key(w) {
+    Ok(k) => Some(k)
+    Err(_) => None
+  }
+  let llm = wb_core::llm_client_from_optional_key(wb_core::llm_settings_from_config(config), api_key)
+  let ctx = wb_tasks::TaskContext::{
+    assistant_home: home,
+    config: config,
+    store: store,
+    llm: llm,
+    notifier: wb_core::notify_dispatcher_new(),
+    dry_run: effective_dry_run,
+    force_digest: force_digest,
+    daemon_managed: daemon_managed,
+    now_rfc3339: wb_core::now_rfc3339_local(w),
+    now_epoch_secs: clock_now_ms(w) / 1000L,
+  }
+  let run_res = wb_tasks::dispatch_task(w, tid, ctx)
+  match lk_opt { Some(g) => wb_core::flock_release(g); None => () }
+  let outcome = run_res?
+  print_outcome(w, outcome, compact_json)
+  Ok(())
+}
+
+fn cmd_health(w : World, home : String, json_flag : Bool) -> Result[Unit, wb_core::CoreError] {
+  let db_path = wb_core::path_join(home, "assistant.db")
+  let health_path = wb_core::path_join(home, "health.json")
+  let state = match wb_core::read_health_or_quarantine(w, health_path) {
+    Ok(h) => h
+    Err(wb_core::NotFound(_)) | Err(wb_core::CorruptState(_)) => wb_core::health_state_default()
+    Err(e) => return Err(e)
+  }
+  let check_res = match wb_core::store_open(w, db_path) {
+    Ok(store) => wb_core::check_integrity(store)
+    Err(e) => Err(e)
+  }
+  match check_res {
+    Ok(integrity) => {
+      let db_ok = integrity.sqlite_integrity_ok && integrity.fts_integrity_ok && integrity.counts_match
+      state.checks.db_integrity_ok = db_ok
+      if !db_ok {
+        mark_cli_db_integrity_failed(w, home)
+      }
+      if json_flag {
+        let out = json::JObj([
+          json::field("integrity", integrity_report_to_json(integrity)),
+          json::field("health", wb_core::health_state_to_json(state)),
+        ])
+        io_println(w, wb_core::cfg_json_pretty(out))
+      } else {
+        let ok_flag = integrity.sqlite_integrity_ok && integrity.fts_integrity_ok
+        io_println(
+          w,
+          "db_integrity=" + ok_flag.to_string() +
+          " fts_match=" + integrity.counts_match.to_string() +
+          " paused=" + state.global_paused.to_string(),
+        )
+      }
+      Ok(())
+    }
+    Err(err) => {
+      state.checks.db_integrity_ok = false
+      mark_cli_db_integrity_failed(w, home)
+      let integrity = wb_core::IntegrityReport::{
+        sqlite_integrity_ok: false,
+        fts_integrity_ok: false,
+        events_count: 0L,
+        fts_docsize_count: 0L,
+        counts_match: false,
+      }
+      if json_flag {
+        let out = json::JObj([
+          json::field("integrity", integrity_report_to_json(integrity)),
+          json::field("health", wb_core::health_state_to_json(state)),
+          json::field("error", json::JStr(wb_core::redact(wb_core::core_error_message(err)).text)),
+        ])
+        io_println(w, wb_core::cfg_json_pretty(out))
+      } else {
+        io_println(w, "db_integrity=false fts_match=false paused=" + state.global_paused.to_string())
+      }
+      Err(err)
+    }
+  }
+}
+
+fn load_config_for_probe_best_effort(w : World, cfg_path : String) -> Option[wb_core::Config] {
+  match fs::read_to_string(w, cfg_path) {
+    Ok(raw) => match json::parse(raw) {
+      Ok(v) => match wb_core::Config::from_json(v) {
+        Ok(c) => Some(c)
+        Err(_) => None
+      }
+      Err(_) => None
+    }
+    Err(_) => None
+  }
+}
+
+fn default_probe_config() -> wb_core::Config {
+  let cfg = wb_core::config_fallback_default()
+  cfg.global.redact_outbound = true
+  cfg.global.dry_run = true
+  cfg.llm.base_url = "https://api.example.com/v1"
+  cfg.llm.default_model = "probe"
+  cfg.llm.timeout_sec = 8
+  cfg.llm.allow_insecure_local_test = false
+  cfg
+}
+
+/// R4/R1: Same-origin Keychain API key gate for `llm-test`.
+pub fn should_use_keychain_for_llm_test(saved_base_url : Option[String], target_base_url : String) -> Bool {
+  match saved_base_url {
+    Some(saved) => wb_core::same_url_origin(saved, target_base_url)
+    None => false
+  }
+}
+
+fn cmd_llm_test(
+  w : World,
+  home : String,
+  base_url : Option[String],
+  model : Option[String],
+  allow_insecure_local_test : Bool,
+  api_key_stdin : Bool,
+  json_flag : Bool,
+) -> Result[Unit, wb_core::CoreError] {
+  let cfg_path = wb_core::path_join(home, "monitor_config.json")
+  let loaded_cfg = load_config_for_probe_best_effort(w, cfg_path)
+  let saved_base_url : Option[String] = match loaded_cfg {
+    Some(c) => Some(c.llm.base_url)
+    None => None
+  }
+
+  let cfg = match base_url {
+    Some(url) => {
+      let base = match loaded_cfg {
+        Some(c) => c
+        None => default_probe_config()
+      }
+      base.llm.base_url = url
+      // Explicit --base-url override fails closed unless --allow-insecure-local-test is explicitly set.
+      base.llm.allow_insecure_local_test = allow_insecure_local_test
+      base.validate(w)?
+      base
+    }
+    None => {
+      let raw = match fs::read_to_string(w, cfg_path) {
+        Ok(s) => s
+        Err(e) => {
+          if ioerr::is_not_found(e) {
+            return Err(wb_core::NotFound("missing state file: " + cfg_path))
+          }
+          return Err(wb_core::Io("read(" + cfg_path + "): " + e.message))
+        }
+      }
+      let jv = match json::parse(raw) {
+        Ok(v) => v
+        Err(e) => return Err(wb_core::Json(e))
+      }
+      let parsed = match wb_core::Config::from_json(jv) {
+        Ok(c) => c
+        Err(e) => return Err(wb_core::Json(e))
+      }
+      if allow_insecure_local_test {
+        parsed.llm.allow_insecure_local_test = true
+      }
+      parsed.validate(w)?
+      parsed
+    }
+  }
+
+  match model {
+    Some(m) => {
+      if m.trim().length() > 0 {
+        cfg.llm.default_model = m
+      }
+    }
+    None => ()
+  }
+
+  // When `--api-key-stdin` is explicitly requested (e.g., UI testing an unsaved key or provider),
+  // read the probe key strictly from stdin and never fall back to the active Keychain slot.
+  // Otherwise, enforce the R4/R1 same-origin Keychain gate.
+  let api_key : Option[String] = if api_key_stdin {
+    let raw_key = wb_core::read_stdin_line(4096)?.trim()
+    if raw_key.length() > 0 { Some(raw_key) } else { None }
+  } else if should_use_keychain_for_llm_test(saved_base_url, cfg.llm.base_url) {
+    match wb_core::get_llm_api_key(w) {
+      Ok(k) => Some(k)
+      Err(_) => None
+    }
+  } else {
+    None
+  }
+
+  let client = wb_core::llm_client_new_for_probe(wb_core::llm_settings_from_config(cfg), api_key)?
+  let (status_code, models) = wb_core::llm_probe_models_with_list(w, client)?
+  let safe_url = wb_core::sanitize_url_for_display(cfg.llm.base_url)
+  if json_flag {
+    let model_jvals : Array[json::JsonValue] = []
+    for m in models {
+      model_jvals.push(json::JStr(m))
+    }
+    let out = json::JObj([
+      json::field("ok", json::JBool(status_code >= 200 && status_code < 300)),
+      json::field("reachable", json::JBool(true)),
+      json::field("status_code", json::JInt(status_code.to_int64())),
+      json::field("base_url", json::JStr(safe_url)),
+      json::field("model", json::JStr(cfg.llm.default_model)),
+      json::field("models", json::JArr(model_jvals)),
+    ])
+    io_println(w, wb_core::cfg_json_pretty(out))
+  } else {
+    io_println(w, "llm_reachable=true status_code=" + status_code.to_string() + " base_url=" + safe_url + " models=" + models.length().to_string())
+  }
+  Ok(())
+}
+
+fn cmd_redact_test(
+  w : World,
+  text : Option[String],
+  file : Option[String],
+  json_flag : Bool,
+) -> Result[Unit, wb_core::CoreError] {
+  let input = match (text, file) {
+    (Some(t), _) => t
+    (None, Some(f)) => {
+      match fs::read_to_string(w, f) {
+        Ok(s) => s
+        Err(e) => return Err(wb_core::Io("read(" + f + "): " + e.message))
+      }
+    }
+    (None, None) => return Err(wb_core::InvalidInput("provide --text <str> or --file <path>"))
+  }
+  let res = wb_core::redact(input)
+  if json_flag {
+    io_println(w, json::stringify(wb_core::redact_result_to_json(res)))
+  } else {
+    io_println(w, res.text)
+  }
+  Ok(())
+}
+
+fn cmd_backfill(
+  w : World,
+  home : String,
+  chat_id : Option[String],
+  keyword : Option[String],
+  task : Option[String],
+  since : Option[String],
+  from_now : Bool,
+  limit : Int,
+  json_flag : Bool,
+) -> Result[Unit, wb_core::CoreError] {
+  match (chat_id, task) {
+    (Some(_), Some(_)) => Err(wb_core::InvalidInput("cannot combine --chat-id and --task in backfill"))
+    (Some(cid), None) => {
+      if from_now {
+        return Err(wb_core::InvalidInput("cannot combine --chat-id with --from-now"))
+      }
+      let since_rfc = match since {
+        Some(raw) => Some(parse_since_arg(w, raw, wb_core::notify_time_now(w))?)
+        None => None
+      }
+      let store = wb_core::store_open(w, wb_core::path_join(home, "assistant.db"))?
+      let rows = wb_core::backfill_chat_events(store, cid, keyword.unwrap_or(""), since_rfc, limit)?
+      if json_flag {
+        io_println(w, wb_core::cfg_json_pretty(event_rows_to_json(rows)))
+      } else {
+        for r in rows {
+          io_println(w, "[" + r.occurred_at + "] " + r.channel + " (" + r.sender + ") " + r.body)
+        }
+      }
+      Ok(())
+    }
+    (None, Some(task_str)) => {
+      if keyword.is_some() {
+        return Err(wb_core::InvalidInput("cannot combine --task with --keyword in backfill"))
+      }
+      let tid = wb_tasks::task_id_from_str(task_str)?
+      let tid_str = wb_tasks::task_id_as_str(tid)
+      if from_now && since.is_some() {
+        return Err(wb_core::InvalidInput("cannot combine --from-now and --since"))
+      }
+      let validated_since : Option[String] = if from_now {
+        None
+      } else {
+        match since {
+          Some(since_raw) => {
+            if tid == wb_tasks::CollectWhatsapp {
+              return Err(
+                wb_core::InvalidInput(
+                  "collect_whatsapp uses numeric Z_PK cursor; use --from-now or `run --task collect_whatsapp --reset-cursor`",
+                ),
+              )
+            }
+            Some(parse_since_arg(w, since_raw, wb_core::notify_time_now(w))?)
+          }
+          None => return Err(wb_core::InvalidInput("backfill --task requires --from-now or --since"))
+        }
+      }
+
+      let lock_path = wb_core::resolve_lock_path(w, home, "task_" + tid_str + ".lock")
+      let lk = wb_core::flock_acquire(w, lock_path, true)?
+      let res = backfill_task_locked(w, home, tid, from_now, validated_since, json_flag)
+      wb_core::flock_release(lk)
+      res
+    }
+    (None, None) => {
+      Err(wb_core::InvalidInput("provide --chat-id <id> [--keyword <kw>] or --task <tid> --from-now"))
+    }
+  }
+}
+
+fn backfill_task_locked(
+  w : World,
+  home : String,
+  tid : wb_tasks::TaskId,
+  from_now : Bool,
+  validated_since : Option[String],
+  json_flag : Bool,
+) -> Result[Unit, wb_core::CoreError] {
+  let tid_str = wb_tasks::task_id_as_str(tid)
+  let store = wb_core::store_open(w, wb_core::path_join(home, "assistant.db"))?
+  if from_now {
+    let now_rfc = wb_core::now_rfc3339_local(w)
+    wb_core::advance_cursor_from_now(store, tid_str, now_rfc)?
+    if json_flag {
+      let out = json::JObj([
+        json::field("advanced", json::JStr(tid_str)),
+        json::field("mode", json::JStr("from_now")),
+        json::field("timestamp", json::JStr(now_rfc)),
+      ])
+      io_println(w, wb_core::cfg_json_pretty(out))
+    } else {
+      io_println(w, "Advanced cursor from now for " + tid_str)
+    }
+    return Ok(())
+  }
+  match validated_since {
+    Some(since_rfc) => {
+      let prev = wb_core::get_cursor(store, tid_str)?
+      let mut meta = match prev {
+        Some(c) => match json::parse(c.meta_json) {
+          Ok(json::JObj(fs)) => json::JObj(fs)
+          _ => json::JObj([])
+        }
+        None => json::JObj([])
+      }
+      if tid == wb_tasks::CollectFeishu {
+        match json::obj_get(meta, "chat_cursors") {
+          Some(json::JObj(chats)) => {
+            let next_fields : Array[json::JsonField] = []
+            for f in chats {
+              next_fields.push(json::field(f.key, json::JStr(since_rfc)))
+            }
+            meta = wb_core::cfg_obj_set(meta, "chat_cursors", json::JObj(next_fields))
+          }
+          _ => ()
+        }
+      } else if tid == wb_tasks::CollectWechat {
+        meta = wb_core::cfg_obj_remove(meta, "from_now_cutoff")
+      }
+      let preserved_proc = match prev {
+        Some(c) => c.processed_cursor
+        None => ""
+      }
+      let cursor = wb_core::CursorRow::{
+        source_key: tid_str,
+        latest_event_at: since_rfc,
+        source_updated_at: since_rfc,
+        last_ok_fetched_at: "",
+        last_ok_cursor: since_rfc,
+        processed_cursor: preserved_proc,
+        writeback_status: "backfill_pending",
+        last_err: "",
+        consecutive_fails: 0L,
+        meta_json: json::stringify(meta),
+      }
+      let _ = wb_core::insert_events_with_cursor(store, [], Some(cursor))?
+      if json_flag {
+        let out = json::JObj([
+          json::field("task", json::JStr(tid_str)),
+          json::field("mode", json::JStr("since")),
+          json::field("since", json::JStr(since_rfc)),
+        ])
+        io_println(w, wb_core::cfg_json_pretty(out))
+      } else {
+        io_println(w, "Scheduled backfill cursor reset for " + tid_str + " since " + since_rfc)
+      }
+      Ok(())
+    }
+    None => Ok(())
+  }
+}
+
+pub fn execute_cli(w : World, raw_args : Array[String]) -> Result[Unit, wb_core::CoreError] {
+  let cli = parse_cli_args(raw_args)?
+  match cli.command {
+    Help(topic) => {
+      io_println(w, cli_help_text(topic))
+      return Ok(())
+    }
+    Version => {
+      io_println(w, "assistant-core " + wb_core::version())
+      return Ok(())
+    }
+    _ => ()
+  }
+
+  let home = wb_core::resolve_assistant_home(w, cli.home)
+
+  match cli.command {
+    Help(_) | Version => Ok(())
+    Init(demo) => {
+      init_home(w, home, demo)?
+      io_println(w, "Initialized " + home)
+      Ok(())
+    }
+    Run(task, catch_up, reset_cursor, from_now, force_digest, json_flag, daemon_managed) => {
+      cmd_run(w, home, cli.dry_run, task, catch_up, reset_cursor, from_now, force_digest, json_flag, daemon_managed)
+    }
+    Tick => {
+      let report = run_tick(w, home, cli.dry_run)?
+      io_println(w, wb_core::cfg_json_pretty(tick_report_to_json(report)))
+      Ok(())
+    }
+    Daemon => {
+      rotate_oversized_logs(w, home, MAX_LOG_FILE_BYTES)
+      run_daemon(w, home, cli.dry_run)
+    }
+    Health(json_flag) => cmd_health(w, home, json_flag)
+    LlmTest(base_url, model, allow_local, api_key_stdin, json_flag) => {
+      cmd_llm_test(w, home, base_url, model, allow_local, api_key_stdin, json_flag)
+    }
+    RedactTest(text, file, json_flag) => cmd_redact_test(w, text, file, json_flag)
+    Invoice(sub) => {
+      match sub {
+        Unlock(job_id, resolution, approval_code) => {
+          let store = wb_core::store_open(w, wb_core::path_join(home, "assistant.db"))?
+          wb_core::unlock_invoice_job(store, job_id, resolution, approval_code)?
+          io_println(w, "Unlocked invoice job " + job_id.to_string() + " -> " + resolution)
+          Ok(())
+        }
+      }
+    }
+    Watchdog(_) => {
+      let report = run_watchdog(w, home, cli.dry_run, wb_core::notify_time_now(w))
+      io_println(w, wb_core::cfg_json_pretty(watchdog_report_to_json(report)))
+      if !report.healthy {
+        return Err(wb_core::Internal("watchdog unhealthy: " + report.reasons.join("; ")))
+      }
+      Ok(())
+    }
+    Eval(fixtures) => {
+      let summary = run_eval(w, fixtures)?
+      io_println(w, wb_core::cfg_json_pretty(eval_summary_to_json(summary)))
+      if summary.failed > 0 {
+        return Err(wb_core::Internal(summary.failed.to_string() + " eval fixtures failed"))
+      }
+      Ok(())
+    }
+    LaunchdTemplates(out, bin, label_prefix) => {
+      let paths = run_launchd_templates(w, out, bin, home, label_prefix)?
+      io_println(w, wb_core::cfg_json_pretty(str_array_to_json(paths)))
+      Ok(())
+    }
+    Search(query, channel, since, limit, json_flag) => {
+      let since_rfc = match since {
+        Some(raw) => Some(parse_since_arg(w, raw, wb_core::notify_time_now(w))?)
+        None => None
+      }
+      let store = wb_core::store_open(w, wb_core::path_join(home, "assistant.db"))?
+      let rows = wb_core::search_events_filtered(store, query, channel, since_rfc, limit)?
+      if json_flag {
+        io_println(w, wb_core::cfg_json_pretty(event_rows_to_json(rows)))
+      } else {
+        for r in rows {
+          io_println(w, "[" + r.occurred_at + "] " + r.channel + " (" + r.sender + ") " + r.body)
+        }
+      }
+      Ok(())
+    }
+    Backfill(chat_id, keyword, task, since, from_now, limit, json_flag) => {
+      cmd_backfill(w, home, chat_id, keyword, task, since, from_now, limit, json_flag)
+    }
+    Promises(direction, status, limit, json_flag) => {
+      let dir_clean = validate_promise_direction(direction)?
+      let status_clean = validate_promise_status(status)?
+      let store = wb_core::store_open(w, wb_core::path_join(home, "assistant.db"))?
+      let rows = wb_core::list_promises_filtered(store, dir_clean, status_clean, limit)?
+      if json_flag {
+        io_println(w, wb_core::cfg_json_pretty(promise_rows_to_json(rows)))
+      } else {
+        for r in rows {
+          io_println(w, "#" + r.id.to_string() + " [" + r.direction + "|" + r.status + "] " + r.text + " (due: " + r.due + ")")
+        }
+      }
+      Ok(())
+    }
+    Issues(bucket, limit, json_flag) => {
+      let store = wb_core::store_open(w, wb_core::path_join(home, "assistant.db"))?
+      let rows = wb_core::list_issues(store, bucket, limit)?
+      if json_flag {
+        io_println(w, wb_core::cfg_json_pretty(recurring_issue_rows_to_json(rows)))
+      } else {
+        for r in rows {
+          io_println(
+            w,
+            "#" + r.id.to_string() + " [" + r.bucket + "|" + r.model_or_vendor + "] x" +
+            r.occurrence_count.to_string() + " " + r.symptom,
+          )
+        }
+      }
+      Ok(())
+    }
+    Notifications(dedup_key, limit, json_flag) => {
+      let store = wb_core::store_open(w, wb_core::path_join(home, "assistant.db"))?
+      let rows = wb_core::list_notifications_filtered(store, dedup_key, limit)?
+      if json_flag {
+        io_println(w, wb_core::cfg_json_pretty(notification_rows_to_json(rows)))
+      } else {
+        for r in rows {
+          io_println(w, "#" + r.id.to_string() + " [" + r.status + "|" + r.priority + "] " + r.title)
+        }
+      }
+      Ok(())
+    }
+    Runs(task, status, limit, json_flag) => {
+      let status_clean = validate_run_status(status)?
+      let store = wb_core::store_open(w, wb_core::path_join(home, "assistant.db"))?
+      let rows = wb_core::list_runs_filtered(store, task, status_clean, limit)?
+      if json_flag {
+        io_println(w, wb_core::cfg_json_pretty(run_rows_to_json(rows)))
+      } else {
+        for r in rows {
+          io_println(
+            w,
+            "#" + r.id.to_string() + " " + r.task_id + " [" + r.status + "] fetched=" +
+            r.fetched_count.to_string() + " inserted=" + r.inserted_count.to_string() +
+            " llm=" + r.llm_calls.to_string(),
+          )
+        }
+      }
+      Ok(())
+    }
+    ItemUpdate(id, status, note, snooze_until, json_flag) => {
+      let store = wb_core::store_open(w, wb_core::path_join(home, "assistant.db"))?
+      let now_rfc = wb_core::now_rfc3339_local(w)
+      let updated = wb_core::update_item_status_and_note(store, id, status, note, snooze_until, now_rfc)?
+      if json_flag {
+        io_println(w, wb_core::cfg_json_pretty(item_row_to_json(updated)))
+      } else {
+        io_println(
+          w,
+          "Updated item #" + updated.id.to_string() + " [" + updated.status + "] note=" +
+          updated.resolution_note + " snoozed_until=" + updated.snoozed_until,
+        )
+      }
+      Ok(())
+    }
+    PromiseUpdate(id, status, note, json_flag) => {
+      let store = wb_core::store_open(w, wb_core::path_join(home, "assistant.db"))?
+      let now_rfc = wb_core::now_rfc3339_local(w)
+      let updated = wb_core::update_promise_status_and_note(store, id, status, note, now_rfc)?
+      if json_flag {
+        io_println(w, wb_core::cfg_json_pretty(promise_row_to_json(updated)))
+      } else {
+        io_println(
+          w,
+          "Updated promise #" + updated.id.to_string() + " [" + updated.status + "] note=" + updated.resolution_note,
+        )
+      }
+      Ok(())
+    }
+    IssueUpdate(id, fix, json_flag) => {
+      let store = wb_core::store_open(w, wb_core::path_join(home, "assistant.db"))?
+      let now_rfc = wb_core::now_rfc3339_local(w)
+      let updated = wb_core::update_recurring_issue_fix(store, id, fix, now_rfc)?
+      if json_flag {
+        io_println(w, wb_core::cfg_json_pretty(recurring_issue_row_to_json(updated)))
+      } else {
+        io_println(w, "Updated recurring issue #" + updated.id.to_string() + " fix=" + updated.root_cause_or_fix)
+      }
+      Ok(())
+    }
+    IssueDelete(id, json_flag) => {
+      let store = wb_core::store_open(w, wb_core::path_join(home, "assistant.db"))?
+      let deleted = wb_core::delete_recurring_issue(store, id)?
+      if !deleted {
+        return Err(wb_core::NotFound("recurring issue #" + id.to_string() + " not found"))
+      }
+      if json_flag {
+        let out = json::JObj([
+          json::field("id", json::JInt(id)),
+          json::field("deleted", json::JBool(true)),
+        ])
+        io_println(w, wb_core::cfg_json_pretty(out))
+      } else {
+        io_println(w, "Deleted recurring issue #" + id.to_string())
+      }
+      Ok(())
+    }
+    PersonaRuleUpsert(bucket, category, text, status, note, json_flag) => {
+      let store = wb_core::store_open(w, wb_core::path_join(home, "assistant.db"))?
+      let now_rfc = wb_core::now_rfc3339_local(w)
+      let rule = wb_core::upsert_persona_rule(store, bucket, category, text, status, 1L, note, now_rfc)?
+      match wb_tasks::export_local_persona_files(w, home, store, now_rfc) {
+        Ok(_) => ()
+        Err(err) => {
+          io_eprintln(
+            w,
+            "warn: export_local_persona_files failed after persona rule upsert: " +
+            wb_core::redact(wb_core::core_error_message(err)).text,
+          )
+        }
+      }
+      if json_flag {
+        let out = json::JObj([
+          json::field("ok", json::JBool(true)),
+          json::field("rule", persona_rule_row_to_json(rule)),
+        ])
+        io_println(w, wb_core::cfg_json_pretty(out))
+      } else {
+        io_println(
+          w,
+          "Upserted persona rule #" + rule.id.to_string() + " [" + rule.audience_bucket + "|" +
+          rule.category + "|" + rule.status + "] " + rule.rule_text,
+        )
+      }
+      Ok(())
+    }
+    PersonaRuleUpdate(id, status, text, json_flag) => {
+      if status.is_none() && text.is_none() {
+        return Err(wb_core::InvalidInput("at least one of --status or --text must be provided"))
+      }
+      let store = wb_core::store_open(w, wb_core::path_join(home, "assistant.db"))?
+      let effective_status = match status {
+        Some(s) => s
+        None => {
+          match wb_core::get_persona_rule_by_id(store, id)? {
+            Some(r) => r.status
+            None => return Err(wb_core::NotFound("persona rule #" + id.to_string() + " not found"))
+          }
+        }
+      }
+      let now_rfc = wb_core::now_rfc3339_local(w)
+      let rule = match wb_core::update_persona_rule_status(store, id, effective_status, text, now_rfc)? {
+        Some(r) => r
+        None => return Err(wb_core::NotFound("persona rule #" + id.to_string() + " not found"))
+      }
+      match wb_tasks::export_local_persona_files(w, home, store, now_rfc) {
+        Ok(_) => ()
+        Err(err) => {
+          io_eprintln(
+            w,
+            "warn: export_local_persona_files failed after persona rule update: " +
+            wb_core::redact(wb_core::core_error_message(err)).text,
+          )
+        }
+      }
+      if json_flag {
+        let out = json::JObj([
+          json::field("ok", json::JBool(true)),
+          json::field("rule", persona_rule_row_to_json(rule)),
+        ])
+        io_println(w, wb_core::cfg_json_pretty(out))
+      } else {
+        io_println(w, "Updated persona rule #" + rule.id.to_string() + " [" + rule.status + "] " + rule.rule_text)
+      }
+      Ok(())
+    }
+    PersonaRuleDelete(id, json_flag) => {
+      let store = wb_core::store_open(w, wb_core::path_join(home, "assistant.db"))?
+      let deleted = wb_core::delete_persona_rule(store, id)?
+      if !deleted {
+        return Err(wb_core::NotFound("persona rule #" + id.to_string() + " not found"))
+      }
+      let now_rfc = wb_core::now_rfc3339_local(w)
+      match wb_tasks::export_local_persona_files(w, home, store, now_rfc) {
+        Ok(_) => ()
+        Err(err) => {
+          io_eprintln(
+            w,
+            "warn: export_local_persona_files failed after persona rule delete: " +
+            wb_core::redact(wb_core::core_error_message(err)).text,
+          )
+        }
+      }
+      if json_flag {
+        let out = json::JObj([
+          json::field("ok", json::JBool(true)),
+          json::field("id", json::JInt(id)),
+          json::field("deleted", json::JBool(true)),
+        ])
+        io_println(w, wb_core::cfg_json_pretty(out))
+      } else {
+        io_println(w, "Deleted persona rule #" + id.to_string())
+      }
+      Ok(())
+    }
+    PersonaEpisodeDelete(id, json_flag) => {
+      let store = wb_core::store_open(w, wb_core::path_join(home, "assistant.db"))?
+      let deleted = wb_core::delete_behavior_episode(store, id)?
+      if !deleted {
+        return Err(wb_core::NotFound("behavior episode #" + id.to_string() + " not found"))
+      }
+      if json_flag {
+        let out = json::JObj([
+          json::field("ok", json::JBool(true)),
+          json::field("id", json::JInt(id)),
+          json::field("deleted", json::JBool(true)),
+        ])
+        io_println(w, wb_core::cfg_json_pretty(out))
+      } else {
+        io_println(w, "Deleted behavior episode #" + id.to_string())
+      }
+      Ok(())
+    }
+    FeishuAuth(set_secret_stdin, status_only, logout, no_wait, resume, scopes, json_flag) => {
+      cmd_feishu_auth(w, home, cli.dry_run, set_secret_stdin, status_only, logout, no_wait, resume, scopes, json_flag)
+    }
+    FeishuChats(as_identity, json_flag) => {
+      cmd_feishu_chats(w, home, cli.dry_run, as_identity, json_flag)
+    }
+  }
+}
+
+fn cmd_feishu_auth(
+  w : World,
+  home : String,
+  cli_dry_run : Bool,
+  set_secret_stdin : Bool,
+  status_only : Bool,
+  logout : Bool,
+  no_wait : Bool,
+  resume : Bool,
+  scopes : Option[String],
+  json_flag : Bool,
+) -> Result[Unit, wb_core::CoreError] {
+  let cfg = wb_core::Config::load_snapshot(w, home)?
+  let fcfg = cfg.channels.feishu
+  let app_id = fcfg.bot_app_id.trim()
+  let uid = fcfg.user_open_id.trim()
+  let cs = wb_core::feishu_cred_store_keychain()
+  let ep = wb_core::feishu_endpoints_default()
+
+  if status_only {
+    let sum = wb_core::feishu_oauth_status_summary_ex(w, cs, home, app_id, uid)
+    let out = json::JObj([
+      json::field("transport_mode", json::JStr(fcfg.transport_mode)),
+      json::field("bot_app_id", json::JStr(app_id)),
+      json::field("oauth", wb_core::feishu_oauth_status_to_json(sum)),
+    ])
+    if json_flag {
+      io_println(w, wb_core::cfg_json_pretty(out))
+    } else {
+      io_println(w, "mode=" + fcfg.transport_mode + " status=" + sum.status + " authorized=" + sum.authorized.to_string() + " refresh_days_left=" + sum.refresh_days_left.to_string())
+    }
+    return Ok(())
+  }
+
+  if cli_dry_run || cfg.global.dry_run {
+    return Err(wb_core::InvalidInput("feishu-auth mutations are disabled in dry_run mode (use --status for read-only inspection)"))
+  }
+
+  if set_secret_stdin {
+    if app_id.length() == 0 {
+      return Err(wb_core::ConfigInvalid("channels.feishu.bot_app_id must be configured before storing app secret"))
+    }
+    let secret = wb_core::read_stdin_line(4096)?.trim()
+    if secret.length() == 0 {
+      return Err(wb_core::InvalidInput("empty app secret read from stdin"))
+    }
+    wb_core::feishu_set_app_secret_in(w, cs, app_id, secret)?
+    wb_core::feishu_invalidate_tenant_token(app_id)
+    if json_flag {
+      io_println(w, wb_core::cfg_json_pretty(json::JObj([json::field("ok", json::JBool(true)), json::field("stored", json::JBool(true))])))
+    } else {
+      io_println(w, "Stored Feishu App Secret in Keychain for app_id=" + app_id)
+    }
+    return Ok(())
+  }
+
+  if logout {
+    wb_core::feishu_logout_user_oauth_ex(w, cs, home, app_id, uid)?
+    if json_flag {
+      io_println(w, wb_core::cfg_json_pretty(json::JObj([json::field("ok", json::JBool(true)), json::field("logged_out", json::JBool(true))])))
+    } else {
+      io_println(w, "Cleared Feishu direct_api OAuth credentials from Keychain")
+    }
+    return Ok(())
+  }
+
+  if app_id.length() == 0 || uid.length() == 0 {
+    return Err(wb_core::ConfigInvalid("channels.feishu.bot_app_id and user_open_id must be configured before feishu-auth"))
+  }
+
+  if no_wait && resume {
+    return Err(wb_core::InvalidInput("--no-wait and --resume cannot be used together"))
+  }
+
+  // F13a/F13c: --no-wait saves a generation-stamped 0600 local session file (never prints device_code);
+  // --resume enforces session_id generation, persisted slow_down interval, next_poll_at, and absolute deadline.
+  let (dc, interval_sec, deadline_ms, session_id, initial_next_poll_ms) = if resume {
+    let sess = wb_core::feishu_load_device_session_ex(w, home, app_id, uid)?
+    if clock_now_ms(w) >= sess.expires_at_epoch * 1000L {
+      let _ = wb_core::feishu_clear_device_session_if_match_ex(w, home, app_id, uid, sess.session_id)
+      return Err(wb_core::InvalidInput("pending Feishu device authorization session expired; start a new one"))
+    }
+    (sess.device_code, sess.interval, sess.expires_at_epoch * 1000L, sess.session_id, sess.next_poll_at_epoch * 1000L)
+  } else {
+    let sc = match scopes { Some(s) => s; None => wb_core::FEISHU_DEFAULT_USER_SCOPES }
+    let ch = wb_core::feishu_device_auth_start_ex(w, ep, cs, app_id, sc)?
+    if no_wait {
+      let _ = wb_core::feishu_save_device_session_ex(w, home, app_id, uid, ch)?
+      let out = json::JObj([
+        json::field("ok", json::JBool(true)),
+        json::field("resumable", json::JBool(true)),
+        json::field("user_code", json::JStr(ch.user_code)),
+        json::field("verification_uri", json::JStr(ch.verification_uri)),
+        json::field("verification_uri_complete", json::JStr(ch.verification_uri_complete)),
+        json::field("expires_in", json::JInt(ch.expires_in.to_int64())),
+        json::field("interval", json::JInt(ch.interval.to_int64())),
+      ])
+      if json_flag {
+        io_println(w, wb_core::cfg_json_pretty(out))
+      } else {
+        io_println(w, "Open URL to authorize: " + ch.verification_uri_complete)
+        io_println(w, "User code: " + ch.user_code)
+        io_println(w, "Then run: assistant-core feishu-auth --resume")
+      }
+      return Ok(())
+    }
+    io_eprintln(w, "Open URL in Feishu/browser to authorize:\n  " + ch.verification_uri_complete)
+    if ch.user_code.length() > 0 {
+      io_eprintln(w, "User code: " + ch.user_code)
+    }
+    let exp_ms = clock_now_ms(w) + (if ch.expires_in > 0 { ch.expires_in.to_int64() } else { 240L }) * 1000L
+    (ch.device_code, ch.interval, exp_ms, "", 0L)
+  }
+
+  let mut wait_sec = if interval_sec < 1 { 5 } else { interval_sec }
+  let mut first_iter = true
+  while clock_now_ms(w) < deadline_ms {
+    let now_m = clock_now_ms(w)
+    let rem_ms = deadline_ms - now_m
+    if rem_ms <= 0L {
+      break
+    }
+    let sleep_for = if first_iter && initial_next_poll_ms > 0L {
+      if initial_next_poll_ms > now_m { initial_next_poll_ms - now_m } else { 0L }
+    } else {
+      wait_sec.to_int64() * 1000L
+    }
+    first_iter = false
+    if sleep_for > 0L {
+      sleep_ms(w, if sleep_for < rem_ms { sleep_for.to_int() } else { rem_ms.to_int() })
+    }
+    // RFC 8628 §3.5: re-check expiration deadline after sleeping before polling.
+    if clock_now_ms(w) >= deadline_ms {
+      break
+    }
+    match wb_core::feishu_device_auth_poll_once_ex(w, ep, cs, app_id, dc)? {
+      wb_core::DeviceAuthPending => {
+        if session_id.length() > 0 {
+          let _ = wb_core::feishu_update_device_session_poll_ex(w, home, app_id, uid, session_id, wait_sec)
+        }
+      }
+      wb_core::DeviceAuthSlowDown(add) => {
+        wait_sec += add
+        if session_id.length() > 0 {
+          let _ = wb_core::feishu_update_device_session_poll_ex(w, home, app_id, uid, session_id, wait_sec)
+        }
+      }
+      wb_core::DeviceAuthDenied(m) => {
+        if session_id.length() > 0 {
+          let _ = wb_core::feishu_clear_device_session_if_match_ex(w, home, app_id, uid, session_id)
+        }
+        return Err(wb_core::InvalidInput("Feishu authorization denied: " + m))
+      }
+      wb_core::DeviceAuthExpired(m) => {
+        if session_id.length() > 0 {
+          let _ = wb_core::feishu_clear_device_session_if_match_ex(w, home, app_id, uid, session_id)
+        }
+        return Err(wb_core::InvalidInput("Feishu device code expired: " + m))
+      }
+      wb_core::DeviceAuthAuthorized(acc, ref_tok, exp, rexp, sc) => {
+        let _ = wb_core::feishu_commit_authorized_oauth_for_session_ex(
+          w, ep, cs, home, app_id, uid, acc, ref_tok, exp, rexp, sc, session_id,
+        )?
+        let sum = wb_core::feishu_oauth_status_summary_ex(w, cs, home, app_id, uid)
+        if json_flag {
+          io_println(w, wb_core::cfg_json_pretty(json::JObj([json::field("ok", json::JBool(true)), json::field("oauth", wb_core::feishu_oauth_status_to_json(sum))])))
+        } else {
+          io_println(w, "Feishu direct_api authorized (refresh_days_left=" + sum.refresh_days_left.to_string() + ")")
+        }
+        return Ok(())
+      }
+    }
+  }
+  if session_id.length() > 0 {
+    let _ = wb_core::feishu_clear_device_session_if_match_ex(w, home, app_id, uid, session_id)
+  }
+  Err(wb_core::InvalidInput("Feishu device authorization timed out"))
+}
+
+fn cmd_feishu_chats(w : World, home : String, cli_dry_run : Bool, as_identity : String, json_flag : Bool) -> Result[Unit, wb_core::CoreError] {
+  let cfg = wb_core::Config::load_snapshot(w, home)?
+  let fcfg = cfg.channels.feishu
+  let as_bot = as_identity == "bot"
+  let read_only = cli_dry_run || cfg.global.dry_run
+  let items : Array[json::JsonValue] = []
+  if wb_core::feishu_is_direct_api(fcfg) {
+    let chats = match wb_core::feishu_direct_list_chats_opts(
+      w, wb_core::feishu_endpoints_default(), wb_core::feishu_cred_store_keychain(),
+      home, fcfg.bot_app_id, fcfg.user_open_id, as_bot, "ByCreateTimeAsc", read_only,
+    ) {
+      Ok(xs) => xs
+      Err(e) => return Err(wb_core::Io(e))
+    }
+    for c in chats {
+      items.push(wb_core::feishu_chat_item_to_json(c))
+    }
+  } else {
+    let args = ["im", "+chat-list", "--as", as_identity, "--page-all", "--page-size", "100", "--json"]
+    let out = wb_core::run_command(w, wb_core::ProcRequest::{
+      ..wb_core::proc_request(cfg.channels.integrations.lark_cli_bin, args),
+      timeout_ms: 45000,
+    })?
+    if out.timed_out || out.exit_code != 0 || out.output_truncated {
+      let err_tail = wb_core::redact(wb_core::proc_stderr_str(out)).text
+      return Err(wb_core::Proc("lark-cli im +chat-list failed (exit=" + out.exit_code.to_string() + ", truncated=" + out.output_truncated.to_string() + "): " + err_tail))
+    }
+    let parsed = match json::parse(wb_core::proc_stdout_str(out)) {
+      Ok(v) => v
+      Err(e) => return Err(wb_core::Json("invalid lark-cli chat-list json: " + e))
+    }
+    // F9: Check ok:false / non-zero code AND non-empty `error` field on root or `data` even when exit_code == 0.
+    match wb_core::check_lark_json_status(parsed) {
+      wb_core::LarkStatusExplicitError(err_msg) => return Err(wb_core::Proc("lark-cli im +chat-list returned error: " + wb_core::redact(err_msg).text))
+      _ => ()
+    }
+    let data = json::obj_get(parsed, "data").unwrap_or(parsed)
+    for container in [parsed, data] {
+      match json::obj_get(container, "error") {
+        Some(json::JNull) | None => ()
+        Some(json::JStr(s)) => if s.trim().length() > 0 {
+          return Err(wb_core::Proc("lark-cli im +chat-list returned error: " + wb_core::redact(s).text))
+        }
+        Some(ev) => return Err(wb_core::Proc("lark-cli im +chat-list returned error: " + wb_core::redact(json::stringify(ev)).text))
+      }
+    }
+    let raw_arr : Array[json::JsonValue] = match json::obj_get(data, "chats") {
+      Some(json::JArr(xs)) => xs
+      Some(json::JNull) => []
+      Some(_) => return Err(wb_core::Json("invalid lark-cli chat-list: 'chats' is not an array"))
+      None => match json::obj_get(data, "items") {
+        Some(json::JArr(xs)) => xs
+        Some(json::JNull) => []
+        Some(_) => return Err(wb_core::Json("invalid lark-cli chat-list: 'items' is not an array"))
+        None => return Err(wb_core::Json("invalid lark-cli chat-list: missing 'chats'/'items' array"))
+      }
+    }
+    for row in raw_arr {
+      items.push(json::JObj([
+        json::field("chat_id", json::JStr(wb_core::json_opt_str(row, "chat_id", ""))),
+        json::field("name", json::JStr(wb_core::json_opt_str(row, "name", ""))),
+        json::field("chat_mode", json::JStr(wb_core::json_opt_str(row, "chat_mode", ""))),
+        json::field("chat_type", json::JStr(wb_core::json_opt_str(row, "chat_type", ""))),
+        json::field("external", json::JBool(wb_core::json_opt_bool(row, "external", false))),
+      ]))
+    }
+  }
+  if json_flag {
+    let out_j = json::JObj([
+      json::field("ok", json::JBool(true)),
+      json::field("transport_mode", json::JStr(fcfg.transport_mode)),
+      json::field("chats", json::JArr(items)),
+    ])
+    io_println(w, wb_core::cfg_json_pretty(out_j))
+  } else {
+    for it in items {
+      io_println(w, wb_core::json_opt_str(it, "chat_id", "") + "\t" + wb_core::json_opt_str(it, "name", ""))
+    }
+  }
+  Ok(())
+}

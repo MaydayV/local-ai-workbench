@@ -1,0 +1,197 @@
+///| persona_learner part B: weekly synthesis tests (R8 quota, dry-run, export gating, rule merging).
+
+import "fs"
+import "json"
+import "wb_core"
+
+fn plb_t_rules_reply(rules : Array[(String, String, String)]) -> String {
+  let items : Array[json::JsonValue] = []
+  for r in rules {
+    let (c, t, n) = r
+    items.push(json::JObj([
+      json::field("category", json::JStr(c)),
+      json::field("rule_text", json::JStr(t)),
+      json::field("source_note", json::JStr(n)),
+    ]))
+  }
+  plb_t_llm_reply(json::stringify(json::JObj([json::field("rules", json::JArr(items))])))
+}
+
+fn plb_t_seed_bucket(store : wb_core::Store, bucket : String, tag : String) -> Unit {
+  let now = "2026-12-21T09:00:00Z"
+  plb_t_must(wb_core::insert_behavior_episode(store, plb_t_episode(bucket, "syn:" + tag + ":1", "报价确认 13800138000", "好的 明天给您", now)))
+  let _ = plb_t_must(wb_core::insert_behavior_episode(store, plb_t_episode(bucket, "syn:" + tag + ":2", "交期", "收到", now)))
+}
+
+fn plb_t_exists(w : World, path : String) -> Bool {
+  match fs::try_lstat(w, path) {
+    Ok(Some(_)) => true
+    _ => false
+  }
+}
+
+test "plb synthesis: buckets with <2 cleaned episodes reserve no quota and export nothing" (w : World) {
+  let dir = plb_t_dir(w, "syn1")
+  let cfg = plb_t_config("http://127.0.0.1:9/v1")
+  let store = plb_t_must(wb_core::store_open(w, dir + "/db"))
+  let now = "2026-12-21T09:00:00Z"
+  plb_t_must(wb_core::insert_behavior_episode(store, plb_t_episode("supplier", "syn1:1", "attachment", "   ", now)))
+  plb_t_must(wb_core::insert_behavior_episode(store, plb_t_episode("supplier", "syn1:2", "attachment", "\n", now)))
+  plb_t_must(wb_core::insert_behavior_episode(store, plb_t_episode("supplier", "syn1:3", "attachment", "manual.pdf", now)))
+  plb_t_must(wb_core::insert_behavior_episode(store, plb_t_episode("management", "syn1:4", "x", "只有一条有效回复", now)))
+  let ctx = plb_t_ctx(w, dir, cfg, store, Some(plb_t_llm(cfg)), false)
+  let report = plb_t_must(run_weekly_persona_synthesis(w, ctx, None))
+  assert(report.llm_calls == 0 && report.succeeded_buckets == 0 && report.rules_upserted == 0, "no llm activity")
+  assert(plb_t_ledger_today(w, store) == 0L, "must not reserve quota for empty-after-clean buckets")
+  assert(!plb_t_exists(w, dir + "/persona/style_profile.json"), "nothing exported without rules or successes")
+  let _ = fs::remove_all(w, dir)
+}
+
+test "plb synthesis: upserts at most 3 normalized candidate rules, never revives rejected, notifies by threshold, exports" (w : World) {
+  let dir = plb_t_dir(w, "syn2")
+  let reply = plb_t_rules_reply([
+    (" STYLE ", " 回复简短 ", ""),
+    ("other", "先确认再回复", " my note "),
+    ("decision", "   ", ""),
+    ("style", "已被拒绝的规则", ""),
+    ("style", "第四条不应入库", ""),
+  ])
+  plb_t_with_llm_server(w, [reply], fn(base : String, reqs : Channel[String]) -> Unit {
+    let cfg = plb_t_config(base)
+    cfg.persona.evidence_threshold = 1
+    let store = plb_t_must(wb_core::store_open(w, dir + "/db"))
+    plb_t_seed_bucket(store, "supplier", "a")
+    let t0 = "2026-12-20T09:00:00Z"
+    plb_t_must(wb_core::upsert_persona_rule(store, "supplier", "style", "已确认的规则", "confirmed", 2L, "n", t0))
+    plb_t_must(wb_core::upsert_persona_rule(store, "supplier", "style", "已被拒绝的规则", "rejected", 1L, "n", t0))
+    let ctx = plb_t_ctx(w, dir, cfg, store, Some(plb_t_llm(cfg)), false)
+    let report = plb_t_must(run_weekly_persona_synthesis(w, ctx, None))
+    assert(report.succeeded_buckets == 1 && report.llm_calls == 1 && report.est_tokens == 25, "one bucket synthesized")
+    // take(3): rule1, rule2, blank(skipped) => 2 upserts; the rejected-text rule is 4th and cut off by take(3).
+    assert(report.rules_upserted == 2, "rules_upserted=" + report.rules_upserted.to_string())
+    assert(plb_t_ledger_today(w, store) == 1L, "R8: one reserved ledger slot")
+
+    let cands = plb_t_must(wb_core::list_persona_rules(store, Some("candidate"), Some("supplier"), 50))
+    assert(cands.length() == 2, "two candidates")
+    let mut saw_style = false
+    let mut saw_decision = false
+    for c in cands {
+      if c.rule_text == "回复简短" {
+        saw_style = true
+        assert(c.category == "style" && c.source_note == "weekly_synthesis:supplier" && c.evidence_count == 1L, "style rule normalized + default note")
+      }
+      if c.rule_text == "先确认再回复" {
+        saw_decision = true
+        assert(c.category == "decision" && c.source_note == "my note", "unknown category => decision, note trimmed")
+      }
+    }
+    assert(saw_style && saw_decision, "both rules present")
+    let rejected = plb_t_must(wb_core::list_persona_rules(store, Some("rejected"), Some("supplier"), 50))
+    assert(rejected.length() == 1 && rejected[0].rule_text == "已被拒绝的规则", "rejected rule untouched")
+    assert(report.candidate_rule_ids_to_notify.length() == 2, "threshold 1 => both candidates notify")
+
+    let req = plb_t_recv(reqs)
+    let sys_msg = plb_t_msg_content(req, 0)
+    let user_msg = plb_t_msg_content(req, 1)
+    assert(sys_msg.contains("请从受众分桶「supplier」的用户历史决策/回复样本中提炼最多 3 条具体、可执行的候选规则。"), "system prompt")
+    assert(sys_msg.contains("{\"rules\":[{\"category\":\"style|decision\",\"rule_text\":\"...\",\"source_note\":\"...\"}]}"), "json contract")
+    assert(user_msg.contains("- action=reply context="), "episode lines")
+    assert(!user_msg.contains("13800138000"), "episode context redacted")
+    assert(user_msg.contains("已有规则（避免重复或复活已拒绝项）：") && user_msg.contains("- [confirmed] 已确认的规则") && user_msg.contains("- [rejected] 已被拒绝的规则"), "existing rules listed")
+
+    assert(plb_t_exists(w, dir + "/persona/style_profile.json") && plb_t_exists(w, dir + "/persona/decision_playbook.md"), "persona files exported")
+  })
+  let _ = fs::remove_all(w, dir)
+}
+
+test "plb synthesis: dry-run (call, global or task level) never calls the LLM or exports" (w : World) {
+  for mode in 0..3 {
+    let dir = plb_t_dir(w, "syn3")
+    plb_t_with_llm_server(w, [plb_t_rules_reply([("style", "不应写入", "")])], fn(base : String, reqs : Channel[String]) -> Unit {
+      let cfg = plb_t_config(base)
+      if mode == 1 {
+        cfg.global.dry_run = true
+      }
+      if mode == 2 {
+        cfg.tasks.set("job_digest_and_health", wb_core::TaskConfig::{ enabled: true, interval_sec: 900, timeout_sec: 120, dry_run: true })
+      }
+      let store = plb_t_must(wb_core::store_open(w, dir + "/db"))
+      plb_t_seed_bucket(store, "supplier", "d")
+      plb_t_must(wb_core::upsert_persona_rule(store, "supplier", "style", "已有候选", "candidate", 5L, "n", "2026-12-20T09:00:00Z"))
+      let ctx = plb_t_ctx(w, dir, cfg, store, Some(plb_t_llm(cfg)), mode == 0)
+      let report = plb_t_must(run_weekly_persona_synthesis(w, ctx, None))
+      assert(report.llm_calls == 0 && report.succeeded_buckets == 0 && report.rules_upserted == 0, "no synthesis in dry-run mode " + mode.to_string())
+      assert(plb_t_recv(reqs) == "<no request>", "no HTTP in dry-run mode " + mode.to_string())
+      assert(plb_t_ledger_today(w, store) == 0L, "no quota in dry-run")
+      assert(report.candidate_rule_ids_to_notify.length() == 1, "existing candidate over the default threshold still reported")
+      assert(!plb_t_exists(w, dir + "/persona"), "no export in dry-run mode " + mode.to_string())
+    })
+    let _ = fs::remove_all(w, dir)
+  }
+}
+
+test "plb synthesis: disabled persona and missing llm" (w : World) {
+  let dir = plb_t_dir(w, "syn4")
+  let cfg_off = plb_t_config("http://127.0.0.1:9/v1")
+  cfg_off.persona.enabled = false
+  let store = plb_t_must(wb_core::store_open(w, dir + "/db"))
+  plb_t_seed_bucket(store, "supplier", "o")
+  plb_t_must(wb_core::upsert_persona_rule(store, "supplier", "style", "已确认", "confirmed", 1L, "n", "2026-12-20T09:00:00Z"))
+  let off = plb_t_must(run_weekly_persona_synthesis(w, plb_t_ctx(w, dir, cfg_off, store, Some(plb_t_llm(cfg_off)), false), None))
+  assert(off.llm_calls == 0 && off.candidate_rule_ids_to_notify.length() == 0, "disabled => empty report")
+  assert(!plb_t_exists(w, dir + "/persona"), "disabled => no export")
+
+  // No LLM but existing confirmed rules => export still happens.
+  let cfg = plb_t_config("http://127.0.0.1:9/v1")
+  let report = plb_t_must(run_weekly_persona_synthesis(w, plb_t_ctx(w, dir, cfg, store, None, false), None))
+  assert(report.llm_calls == 0 && report.succeeded_buckets == 0, "no llm => no synthesis")
+  assert(plb_t_exists(w, dir + "/persona/style_profile.json"), "existing rules are still exported")
+
+  // Nothing at all => nothing exported.
+  let dir2 = plb_t_dir(w, "syn4b")
+  let store2 = plb_t_must(wb_core::store_open(w, dir2 + "/db"))
+  plb_t_must(run_weekly_persona_synthesis(w, plb_t_ctx(w, dir2, cfg, store2, None, false), None))
+  assert(!plb_t_exists(w, dir2 + "/persona"), "no rules and no successes => no export")
+  let _ = fs::remove_all(w, dir)
+  let _ = fs::remove_all(w, dir2)
+}
+
+test "plb synthesis: cap reached stops the bucket loop without sending or reserving" (w : World) {
+  let dir = plb_t_dir(w, "syn5")
+  plb_t_with_llm_server(w, [plb_t_rules_reply([("style", "x", "")])], fn(base : String, reqs : Channel[String]) -> Unit {
+    let cfg = plb_t_config(base)
+    cfg.llm.daily_call_cap = 1
+    let store = plb_t_must(wb_core::store_open(w, dir + "/db"))
+    plb_t_seed_bucket(store, "internal_team", "c1")
+    plb_t_seed_bucket(store, "supplier", "c2")
+    plb_t_must(wb_core::reserve_llm_call(store, "other", 1L, 100L, wb_core::now_rfc3339_local(w)))
+    let ctx = plb_t_ctx(w, dir, cfg, store, Some(plb_t_llm(cfg)), false)
+    let report = plb_t_must(run_weekly_persona_synthesis(w, ctx, None))
+    assert(report.llm_calls == 0 && report.succeeded_buckets == 0, "nothing synthesized at cap")
+    assert(plb_t_recv(reqs) == "<no request>", "nothing sent")
+    assert(plb_t_ledger_today(w, store) == 1L, "ledger unchanged")
+  })
+  let _ = fs::remove_all(w, dir)
+}
+
+test "plb synthesis: a failed bucket stays counted and the next bucket still runs; malformed output is skipped" (w : World) {
+  let dir = plb_t_dir(w, "syn6")
+  let fail = plb_t_http("500 Internal Server Error", "{\"error\":\"boom\"}")
+  let bad = plb_t_llm_reply("{\"rules\":\"not-a-list\"}")
+  let good = plb_t_rules_reply([("style", "回复先称呼", "")])
+  // internal_team: 4 failed sends; management: malformed; supplier: ok.
+  plb_t_with_llm_server(w, [fail, fail, fail, fail, bad, good], fn(base : String, _reqs : Channel[String]) -> Unit {
+    let cfg = plb_t_config(base)
+    let store = plb_t_must(wb_core::store_open(w, dir + "/db"))
+    plb_t_seed_bucket(store, "internal_team", "f1")
+    plb_t_seed_bucket(store, "management", "f2")
+    plb_t_seed_bucket(store, "supplier", "f3")
+    let ctx = plb_t_ctx(w, dir, cfg, store, Some(plb_t_llm(cfg)), false)
+    let report = plb_t_must(run_weekly_persona_synthesis(w, ctx, None))
+    assert(report.succeeded_buckets == 1 && report.rules_upserted == 1 && report.llm_calls == 1, "only the supplier bucket succeeded")
+    assert(plb_t_ledger_today(w, store) == 6L, "4 failed + 1 malformed + 1 ok attempts all stay reserved")
+    let cands = plb_t_must(wb_core::list_persona_rules(store, Some("candidate"), None, 50))
+    assert(cands.length() == 1 && cands[0].audience_bucket == "supplier" && cands[0].rule_text == "回复先称呼", "only supplier rule stored")
+  })
+  let _ = fs::remove_all(w, dir)
+}

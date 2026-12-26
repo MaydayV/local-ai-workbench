@@ -1,0 +1,423 @@
+import "json"
+import "crypto"
+import "wb_core"
+
+struct FsDrafts {
+  entries : Map[String,json::JsonValue]
+  mut order : Array[String]
+}
+
+fn fs_fp(s : String) -> json::JsonValue {
+  json::JObj([json::field("sha256",json::JStr(crypto::sha256_hex(s.to_bytes()))),json::field("len",json::JInt(s.length().to_int64()))])
+}
+
+fn fs_drafts(meta : json::JsonValue) -> FsDrafts {
+  let d = FsDrafts::{entries:Map::new(),order:[]}
+  if col_get(meta,"outbound_drafts") is json::JObj(fields) {
+    for f in fields {
+      if f.value is json::JStr(s) { d.entries.set(f.key,fs_fp(s)) }
+      else if !col_str(f.value,"sha256").is_empty() {
+        d.entries.set(f.key,json::JObj([json::field("sha256",json::JStr(col_str(f.value,"sha256"))),json::field("len",json::JInt(col_num(f.value,"len")))]))
+      }
+    }
+  }
+  for x in col_arr(col_get(meta,"outbound_draft_order")) {
+    if x is json::JStr(s) { if d.entries.get(s).is_some() && !d.order.contains(s) { d.order.push(s) } }
+  }
+  d
+}
+
+fn fs_record(d : FsDrafts, id : String, fp : json::JsonValue) -> Unit {
+  let ids : Array[String] = []
+  if d.order.length() < d.entries.length() {
+    for k in json::sorted_keys(d.entries) { if k != id && !d.order.contains(k) { ids.push(k) } }
+  }
+  for k in d.order { if k != id { ids.push(k) } }
+  ids.push(id)
+  d.entries.set(id,fp)
+  if ids.length() > 200 {
+    let first = ids.length()-200
+    for i in 0..first { d.entries.remove(ids[i]) }
+    d.order = []
+    for i in first..ids.length() { d.order.push(ids[i]) }
+  } else { d.order = ids }
+}
+
+fn fs_draft(ctx : TaskContext, drafts : FsDrafts, mail : json::JsonValue, id : String, body : String, now : String) -> Unit {
+  let draft = col_str(mail,"draft_id")
+  if draft.is_empty() { return }
+  let fp = fs_fp(wb_core::redact(body).text)
+  if drafts.entries.get(draft) is Some(old) {
+    if col_str(old,"sha256") != col_str(fp,"sha256") || col_num(old,"len") != col_num(fp,"len") {
+      if col_dry(ctx,"collect_feishu") { return }
+      let diff = "Outbound email style/edit diff on draft "+draft+": len "+col_num(old,"len").to_string()+" -> "+col_num(fp,"len").to_string()
+      let _ = wb_core::insert_item(ctx.store,None,"feishu_mail","outbound_pref","P3","preference_diff","self",
+        "Outbound email edit-diff preference",diff,id,"user_direct",now)
+    }
+  }
+  fs_record(drafts,draft,fp)
+}
+
+fn fs_address(raw : String) -> String {
+  let s = wb_core::ascii_lower(raw.trim())
+  let mut addr = s
+  if s.ends_with(">") {
+    let i = s.index_of("<")
+    if i < 0 || s.slice(0,i).contains(">") { return "" }
+    addr = s.slice(i+1,s.length()-1).trim()
+  }
+  while addr.ends_with(".") { addr = addr.slice(0,addr.length()-1) }
+  let parts = addr.split("@")
+  if parts.length() != 2 || parts[0].is_empty() || parts[1].is_empty() || col_any(addr,["<",">",",",";"," "]) ||
+  wb_core::cfg_has_control_char(addr) || wb_core::entities_sanitize_chat_name(addr,addr.length()) != addr { return "" }
+  addr
+}
+
+fn fs_internal(raw : String, domains : Array[String]) -> Bool {
+  let addr = fs_address(raw)
+  if addr.is_empty() { return false }
+  let domain = addr.split("@")[1]
+  for entry in domains {
+    let mut d = wb_core::ascii_lower(entry.trim())
+    while d.starts_with("@") { d = d.slice(1,d.length()) }
+    while d.ends_with(".") { d = d.slice(0,d.length()-1) }
+    if !d.is_empty() && (domain == d || domain.ends_with("."+d)) { return true }
+  }
+  false
+}
+
+fn fs_skip_sent(raw : String, self_email : String, shared : Array[String]) -> Bool {
+  let addr = fs_address(raw)
+  if !addr.is_empty() { for s in shared { if addr == wb_core::ascii_lower(s.trim()) { return true } } }
+  !self_email.trim().is_empty() && !raw.trim().is_empty() && addr != wb_core::ascii_lower(self_email.trim())
+}
+
+fn fs_thread_key(tid : String, subject : String, id : String) -> String {
+  if !tid.is_empty() { return "tid:"+tid }
+  let mut s = wb_core::ascii_lower(subject.trim())
+  while !s.is_empty() {
+    let mut found = false
+    for prefix in ["re:","fwd:","fw:","回复:","回复：","转发:","转发："] {
+      if s.starts_with(prefix) { s = s.slice(prefix.length(),s.length()).trim(); found = true; break }
+    }
+    if !found { return "subj:"+s }
+  }
+  "msg:"+id
+}
+
+fn fs_plain(m : json::JsonValue) -> String {
+  for k in ["body_plain_text","plain_text","body_text","text_body","body","text","content","snippet"] {
+    let sub = col_get(m,k)
+    let s = col_first([col_str(m,k),col_str(sub,"plain_text"),col_str(sub,"text"),col_str(sub,"content")])
+    if !s.is_empty() { return s }
+  }
+  ""
+}
+
+fn fs_trim_body(raw : String) -> String {
+  let s = raw.trim()
+  let t = wb_core::notify_take_chars(s,4000)
+  if t == s { s } else { t+"…" }
+}
+
+fn fs_thread_body(obj : json::JsonValue, target : String) -> String {
+  let rows = fs_array(obj).unwrap_or([])
+  let mut last = ""
+  for m in rows {
+    if !target.trim().is_empty() {
+      if col_scalar(col_alias(m,["message_id","id"])) == target { return fs_trim_body(fs_plain(m)) }
+    } else {
+      let s = fs_plain(m)
+      if !s.is_empty() { last = s }
+    }
+  }
+  fs_trim_body(last)
+}
+
+fn fs_existing(store : wb_core::Store, folder : String, id : String) -> Bool {
+  let db = match wb_core::sqlite_open_ro(store.db_path) { Ok(x) => x, Err(_) => return false }
+  let r = col_stmt(db,"SELECT 1 FROM events WHERE channel='feishu_mail' AND chat_id=? AND msg_id=? LIMIT 1",
+    [folder,id],fn(st : wb_core::SqliteStmt) -> Result[Bool,wb_core::CoreError] { wb_core::stmt_step(st) })
+  let _ = wb_core::sqlite_close(db)
+  match r { Ok(x) => x, Err(_) => false }
+}
+
+struct FsMail {
+  raw : json::JsonValue
+  id : String
+  tid : String
+  key : String
+  ts : String
+  sec : Int64
+  outbound : Bool
+  internal : Bool
+  replied : Bool
+  important : Bool
+}
+
+fn fs_decode_mail_b64(raw : String) -> String {
+  let t = raw.trim()
+  if t.is_empty() { return "" }
+  match wb_core::feishu_base64url_decode(t) {
+    Ok(b) => b.to_string()
+    Err(_) => t
+  }
+}
+
+fn fs_strip_html_basic(raw : String) -> String {
+  let sb = StringBuilder::with_capacity(raw.length())
+  let mut in_tag = false
+  for i in 0..raw.length() {
+    let c = raw[i]
+    if c == 60 { in_tag = true; continue } // '<'
+    if c == 62 { in_tag = false; sb.write_byte((32).to_byte()); continue } // '>'
+    if !in_tag { sb.write_byte(c.to_byte()) }
+  }
+  sb.to_string().trim()
+}
+
+fn fs_mail_direct_format_addr(v : json::JsonValue) -> String {
+  if v is json::JStr(s) { return s.trim() }
+  let mail_addr = col_str(v, "mail_address").trim()
+  let name = col_str(v, "name").trim()
+  if !name.is_empty() && !mail_addr.is_empty() {
+    name + " <" + mail_addr + ">"
+  } else if !mail_addr.is_empty() {
+    mail_addr
+  } else {
+    col_str(v, "address").trim()
+  }
+}
+
+/// Shared strict self-outbound verifier for both SENT and INBOX direct-API messages (R2-F13).
+/// Returns `(confirmed_outbound, missing_sender_addr)`:
+/// requires non-empty matching detail message_id, `message_state == 2`, empty `draft_id`,
+/// valid non-empty sender matching configured `self_email`, and non-shared mailbox.
+fn fs_direct_verify_self_outbound(
+  cfg : wb_core::FeishuConfig,
+  requested_mid : String,
+  mobj : json::JsonValue,
+  from_str : String,
+) -> (Bool, Bool) {
+  let returned_mid = col_scalar(col_alias(mobj, ["message_id", "id"])).trim()
+  if returned_mid.is_empty() || returned_mid != requested_mid {
+    return (false, false)
+  }
+  let msg_state = wb_core::json_opt_int(mobj, "message_state", 0)
+  let draft_id = col_str(mobj, "draft_id").trim()
+  if msg_state != 2 || !draft_id.is_empty() {
+    return (false, false)
+  }
+  let from_addr = fs_address(from_str)
+  if from_addr.is_empty() {
+    return (false, true)
+  }
+  let self_addr = wb_core::ascii_lower(cfg.self_email.trim())
+  if self_addr.is_empty() || from_addr != self_addr {
+    return (false, false)
+  }
+  for s in cfg.public_mailboxes {
+    if from_addr == wb_core::ascii_lower(s.trim()) {
+      return (false, false)
+    }
+  }
+  (true, false)
+}
+
+/// Direct OpenAPI Mail adapter (`mail/v1/user_mailboxes/me/messages` + per-message fetch + base64url decode, F8 / A-F13 / A-F14 / R2-F13).
+/// Returns `(rows, partial_warning)`.
+fn fs_mail_direct_rows(w : World, ctx : TaskContext, sent : Bool) -> Result[(Array[json::JsonValue], String), String] {
+  let cfg = ctx.config.channels.feishu
+  let endpoints = wb_core::feishu_endpoints_default()
+  let cs = wb_core::feishu_cred_store_keychain()
+  let read_only = col_dry(ctx, "collect_feishu")
+  let folder_id = if sent { "SENT" } else { "INBOX" }
+  let page_size = if sent { "20" } else { "50" }
+  let resp = wb_core::feishu_user_json_request_opts(
+    w, endpoints, cs, ctx.assistant_home, cfg.bot_app_id, cfg.user_open_id,
+    "GET", "/open-apis/mail/v1/user_mailboxes/me/messages",
+    [("folder_id", folder_id), ("page_size", page_size), ("only_unread", "false")],
+    "", 25000, read_only,
+  )?
+  let parsed = match wb_core::feishu_parse_openapi_envelope(resp) {
+    Ok(v) => v
+    Err((_, code, msg)) => return Err("feishu mail list failed (HTTP " + resp.status.to_string() + ", code=" + code.to_string() + "): " + msg)
+  }
+  let data = col_get(parsed, "data")
+  let id_items = col_arr(col_get(data, "items"))
+  let out : Array[json::JsonValue] = []
+  let cap = if sent { 20 } else { 30 }
+  let mut fetched = 0
+  let mut detail_failed = 0
+  let mut missing_sender_sent = 0
+  let seen_labels : Array[String] = []
+  for item in id_items {
+    if fetched >= cap { break }
+    let mid = match item {
+      json::JStr(s) => s.trim()
+      _ => col_scalar(col_alias(item, ["message_id", "id"])).trim()
+    }
+    if mid.is_empty() { continue }
+    fetched += 1
+    let dresp = match wb_core::feishu_user_json_request_opts(
+      w, endpoints, cs, ctx.assistant_home, cfg.bot_app_id, cfg.user_open_id,
+      "GET", "/open-apis/mail/v1/user_mailboxes/me/messages/" + wb_core::feishu_url_encode(mid),
+      [], "", 20000, read_only,
+    ) {
+      Ok(r) => r
+      Err(_) => {
+        detail_failed += 1
+        continue
+      }
+    }
+    let dparsed = match wb_core::feishu_parse_openapi_envelope(dresp) {
+      Ok(v) => v
+      Err(_) => {
+        detail_failed += 1
+        continue
+      }
+    }
+    let mobj = col_get(col_get(dparsed, "data"), "message")
+    if !(mobj is json::JObj(_)) {
+      detail_failed += 1
+      continue
+    }
+    let returned_mid = col_scalar(col_alias(mobj, ["message_id", "id"])).trim()
+    if returned_mid.is_empty() || returned_mid != mid {
+      detail_failed += 1
+      continue
+    }
+    let from_str = fs_mail_direct_format_addr(col_alias(mobj, ["head_from", "from"]))
+    let draft_id = col_str(mobj, "draft_id").trim()
+    let (is_confirmed_outbound, missing_sender) = fs_direct_verify_self_outbound(cfg, mid, mobj, from_str)
+    if sent {
+      if missing_sender { missing_sender_sent += 1 }
+      if !is_confirmed_outbound { continue }
+    }
+
+    let subject = col_str(mobj, "subject")
+    let tid = col_str(mobj, "thread_id")
+    let idate = col_scalar(col_alias(mobj, ["internal_date", "date"]))
+    let plain_b64 = col_str(mobj, "body_plain_text")
+    let html_b64 = col_str(mobj, "body_html")
+    let body_text = if !plain_b64.trim().is_empty() {
+      fs_trim_body(fs_decode_mail_b64(plain_b64))
+    } else if !html_b64.trim().is_empty() {
+      fs_trim_body(fs_strip_html_basic(fs_decode_mail_b64(html_b64)))
+    } else {
+      col_str(mobj, "snippet")
+    }
+    // A-F14: Preserve real `label_ids` and map `is_flagged` / `IMPORTANT` / `STARRED`.
+    let flags_arr : Array[json::JsonValue] = []
+    seen_labels.clear()
+    for lv in col_arr(col_get(mobj, "label_ids")) {
+      let ls = wb_core::ascii_lower(col_scalar(lv).trim())
+      if !ls.is_empty() && !seen_labels.contains(ls) {
+        seen_labels.push(ls)
+        flags_arr.push(json::JStr(ls))
+      }
+    }
+    if (col_bool(mobj, "is_flagged") || seen_labels.contains("starred") || seen_labels.contains("flagged")) && !seen_labels.contains("important") {
+      flags_arr.push(json::JStr("important"))
+    }
+    out.push(json::JObj([
+      json::field("id", json::JStr(mid)),
+      json::field("from", json::JStr(from_str)),
+      json::field("subject", json::JStr(subject)),
+      json::field("thread_id", json::JStr(tid)),
+      json::field("internal_date", json::JStr(idate)),
+      json::field("body", json::JStr(body_text)),
+      json::field("labels", json::JArr(flags_arr)),
+      json::field("draft_id", json::JStr(draft_id)),
+      json::field("direction", json::JStr(if is_confirmed_outbound { "outbound" } else { "inbound" })),
+    ]))
+  }
+  if fetched > 0 && detail_failed == fetched {
+    return Err("feishu mail detail fetch failed for all " + fetched.to_string() + " message(s)")
+  }
+  let warns : Array[String] = []
+  if detail_failed > 0 {
+    warns.push(detail_failed.to_string() + "/" + fetched.to_string() + " mail detail(s) failed")
+  }
+  if missing_sender_sent > 0 {
+    warns.push("mail scope degraded: " + missing_sender_sent.to_string() + " SENT message(s) missing sender address (re-auth with mail field scopes)")
+  }
+  Ok((out, warns.join("; ")))
+}
+
+fn fs_mail(w : World, ctx : TaskContext, run : FsRun, sent : Bool) -> Result[String,String] {
+  let cfg = ctx.config.channels.feishu
+  let bin = ctx.config.channels.integrations.lark_cli_bin
+  let direct_api = wb_core::feishu_is_direct_api(cfg)
+  let folder = if sent { "sent" } else { "inbox" }
+  let (rows, partial_warn) = if direct_api {
+    fs_mail_direct_rows(w, ctx, sent)?
+  } else {
+    let args = ["mail","+triage","--as","user","--folder",if sent { "SENT" } else { "INBOX" },"--max",if sent { "20" } else { "50" },"--json"]
+    let page = match fs_lark(w,bin,args) {
+      Ok(x) => x
+      Err(_) => { sleep_ms(w,500); fs_lark(w,bin,args)? }
+    }
+    (fs_rows(page,if sent { "sent mail" } else { "mail" })?, "")
+  }
+  let latest : Map[String,FsMail] = Map::new()
+  let mails : Array[FsMail] = []
+  let tags : Array[String] = []
+  for m in rows {
+    let id = col_scalar(col_alias(m,["id","message_id"]))
+    if !sent && !id.trim().is_empty() { run.inbox.set(id,true) }
+    let from = col_str(m,"from")
+    let subject = col_str(m,"subject")
+    if col_any(wb_core::ascii_lower(from),["no-reply","noreply"]) || col_any(wb_core::ascii_lower(subject),["verification code","otp","验证码"]) { continue }
+    let direction = wb_core::ascii_lower(col_str(m,"direction"))
+    if sent && (id.trim().is_empty() || run.inbox.get(id).is_some() || direction == "inbound" || fs_skip_sent(from,cfg.self_email,cfg.public_mailboxes)) { continue }
+    let outbound = sent || direction == "outbound"
+    let tid = col_str(m,"thread_id").trim()
+    let key = fs_thread_key(tid,subject,id)
+    let ts = normalize_feishu_timestamp(fs_raw_time(col_alias(m,["occurred_at","internal_date","date"])),ctx.now_rfc3339)
+    let sec = wb_core::parse_rfc3339_epoch_secs(ts).unwrap_or(ctx.now_epoch_secs)
+    let labels = col_alias(m,["labels","label_ids"])
+    tags.clear()
+    if labels is json::JStr(s) {
+      for t in s.split(",") { tags.push(wb_core::ascii_lower(t.trim())) }
+    } else { for t in col_arr(labels) { tags.push(wb_core::ascii_lower(col_scalar(t).trim())) } }
+    let mail = FsMail::{raw:m,id,tid,key,ts,sec,outbound,internal:outbound || fs_internal(from,cfg.internal_mail_domains),
+      replied:tags.contains("replied"),important:tags.contains("important")}
+    mails.push(mail)
+    if latest.get(key) is Some(old) {
+      if wb_core::max_rfc3339(old.ts,ts) != old.ts { latest.set(key,mail) }
+      else if wb_core::max_rfc3339(ts,old.ts) == ts {
+        latest.set(key,FsMail::{..mail,internal:old.internal || mail.internal,outbound:old.outbound || mail.outbound,replied:old.replied || mail.replied})
+      }
+    } else { latest.set(key,mail) }
+  }
+  for m in mails {
+    let id = if sent { "mail:sent:"+m.id } else { m.id }
+    let mut text = col_scalar(col_alias(m.raw,["body","snippet","text"]))
+    let mut prefix = ""
+    if !sent {
+      if m.outbound { fs_draft(ctx,run.drafts,m.raw,m.id,text,run.fetched) }
+      let last = latest.get(m.key).unwrap_or(m)
+      let age = ctx.now_epoch_secs-m.sec
+      if !m.outbound && !m.replied && !last.replied {
+        if !m.internal && !last.internal && (m.important || age > 86400L) { prefix += "[MAIL_P0_UNREPLIED_24H] " }
+        if m.internal && !last.outbound && age > 172800L { prefix += "[MAIL_P1_UNREPLIED_48H] " }
+      }
+      if m.important { prefix += "[MAIL_IMPORTANT] " }
+    }
+    if !direct_api && !m.tid.is_empty() && run.threads < 15 && !fs_existing(ctx.store,folder,id) {
+      run.threads += 1
+      if fs_lark(w,bin,["mail","+thread","--as","user","--thread-id",m.tid,"--html=false","--json"]) is Ok(thread) {
+        let full = fs_thread_body(thread,m.id)
+        if !full.is_empty() {
+          text = if sent || text.trim().is_empty() || full.contains(text.trim()) { full } else { fs_trim_body(text.trim()+"\n"+full) }
+        }
+      }
+    }
+    let body = prefix+"Subject: "+col_str(m.raw,"subject")+if text.trim().is_empty() { "" } else { "\n"+text }
+    run.latest = wb_core::max_rfc3339(run.latest,m.ts)
+    run.events.push(col_event("feishu_mail",folder,id,col_str(m.raw,"from"),m.ts,run.fetched,body,
+      if sent { "feishu:mail:sent:"+m.id } else { "feishu:mail" },m.outbound))
+  }
+  Ok(partial_warn)
+}

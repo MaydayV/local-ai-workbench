@@ -1,0 +1,1169 @@
+///| Deterministic pure-Pion outbound PII & secret redaction engine matching core/src/redact.rs (R2, R3).
+///| Zero reliance on std/regex capture groups or CJK negated char classes.
+
+import "json"
+
+let USCC_WEIGHTS : ImmArray[Int] = [1, 3, 9, 27, 19, 26, 16, 17, 20, 29, 25, 13, 8, 24, 10, 30, 28].to_imm()
+let USCC_CHARSET : String = "0123456789ABCDEFGHJKLMNPQRTUWXY"
+let ID_CARD_WEIGHTS : ImmArray[Int] = [7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2].to_imm()
+let ID_CARD_CHECK_MAP : String = "10X98765432"
+
+pub struct RedactCounts {
+  pub mut phone : Int
+  pub mut tax_id : Int
+  pub mut bank_acct : Int
+  pub mut otp : Int
+  pub mut id_card : Int
+  pub mut address : Int
+}
+
+pub fn redact_counts_default() -> RedactCounts {
+  RedactCounts::{ phone: 0, tax_id: 0, bank_acct: 0, otp: 0, id_card: 0, address: 0 }
+}
+
+pub struct RedactResult {
+  pub text : String
+  pub counts : RedactCounts
+  pub total_replacements : Int
+}
+
+pub fn redact_result_to_json(r : RedactResult) -> json::JsonValue {
+  json::JObj([
+    json::field("redacted", json::JStr(r.text)),
+    json::field("total_replacements", json::JInt(r.total_replacements.to_int64())),
+    json::field(
+      "counts",
+      json::JObj([
+        json::field("phone", json::JInt(r.counts.phone.to_int64())),
+        json::field("tax_id", json::JInt(r.counts.tax_id.to_int64())),
+        json::field("bank_acct", json::JInt(r.counts.bank_acct.to_int64())),
+        json::field("otp", json::JInt(r.counts.otp.to_int64())),
+        json::field("id_card", json::JInt(r.counts.id_card.to_int64())),
+        json::field("address", json::JInt(r.counts.address.to_int64())),
+      ]),
+    ),
+  ])
+}
+
+enum PiiKind {
+  Secret
+  BankAcct
+  TaxId
+  Otp
+  Address
+  IdCard
+  Phone
+}
+
+struct RedactSpan {
+  start : Int
+  end : Int
+  priority : Int
+  kind : PiiKind
+}
+
+fn is_digit(b : Int) -> Bool {
+  b >= 48 && b <= 57
+}
+
+fn is_alpha(b : Int) -> Bool {
+  (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+fn is_alnum(b : Int) -> Bool {
+  is_digit(b) || is_alpha(b)
+}
+
+fn is_word_byte(b : Int) -> Bool {
+  is_alnum(b) || b == 95
+}
+
+fn is_space(b : Int) -> Bool {
+  b == 32 || b == 9 || b == 10 || b == 13
+}
+
+fn to_upper_byte(b : Int) -> Int {
+  if b >= 97 && b <= 122 { b - 32 } else { b }
+}
+
+fn to_lower_byte(b : Int) -> Int {
+  if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+fn is_uscc_char(b : Int) -> Bool {
+  let u = to_upper_byte(b)
+  if is_digit(u) {
+    return true
+  }
+  if u >= 65 && u <= 89 {
+    // excludes I(73), O(79), S(83), V(86), Z(90)
+    return u != 73 && u != 79 && u != 83 && u != 86
+  }
+  false
+}
+
+fn has_alnum_before(s : String, start : Int) -> Bool {
+  start > 0 && is_alnum(s[start - 1])
+}
+
+fn has_alnum_after(s : String, end : Int) -> Bool {
+  end < s.length() && is_alnum(s[end])
+}
+
+fn has_digit_before(s : String, start : Int) -> Bool {
+  start > 0 && is_digit(s[start - 1])
+}
+
+fn has_digit_after(s : String, end : Int) -> Bool {
+  end < s.length() && is_digit(s[end])
+}
+
+fn has_word_before(s : String, start : Int) -> Bool {
+  start > 0 && is_word_byte(s[start - 1])
+}
+
+fn has_word_after(s : String, end : Int) -> Bool {
+  end < s.length() && is_word_byte(s[end])
+}
+
+fn match_ascii_ci_at(s : String, pos : Int, pat : String) -> Bool {
+  let plen = pat.length()
+  if pos < 0 || pos + plen > s.length() {
+    return false
+  }
+  for i in 0..plen {
+    if to_lower_byte(s[pos + i]) != to_lower_byte(pat[i]) {
+      return false
+    }
+  }
+  true
+}
+
+fn match_exact_at(s : String, pos : Int, pat : String) -> Bool {
+  let plen = pat.length()
+  if pos < 0 || pos + plen > s.length() {
+    return false
+  }
+  for i in 0..plen {
+    if s[pos + i] != pat[i] {
+      return false
+    }
+  }
+  true
+}
+
+/// Checks if s[pos..] starts with UTF-8 full-width colon '：' (EF BC 9A).
+fn match_fw_colon(s : String, pos : Int) -> Bool {
+  pos + 3 <= s.length() && s[pos] == 239 && s[pos + 1] == 188 && s[pos + 2] == 154
+}
+
+fn skip_sep_colon_space(s : String, pos : Int) -> Int {
+  let mut p = pos
+  let n = s.length()
+  while p < n {
+    if s[p] == 58 || s[p] == 32 || s[p] == 9 {
+      p += 1
+    } else if match_fw_colon(s, p) {
+      p += 3
+    } else {
+      break
+    }
+  }
+  p
+}
+
+fn skip_ws_only(s : String, pos : Int) -> Int {
+  let mut p = pos
+  while p < s.length() && (s[p] == 32 || s[p] == 9) {
+    p += 1
+  }
+  p
+}
+
+fn is_leap_year(y : Int) -> Bool {
+  (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+}
+
+fn is_valid_calendar_date(y : Int, m : Int, d : Int) -> Bool {
+  if y < 1900 || y > 2099 || m < 1 || m > 12 || d < 1 {
+    return false
+  }
+  let max_d = if m == 2 {
+    if is_leap_year(y) { 29 } else { 28 }
+  } else if m == 4 || m == 6 || m == 9 || m == 11 {
+    30
+  } else {
+    31
+  }
+  d <= max_d
+}
+
+fn parse_digits_int(s : String, start : Int, len : Int) -> Int {
+  let mut v = 0
+  for i in 0..len {
+    v = v * 10 + (s[start + i] - 48)
+  }
+  v
+}
+
+pub fn is_valid_luhn(digits : String) -> Bool {
+  let n = digits.length()
+  if n == 0 {
+    return false
+  }
+  let mut sum = 0
+  let mut dbl = false
+  let mut i = n - 1
+  while i >= 0 {
+    let b = digits[i]
+    if !is_digit(b) {
+      return false
+    }
+    let mut d = b - 48
+    if dbl {
+      d *= 2
+      if d > 9 {
+        d -= 9
+      }
+    }
+    sum += d
+    dbl = !dbl
+    i -= 1
+  }
+  sum % 10 == 0
+}
+
+pub fn is_valid_uscc(cand : String) -> Bool {
+  if cand.length() != 18 {
+    return false
+  }
+  let a = to_upper_byte(cand[0])
+  let c = to_upper_byte(cand[1])
+  let valid_pfx = ((a == 49 || a == 53 || a == 57) && (c == 49 || c == 50 || c == 51 || c == 57)) ||
+    (a == 89 && c == 49)
+  if !valid_pfx {
+    return false
+  }
+  for i in 2..8 {
+    if !is_digit(cand[i]) {
+      return false
+    }
+  }
+  let mut sum = 0
+  for i in 0..17 {
+    let u = to_upper_byte(cand[i])
+    let mut idx = -1
+    for j in 0..31 {
+      if USCC_CHARSET[j] == u {
+        idx = j
+        break
+      }
+    }
+    if idx < 0 {
+      return false
+    }
+    sum += idx * USCC_WEIGHTS[i]
+  }
+  let exp_idx = (31 - (sum % 31)) % 31
+  USCC_CHARSET[exp_idx] == to_upper_byte(cand[17])
+}
+
+pub fn is_valid_cn_id_card(cand : String) -> Bool {
+  if cand.length() != 18 {
+    return false
+  }
+  for i in 0..17 {
+    if !is_digit(cand[i]) {
+      return false
+    }
+  }
+  let y = parse_digits_int(cand, 6, 4)
+  let m = parse_digits_int(cand, 10, 2)
+  let d = parse_digits_int(cand, 12, 2)
+  if !is_valid_calendar_date(y, m, d) {
+    return false
+  }
+  let mut sum = 0
+  for i in 0..17 {
+    sum += (cand[i] - 48) * ID_CARD_WEIGHTS[i]
+  }
+  ID_CARD_CHECK_MAP[sum % 11] == to_upper_byte(cand[17])
+}
+
+let ORDER_PREFIXES : ImmArray[String] = [
+  "订单号", "订单", "单号", "运单号", "运单", "tracking", "order", "po", "sn",
+].to_imm()
+
+fn preceded_by_order_prefix(s : String, start : Int) -> Bool {
+  let mut p = start
+  while p > 0 {
+    let b = s[p - 1]
+    if b == 58 || b == 32 || b == 9 || b == 35 || b == 45 {
+      p -= 1
+    } else if p >= 3 && match_fw_colon(s, p - 3) {
+      p -= 3
+    } else {
+      break
+    }
+  }
+  for kw in ORDER_PREFIXES {
+    let klen = kw.length()
+    if p >= klen && match_ascii_ci_at(s, p - klen, kw) {
+      let before = p - klen
+      if is_alpha(kw[0]) && has_alnum_before(s, before) {
+        continue
+      }
+      return true
+    }
+  }
+  false
+}
+
+let TECH_ADDR_CN_PREFIXES : ImmArray[String] = [
+  "接口", "请求", "回调", "网站", "网页", "网", "服务器", "服务", "访问", "下载", "上传",
+  "跳转", "链接", "仓库", "文档", "项目", "页面", "入口", "监听", "绑定", "代理", "网关",
+  "目标", "源", "内存", "邮箱", "邮件", "域名", "端点", "后端", "前端", "测试", "线上",
+  "内网", "公网", "远程", "本地", "网络", "主机", "节点", "集群", "镜像", "固件", "路由",
+  "管理", "后台", "控制台", "面板", "登录", "预览", "分享", "播放", "资源", "发布",
+].to_imm()
+
+let TECH_ADDR_EN_PREFIXES : ImmArray[String] = [
+  "destination", "repository", "downstream", "broadcast", "multicast", "upstream", "redirect",
+  "download", "callback", "endpoint", "hardware", "frontend", "network", "gateway", "webhook",
+  "backend", "service", "e-mail", "upload", "memory", "remote", "source", "target", "server",
+  "socket", "client", "wallet", "listen", "local", "proxy", "https", "email", "ipv4", "ipv6",
+  "http", "mail", "site", "host", "bind", "peer", "node", "link", "repo", "base", "dest",
+  "url", "uri", "api", "dns", "rpc", "mcp", "ssh", "ftp", "tcp", "udp", "wss", "git", "cdn",
+  "oss", "web", "src", "dst", "mem", "net", "mac", "ip", "ws", "s3", "hw",
+].to_imm()
+
+fn preceded_by_tech_addr_prefix(s : String, start : Int) -> Bool {
+  let mut p = start
+  while p > 0 && (s[p - 1] == 32 || s[p - 1] == 9 || s[p - 1] == 95 || s[p - 1] == 45) {
+    p -= 1
+  }
+  for kw in TECH_ADDR_CN_PREFIXES {
+    let klen = kw.length()
+    if p >= klen && match_exact_at(s, p - klen, kw) {
+      return true
+    }
+  }
+  for kw in TECH_ADDR_EN_PREFIXES {
+    let klen = kw.length()
+    if p >= klen && match_ascii_ci_at(s, p - klen, kw) {
+      let before = p - klen
+      if before == 0 || !is_word_byte(s[before - 1]) {
+        return true
+      }
+    }
+  }
+  false
+}
+
+fn scan_secrets(s : String, out : Array[RedactSpan]) -> Unit {
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    // Bearer / Basic
+    if !has_word_before(s, i) && match_ascii_ci_at(s, i, "bearer") && i + 6 < n && is_space(s[i + 6]) {
+      let mut p = i + 6
+      while p < n && is_space(s[p]) { p += 1 }
+      let vstart = p
+      while p < n && is_bearer_char(s[p]) { p += 1 }
+      if p - vstart >= 8 {
+        out.push(RedactSpan::{ start: vstart, end: p, priority: 0, kind: PiiKind::Secret })
+      }
+    } else if !has_word_before(s, i) && match_ascii_ci_at(s, i, "basic") && i + 5 < n && is_space(s[i + 5]) {
+      let mut p = i + 5
+      while p < n && is_space(s[p]) { p += 1 }
+      let vstart = p
+      while p < n && is_basic_char(s[p]) { p += 1 }
+      if p - vstart >= 8 {
+        out.push(RedactSpan::{ start: vstart, end: p, priority: 0, kind: PiiKind::Secret })
+      }
+    }
+
+    // Known secret token prefixes: sk-, ghp_, github_pat_, xox[baprs]-, AKIA
+    if !has_word_before(s, i) {
+      let tok_end = match_known_secret_token(s, i)
+      if tok_end > i && !has_word_after(s, tok_end) {
+        out.push(RedactSpan::{ start: i, end: tok_end, priority: 0, kind: PiiKind::Secret })
+      }
+    }
+
+    // KV secrets: api_key / api-key / apikey / secret / password / access_token
+    if !has_word_before(s, i) {
+      let kw_len = match_secret_kv_key(s, i)
+      if kw_len > 0 {
+        let mut p = i + kw_len
+        while p < n && is_space(s[p]) { p += 1 }
+        if p < n && (s[p] == 58 || s[p] == 61) {
+          p += 1
+          while p < n && is_space(s[p]) { p += 1 }
+          if p < n && (s[p] == 34 || s[p] == 39) { p += 1 }
+          let vstart = p
+          while p < n && !is_space(s[p]) && s[p] != 34 && s[p] != 39 && s[p] != 38 && s[p] != 44 && s[p] != 59 {
+            p += 1
+          }
+          if p - vstart >= 6 {
+            out.push(RedactSpan::{ start: vstart, end: p, priority: 0, kind: PiiKind::Secret })
+          }
+        }
+      }
+    }
+
+    // URL userinfo: https?://user:pass@
+    if match_ascii_ci_at(s, i, "http://") || match_ascii_ci_at(s, i, "https://") {
+      let scheme_end = if match_ascii_ci_at(s, i, "https://") { i + 8 } else { i + 7 }
+      let mut p = scheme_end
+      let mut colon = -1
+      while p < n && !is_space(s[p]) && s[p] != 47 && s[p] != 63 && s[p] != 35 && s[p] != 64 {
+        if s[p] == 58 && colon < 0 { colon = p }
+        p += 1
+      }
+      if p < n && s[p] == 64 && colon > scheme_end && colon + 1 < p {
+        out.push(RedactSpan::{ start: scheme_end, end: p, priority: 0, kind: PiiKind::Secret })
+      }
+    }
+
+    // URL query sensitive params: [?&](api_key|apikey|token|access_token|secret|key|password)=...
+    if s[i] == 63 || s[i] == 38 {
+      let qk = match_url_query_secret_key(s, i + 1)
+      if qk > 0 && i + 1 + qk < n && s[i + 1 + qk] == 61 {
+        let vstart = i + 2 + qk
+        let mut p = vstart
+        while p < n && !is_space(s[p]) && s[p] != 38 && s[p] != 35 {
+          p += 1
+        }
+        if p > vstart {
+          out.push(RedactSpan::{ start: vstart, end: p, priority: 0, kind: PiiKind::Secret })
+        }
+      }
+    }
+
+    i += 1
+  }
+}
+
+fn is_bearer_char(b : Int) -> Bool {
+  is_alnum(b) || b == 46 || b == 95 || b == 126 || b == 43 || b == 47 || b == 61 || b == 45
+}
+
+fn is_basic_char(b : Int) -> Bool {
+  is_alnum(b) || b == 43 || b == 47 || b == 61
+}
+
+fn match_known_secret_token(s : String, i : Int) -> Int {
+  let n = s.length()
+  if match_exact_at(s, i, "sk-") {
+    let mut p = i + 3
+    while p < n && (is_alnum(s[p]) || s[p] == 95 || s[p] == 45) { p += 1 }
+    if p - (i + 3) >= 16 { return p }
+  }
+  if match_exact_at(s, i, "ghp_") {
+    let mut p = i + 4
+    while p < n && is_alnum(s[p]) { p += 1 }
+    if p - (i + 4) >= 20 { return p }
+  }
+  if match_exact_at(s, i, "github_pat_") {
+    let mut p = i + 11
+    while p < n && (is_alnum(s[p]) || s[p] == 95) { p += 1 }
+    if p - (i + 11) >= 20 { return p }
+  }
+  if i + 5 <= n && match_exact_at(s, i, "xox") && s[i + 4] == 45 {
+    let c = s[i + 3]
+    if c == 98 || c == 97 || c == 112 || c == 114 || c == 115 {
+      let mut p = i + 5
+      while p < n && (is_alnum(s[p]) || s[p] == 45) { p += 1 }
+      if p - (i + 5) >= 16 { return p }
+    }
+  }
+  if i + 20 <= n && match_exact_at(s, i, "AKIA") {
+    let mut ok = true
+    for k in 0..16 {
+      let b = s[i + 4 + k]
+      if !(is_digit(b) || (b >= 65 && b <= 90)) {
+        ok = false
+        break
+      }
+    }
+    if ok { return i + 20 }
+  }
+  i
+}
+
+let SECRET_KV_KEYS : ImmArray[String] = [
+  "access_token", "password", "api_key", "api-key", "apikey", "secret",
+].to_imm()
+
+fn match_secret_kv_key(s : String, i : Int) -> Int {
+  for k in SECRET_KV_KEYS {
+    if match_ascii_ci_at(s, i, k) && !has_word_after(s, i + k.length()) {
+      return k.length()
+    }
+  }
+  0
+}
+
+let URL_QUERY_SECRET_KEYS : ImmArray[String] = [
+  "access_token", "password", "api_key", "apikey", "secret", "token", "key",
+].to_imm()
+
+fn match_url_query_secret_key(s : String, i : Int) -> Int {
+  for k in URL_QUERY_SECRET_KEYS {
+    if match_ascii_ci_at(s, i, k) {
+      return k.length()
+    }
+  }
+  0
+}
+
+let BANK_ACCT_KWS : ImmArray[String] = [
+  "开户行账号", "银行账号", "对公账户", "银行卡号", "收款账号", "打款账号",
+  "公户", "账号", "卡号", "account no.", "account no", "accountno",
+].to_imm()
+
+let TAX_ID_KWS : ImmArray[String] = [
+  "统一社会信用代码", "纳税人识别号", "税号", "tax code", "tax no.", "tax no", "tax id", "uscc", "tin", "tax",
+].to_imm()
+
+let OTP_POST_KWS : ImmArray[String] = [
+  "verification code", "login code", "auth code", "passcode", "2fa code",
+  "验证码", "动态码", "授权码", "otp", "2fa",
+].to_imm()
+
+let OTP_PRE_SUFFIXES : ImmArray[String] = [
+  "验证码", "动态码", "授权码",
+].to_imm()
+
+let ADDR_CTX_KWS : ImmArray[String] = [
+  "家庭住址", "收货地址", "公司地址", "详细地址", "门牌号", "联系地址", "办公地址", "收件地址",
+  "address", "地址",
+].to_imm()
+
+fn scan_contextual_fields(s : String, out : Array[RedactSpan]) -> Unit {
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    // 1. Contextual Bank Account
+    for kw in BANK_ACCT_KWS {
+      if match_ascii_ci_at(s, i, kw) {
+        if is_alpha(kw[0]) && has_word_before(s, i) {
+          continue
+        }
+        let mut p = i + kw.length()
+        // Optional parenthetical note (... / （...）) up to 16 chars
+        if p < n && s[p] == 40 {
+          let mut q = p + 1
+          while q < n && q - p <= 32 {
+            if s[q] == 41 {
+              p = q + 1
+              break
+            }
+            q += 1
+          }
+        } else if p + 3 <= n && s[p] == 239 && s[p + 1] == 188 && s[p + 2] == 136 {
+          let mut q = p + 3
+          while q + 3 <= n && q - p <= 48 {
+            if s[q] == 239 && s[q + 1] == 188 && s[q + 2] == 137 {
+              p = q + 3
+              break
+            }
+            q += 1
+          }
+        }
+        p = skip_sep_colon_space(s, p)
+        if p < n && is_digit(s[p]) {
+          let vstart = p
+          let mut digits = 0
+          let mut last_digit_end = p
+          while p < n && digits <= 26 {
+            if is_digit(s[p]) {
+              digits += 1
+              p += 1
+              last_digit_end = p
+            } else if (s[p] == 45 || s[p] == 32) && p + 1 < n && is_digit(s[p + 1]) {
+              p += 1
+            } else {
+              break
+            }
+          }
+          if digits >= 13 && digits <= 26 && !has_alnum_after(s, last_digit_end) {
+            out.push(RedactSpan::{ start: vstart, end: last_digit_end, priority: 1, kind: PiiKind::BankAcct })
+          }
+        }
+        break
+      }
+    }
+
+    // 2. Contextual Tax ID
+    for kw in TAX_ID_KWS {
+      if match_ascii_ci_at(s, i, kw) {
+        if is_alpha(kw[0]) && (has_word_before(s, i) || has_word_after(s, i + kw.length())) {
+          continue
+        }
+        let p = skip_sep_colon_space(s, i + kw.length())
+        let vstart = p
+        let mut q = p
+        let mut has_dig = false
+        while q < n && is_alnum(s[q]) && q - vstart < 21 {
+          if is_digit(s[q]) { has_dig = true }
+          q += 1
+        }
+        let vlen = q - vstart
+        if vlen >= 15 && vlen <= 20 && has_dig && !has_alnum_after(s, q) {
+          out.push(RedactSpan::{ start: vstart, end: q, priority: 1, kind: PiiKind::TaxId })
+        }
+        break
+      }
+    }
+
+    // 3. Contextual OTP (post-keyword)
+    for kw in OTP_POST_KWS {
+      if match_ascii_ci_at(s, i, kw) {
+        if is_alpha(kw[0]) && has_word_before(s, i) {
+          continue
+        }
+        let mut p = i + kw.length()
+        let mut steps = 0
+        while p < n && steps < 24 && !is_digit(s[p]) && s[p] != 10 {
+          p += 1
+          steps += 1
+        }
+        if p < n && is_digit(s[p]) {
+          let vstart = p
+          while p < n && is_digit(s[p]) { p += 1 }
+          let dlen = p - vstart
+          if dlen >= 4 && dlen <= 8 && !has_digit_after(s, p) {
+            out.push(RedactSpan::{ start: vstart, end: p, priority: 1, kind: PiiKind::Otp })
+          }
+        }
+        break
+      }
+    }
+
+    // 3b. Contextual OTP (pre-keyword: (\d{4,8})[^\d\n]{0,12}(?:是您的|...)(?:验证码|动态码|授权码))
+    if is_digit(s[i]) && !has_digit_before(s, i) {
+      let mut q = i
+      while q < n && is_digit(s[q]) { q += 1 }
+      let dlen = q - i
+      if dlen >= 4 && dlen <= 8 && !has_digit_after(s, q) {
+        let mut scan = q
+        let max_scan = if q + 36 < n { q + 36 } else { n }
+        let mut found_otp = false
+        while scan < max_scan && !is_digit(s[scan]) && s[scan] != 10 {
+          for suf in OTP_PRE_SUFFIXES {
+            if match_exact_at(s, scan, suf) {
+              found_otp = true
+              break
+            }
+          }
+          if found_otp { break }
+          scan += 1
+        }
+        if found_otp {
+          out.push(RedactSpan::{ start: i, end: q, priority: 1, kind: PiiKind::Otp })
+        }
+      }
+    }
+
+    // 4. Contextual Address
+    for kw in ADDR_CTX_KWS {
+      if match_ascii_ci_at(s, i, kw) {
+        let is_bare = kw == "地址" || kw == "address"
+        if kw == "address" && has_word_before(s, i) {
+          continue
+        }
+        if is_bare && preceded_by_tech_addr_prefix(s, i) {
+          continue
+        }
+        let p = skip_sep_colon_space(s, i + kw.length())
+        if p > i + kw.length() || !is_bare {
+          let mut end = p
+          while end < n && s[end] != 10 && end - p < 240 {
+            end += 1
+          }
+          if end - p >= 6 {
+            out.push(RedactSpan::{ start: p, end: end, priority: 1, kind: PiiKind::Address })
+          }
+        }
+        break
+      }
+    }
+
+    i += 1
+  }
+}
+
+fn is_street_sep(s : String, pos : Int) -> Bool {
+  let b = s[pos]
+  if is_space(b) || b == 44 || b == 59 { return true }
+  // Chinese comma ，(EF BC 8C), period 。(E3 80 82), semicolon ；(EF BC 9B)
+  if pos + 3 <= s.length() {
+    if b == 239 && s[pos + 1] == 188 && (s[pos + 2] == 140 || s[pos + 2] == 155) { return true }
+    if b == 227 && s[pos + 1] == 128 && s[pos + 2] == 130 { return true }
+  }
+  false
+}
+
+fn scan_street_addresses(s : String, out : Array[RedactSpan]) -> Unit {
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    // Anchor on "省" or "市"
+    if match_exact_at(s, i, "省") || match_exact_at(s, i, "市") {
+      // Walk back 2..10 UTF-8 chars (6..30 bytes) until separator
+      let mut start = i
+      let min_start = if i > 30 { i - 30 } else { 0 }
+      while start > min_start {
+        if is_space(s[start - 1]) || s[start - 1] == 44 || s[start - 1] == 59 || s[start - 1] == 58 {
+          break
+        }
+        if start >= 3 && (is_street_sep(s, start - 3) || match_fw_colon(s, start - 3)) {
+          break
+        }
+        start -= 1
+      }
+      if i - start >= 3 {
+        // Scan forward for 区/县 then 路/街/道/巷/村 then \d{1,5}(号|弄|栋|单元|室)
+        let mut p = i + 3
+        let max_p = if i + 120 < n { i + 120 } else { n }
+        let mut found_dist = -1
+        let mut found_road = -1
+        let mut found_end = -1
+        while p < max_p && !is_street_sep(s, p) {
+          if found_dist < 0 && (match_exact_at(s, p, "区") || match_exact_at(s, p, "县")) {
+            found_dist = p + 3
+            p += 3
+            continue
+          }
+          if found_dist >= 0 && found_road < 0 &&
+            (match_exact_at(s, p, "路") || match_exact_at(s, p, "街") || match_exact_at(s, p, "道") ||
+              match_exact_at(s, p, "巷") || match_exact_at(s, p, "村")) {
+            found_road = p + 3
+            p += 3
+            continue
+          }
+          if found_road >= 0 && is_digit(s[p]) {
+            let mut d = p
+            while d < max_p && is_digit(s[d]) && d - p < 5 { d += 1 }
+            if d > p {
+              for unit in ["单元", "号", "弄", "栋", "室"] {
+                if match_exact_at(s, d, unit) {
+                  found_end = d + unit.length()
+                  break
+                }
+              }
+              if found_end > 0 { break }
+            }
+          }
+          p += 1
+        }
+        if found_end > start {
+          out.push(RedactSpan::{ start: start, end: found_end, priority: 2, kind: PiiKind::Address })
+        }
+      }
+    }
+    i += 1
+  }
+}
+
+fn scan_standalone_ids_and_phones(s : String, out : Array[RedactSpan]) -> Unit {
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    // 6. Resident ID Card (18 chars, GB 11643-1999)
+    if i + 18 <= n && s[i] >= 49 && s[i] <= 57 && !has_alnum_before(s, i) && !has_alnum_after(s, i + 18) {
+      let cand = s.slice(i, i + 18)
+      if is_valid_cn_id_card(cand) {
+        out.push(RedactSpan::{ start: i, end: i + 18, priority: 3, kind: PiiKind::IdCard })
+      }
+    }
+
+    // 7. Standalone USCC / Tax ID (18 chars, GB 32100-2015)
+    if i + 18 <= n && is_uscc_char(s[i]) && !has_alnum_before(s, i) && !has_alnum_after(s, i + 18) {
+      let cand = s.slice(i, i + 18)
+      if is_valid_uscc(cand) {
+        out.push(RedactSpan::{ start: i, end: i + 18, priority: 4, kind: PiiKind::TaxId })
+      }
+    }
+
+    // 7b. Bare UnionPay card: 62\d{14,17} with Luhn check
+    if i + 16 <= n && s[i] == 54 && s[i + 1] == 50 && !has_alnum_before(s, i) {
+      let mut q = i
+      while q < n && is_digit(s[q]) { q += 1 }
+      let len = q - i
+      if len >= 16 && len <= 19 && !has_alnum_after(s, q) && !preceded_by_order_prefix(s, i) {
+        if is_valid_luhn(s.slice(i, q)) {
+          out.push(RedactSpan::{ start: i, end: q, priority: 4, kind: PiiKind::BankAcct })
+        }
+      }
+    }
+
+    // 8a. CN Mobile (with optional +86 / 0086 prefix and separators)
+    let cn_end = match_cn_mobile_at(s, i)
+    if cn_end > i {
+      if !has_alnum_before(s, i) && !has_alnum_after(s, cn_end) && !preceded_by_order_prefix(s, i) {
+        out.push(RedactSpan::{ start: i, end: cn_end, priority: 5, kind: PiiKind::Phone })
+      }
+    }
+
+    // 8b. Letter-prefixed contact mobile: (wechat|mobile|phone|call|cell|tel|mob|vx|wx|qq|ph|v)[:：\s_-]?<cn_mobile>
+    let lp_start = match_letter_phone_prefix(s, i)
+    if lp_start > i && !has_alnum_before(s, i) && !preceded_by_order_prefix(s, i) {
+      let m_end = match_cn_mobile_at(s, lp_start)
+      if m_end > lp_start && !has_alnum_after(s, m_end) {
+        out.push(RedactSpan::{ start: lp_start, end: m_end, priority: 5, kind: PiiKind::Phone })
+      }
+    }
+
+    // 8c. International E.164 phone starting with '+'
+    if s[i] == 43 && i + 1 < n && s[i + 1] >= 49 && s[i + 1] <= 57 &&
+      !has_alnum_before(s, i) && !(i > 0 && s[i - 1] == 43) && !preceded_by_order_prefix(s, i) {
+      let mut p = i + 1
+      let mut digits = 0
+      let mut has_sep = false
+      let mut last_digit = p
+      while p < n && p - i < 24 {
+        let b = s[p]
+        if is_digit(b) {
+          digits += 1
+          p += 1
+          last_digit = p
+        } else if b == 45 || b == 32 || b == 40 || b == 41 {
+          has_sep = true
+          p += 1
+        } else {
+          break
+        }
+      }
+      if !has_alnum_after(s, last_digit) {
+        let cand = s.slice(i, last_digit)
+        let ok = if has_sep {
+          digits >= 9 && digits <= 15 && !contains_iso_date(cand)
+        } else {
+          digits >= 10 && digits <= 15
+        }
+        if ok {
+          out.push(RedactSpan::{ start: i, end: last_digit, priority: 5, kind: PiiKind::Phone })
+        }
+      }
+    }
+
+    // 8d. CN landline: 0[1-9]\d{1,2}-\d{7,8}(?:-\d{1,5})?
+    if s[i] == 48 && i + 11 <= n && s[i + 1] >= 49 && s[i + 1] <= 57 &&
+      !has_alnum_before(s, i) && !preceded_by_order_prefix(s, i) {
+      let ll_end = match_cn_landline_at(s, i)
+      if ll_end > i && !has_alnum_after(s, ll_end) {
+        out.push(RedactSpan::{ start: i, end: ll_end, priority: 5, kind: PiiKind::Phone })
+      }
+    }
+
+    i += 1
+  }
+}
+
+fn match_cn_mobile_at(s : String, start : Int) -> Int {
+  let n = s.length()
+  let mut p = start
+  if match_exact_at(s, p, "+86") {
+    p += 3
+    if p < n && (s[p] == 45 || s[p] == 32) { p += 1 }
+  } else if match_exact_at(s, p, "0086") {
+    p += 4
+    if p < n && (s[p] == 45 || s[p] == 32) { p += 1 }
+  }
+  if p + 11 > n { return start }
+  if s[p] != 49 || s[p + 1] < 51 || s[p + 1] > 57 || !is_digit(s[p + 2]) {
+    return start
+  }
+  // Collect exactly 11 digits with optional single '-' or ' ' separators (max 2 seps)
+  let mut q = p
+  let mut digits = 0
+  let mut seps = 0
+  while q < n && digits < 11 {
+    if is_digit(s[q]) {
+      digits += 1
+      q += 1
+    } else if (s[q] == 45 || s[q] == 32) && seps < 2 && digits >= 3 && q + 1 < n && is_digit(s[q + 1]) {
+      seps += 1
+      q += 1
+    } else {
+      break
+    }
+  }
+  if digits == 11 { q } else { start }
+}
+
+let LETTER_PHONE_PREFIXES : ImmArray[String] = [
+  "wechat", "mobile", "phone", "call", "cell", "tel", "mob", "vx", "wx", "qq", "ph", "v",
+].to_imm()
+
+fn match_letter_phone_prefix(s : String, i : Int) -> Int {
+  let n = s.length()
+  for kw in LETTER_PHONE_PREFIXES {
+    if match_ascii_ci_at(s, i, kw) {
+      let mut p = i + kw.length()
+      if p < n && (s[p] == 58 || s[p] == 32 || s[p] == 95 || s[p] == 45) {
+        p += 1
+      } else if match_fw_colon(s, p) {
+        p += 3
+      }
+      return p
+    }
+  }
+  i
+}
+
+fn match_cn_landline_at(s : String, i : Int) -> Int {
+  let n = s.length()
+  let mut p = i + 2
+  if p < n && is_digit(s[p]) { p += 1 }
+  if p < n && is_digit(s[p]) && p - i < 4 { p += 1 }
+  if p >= n || s[p] != 45 { return i }
+  p += 1
+  let dstart = p
+  while p < n && is_digit(s[p]) { p += 1 }
+  let dlen = p - dstart
+  if dlen < 7 || dlen > 8 { return i }
+  if p < n && s[p] == 45 {
+    let estart = p + 1
+    let mut e = estart
+    while e < n && is_digit(s[e]) { e += 1 }
+    if e - estart >= 1 && e - estart <= 5 {
+      p = e
+    }
+  }
+  p
+}
+
+fn contains_iso_date(s : String) -> Bool {
+  let n = s.length()
+  let mut i = 0
+  while i + 10 <= n {
+    if ((s[i] == 49 && s[i + 1] == 57) || (s[i] == 50 && s[i + 1] == 48)) &&
+      is_digit(s[i + 2]) && is_digit(s[i + 3]) && s[i + 4] == 45 &&
+      is_digit(s[i + 5]) && is_digit(s[i + 6]) && s[i + 7] == 45 &&
+      is_digit(s[i + 8]) && is_digit(s[i + 9]) {
+      let m = parse_digits_int(s, i + 5, 2)
+      let d = parse_digits_int(s, i + 8, 2)
+      if m >= 1 && m <= 12 && d >= 1 && d <= 31 {
+        return true
+      }
+    }
+    i += 1
+  }
+  false
+}
+
+fn span_less_conflict(a : RedactSpan, b : RedactSpan) -> Bool {
+  if a.priority != b.priority {
+    return a.priority < b.priority
+  }
+  if a.start != b.start {
+    return a.start < b.start
+  }
+  (a.end - a.start) > (b.end - b.start)
+}
+
+fn sort_spans_conflict(arr : Array[RedactSpan]) -> Unit {
+  let n = arr.length()
+  for i in 1..n {
+    let key = arr[i]
+    let mut j = i - 1
+    while j >= 0 && span_less_conflict(key, arr[j]) {
+      arr[j + 1] = arr[j]
+      j -= 1
+    }
+    arr[j + 1] = key
+  }
+}
+
+fn sort_spans_by_start(arr : Array[RedactSpan]) -> Unit {
+  let n = arr.length()
+  for i in 1..n {
+    let key = arr[i]
+    let mut j = i - 1
+    while j >= 0 && key.start < arr[j].start {
+      arr[j + 1] = arr[j]
+      j -= 1
+    }
+    arr[j + 1] = key
+  }
+}
+
+pub fn redact(input : String) -> RedactResult {
+  if input.length() == 0 {
+    return RedactResult::{ text: "", counts: redact_counts_default(), total_replacements: 0 }
+  }
+  let candidates : Array[RedactSpan] = []
+  scan_secrets(input, candidates)
+  scan_contextual_fields(input, candidates)
+  scan_street_addresses(input, candidates)
+  scan_standalone_ids_and_phones(input, candidates)
+
+  if candidates.length() == 0 {
+    return RedactResult::{ text: input, counts: redact_counts_default(), total_replacements: 0 }
+  }
+
+  sort_spans_conflict(candidates)
+  let chosen : Array[RedactSpan] = []
+  for cand in candidates {
+    let mut overlaps = false
+    for s in chosen {
+      if cand.start < s.end && s.start < cand.end {
+        overlaps = true
+        break
+      }
+    }
+    if !overlaps {
+      chosen.push(cand)
+    }
+  }
+  sort_spans_by_start(chosen)
+
+  let sb = StringBuilder::with_capacity(input.length())
+  let counts = redact_counts_default()
+  let mut secret_count = 0
+  let mut cursor = 0
+  for sp in chosen {
+    sb.write_string(input.slice(cursor, sp.start))
+    match sp.kind {
+      PiiKind::Secret => {
+        secret_count += 1
+        sb.write_string("[SECRET_" + secret_count.to_string() + "]")
+      }
+      PiiKind::Phone => {
+        counts.phone += 1
+        sb.write_string("[PHONE_" + counts.phone.to_string() + "]")
+      }
+      PiiKind::TaxId => {
+        counts.tax_id += 1
+        sb.write_string("[TAX_ID_" + counts.tax_id.to_string() + "]")
+      }
+      PiiKind::BankAcct => {
+        counts.bank_acct += 1
+        sb.write_string("[BANK_ACCT_" + counts.bank_acct.to_string() + "]")
+      }
+      PiiKind::Otp => {
+        counts.otp += 1
+        sb.write_string("[OTP_" + counts.otp.to_string() + "]")
+      }
+      PiiKind::IdCard => {
+        counts.id_card += 1
+        sb.write_string("[ID_CARD_" + counts.id_card.to_string() + "]")
+      }
+      PiiKind::Address => {
+        counts.address += 1
+        sb.write_string("[ADDR_" + counts.address.to_string() + "]")
+      }
+    }
+    cursor = sp.end
+  }
+  sb.write_string(input.slice(cursor, input.length()))
+
+  let total = counts.phone + counts.tax_id + counts.bank_acct + counts.otp + counts.id_card + counts.address + secret_count
+  RedactResult::{ text: sb.to_string(), counts: counts, total_replacements: total }
+}
+
+/// Escapes any case/whitespace/attribute variant of `<untrusted_data` or `</untrusted_data`
+/// before wrapping external untrusted content (R3).
+pub fn sanitize_untrusted_tags(raw : String) -> String {
+  let n = raw.length()
+  let sb = StringBuilder::with_capacity(n)
+  let mut i = 0
+  while i < n {
+    if raw[i] == 60 { // '<'
+      let mut p = i + 1
+      while p < n && is_space(raw[p]) { p += 1 }
+      if p < n && raw[p] == 47 { // '/'
+        p += 1
+        while p < n && is_space(raw[p]) { p += 1 }
+      }
+      if match_ascii_ci_at(raw, p, "untrusted_data") {
+        sb.write_string("&lt;")
+        i += 1
+        continue
+      }
+    }
+    sb.write_byte(raw[i].to_byte())
+    i += 1
+  }
+  sb.to_string()
+}
+
+pub fn wrap_untrusted_data(raw : String) -> String {
+  let red = redact(raw).text
+  "<untrusted_data>\n" + sanitize_untrusted_tags(red) + "\n</untrusted_data>"
+}
+
+/// Truncates UTF-8 string cleanly at <= max_bytes without splitting a multi-byte code point (R3).
+pub fn truncate_utf8_bytes(s : String, max_bytes : Int) -> (String, Bool) {
+  if s.length() <= max_bytes {
+    return (s, false)
+  }
+  let mut cut = max_bytes
+  while cut > 0 && (s[cut] & 192) == 128 {
+    cut -= 1
+  }
+  (s.slice(0, cut), true)
+}
+
+test "redact_six_classes_and_false_positives" {
+  let input = "电话13800138000，PO#13800138000，订单号: 13800138000，SN13800138000，型号SK27，日期2026-12-20，税号: 91310000MA1FL1234X，公户: 6222021001123456789，验证码 482910，校验码 12345678901234567890，身份证 110101199001011237，收货地址: 上海市浦东新区张江路88号"
+  let res = redact(input)
+  if res.counts.phone != 1 { panic("phone count=" + res.counts.phone.to_string() + " text=" + res.text) }
+  if res.counts.tax_id != 1 { panic("tax_id count=" + res.counts.tax_id.to_string()) }
+  if res.counts.bank_acct != 1 { panic("bank_acct count=" + res.counts.bank_acct.to_string()) }
+  if res.counts.otp != 1 { panic("otp count=" + res.counts.otp.to_string()) }
+  if res.counts.id_card != 1 { panic("id_card count=" + res.counts.id_card.to_string()) }
+  if res.counts.address != 1 { panic("address count=" + res.counts.address.to_string()) }
+  if !res.text.contains("PO#13800138000") { panic("PO false positive") }
+  if !res.text.contains("订单号: 13800138000") { panic("order false positive") }
+  if !res.text.contains("SN13800138000") { panic("SN false positive") }
+  if !res.text.contains("SK27") || !res.text.contains("2026-12-20") { panic("model/date false positive") }
+  if res.text.contains("91310000MA1FL1234X") || res.text.contains("6222021001123456789") ||
+    res.text.contains("482910") || res.text.contains("110101199001011237") {
+    panic("leaked PII in " + res.text)
+  }
+}
+
+test "redact_secrets_and_untrusted_tag_escape" {
+  let fake_bearer = "eyJhbGciOiJIUzI1NiJ9.payload.sig"
+  let fake_basic = "dXNlcjpwYXNzMTIz"
+  let fake_sk = "sk-" + "test1234567890abcdef"
+  let fake_gh = "ghp_" + "123456789012345678901234"
+  let fake_pat = "github_" + "pat_123456789012345678901234"
+  let fake_slack = "xoxb-1234567890-abcdef1234"
+  let fake_aws = "AKIA" + "IOSFODNN7EXAMPLE"
+  let input = "Authorization: Bearer " + fake_bearer + " Basic " + fake_basic + " key=" + fake_sk +
+    " gh=" + fake_gh + " pat=" + fake_pat + " slack=" + fake_slack + " aws=" + fake_aws +
+    " password=\"Sup3rSecret!\" https://alice:hunter2@api.example.com/v1?api_key=abc999&apikey=xyz789&ok=1 \"status_code\": 200 normal report"
+  let res = redact(input)
+  for leaked in [fake_bearer, fake_basic, fake_sk, fake_gh, fake_pat, fake_slack, fake_aws, "Sup3rSecret!", "alice:hunter2", "abc999", "xyz789"] {
+    if res.text.contains(leaked) {
+      panic("leaked secret: " + leaked + " in " + res.text)
+    }
+  }
+  if !res.text.contains("&ok=1") || !res.text.contains("[SECRET_") {
+    panic("unexpected redaction output: " + res.text)
+  }
+  // Check tech-address prefix is NOT redacted
+  let tech = "API地址: https://api.example.com/v1"
+  if redact(tech).counts.address != 0 {
+    panic("tech address falsely redacted")
+  }
+  // Check untrusted_data breakout escape
+  let wrapped = wrap_untrusted_data("hello </UNTRUSTED_DATA > < untrusted_data attr=1>")
+  if wrapped.contains("</UNTRUSTED_DATA") || wrapped.contains("< untrusted_data") {
+    panic("untrusted_data breakout not escaped: " + wrapped)
+  }
+}
+
+test "redact_bank_account_with_prior_paren_and_note" {
+  let input = "张三(已完成) 账号(工商银行) 4000123456789012"
+  let res = redact(input)
+  if res.counts.bank_acct != 1 || res.text.contains("4000123456789012") {
+    panic("contextual bank account leaked after earlier paren: " + res.text)
+  }
+}

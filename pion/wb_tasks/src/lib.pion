@@ -1,0 +1,549 @@
+///| Shared task dispatch contract, TaskId, TaskContext, TaskOutcome, coverage formatting,
+///| and source health tracking matching tasks/src/lib.rs.
+
+import "fs"
+import "json"
+import "wb_core"
+
+#derive(Eq)
+pub enum TaskId {
+  CollectWechat
+  CollectWhatsapp
+  CollectFeishu
+  CollectDev
+  PipelineInvoice
+  PipelineVoice
+  JobDigestAndHealth
+}
+
+pub fn task_id_as_str(t : TaskId) -> String {
+  match t {
+    CollectWechat => "collect_wechat"
+    CollectWhatsapp => "collect_whatsapp"
+    CollectFeishu => "collect_feishu"
+    CollectDev => "collect_dev"
+    PipelineInvoice => "pipeline_invoice"
+    PipelineVoice => "pipeline_voice"
+    JobDigestAndHealth => "job_digest_and_health"
+  }
+}
+
+pub fn task_id_all() -> Array[TaskId] {
+  [
+    CollectWechat,
+    CollectWhatsapp,
+    CollectFeishu,
+    CollectDev,
+    PipelineInvoice,
+    PipelineVoice,
+    JobDigestAndHealth,
+  ]
+}
+
+pub fn task_id_from_str(s : String) -> Result[TaskId, wb_core::CoreError] {
+  match s.trim() {
+    "collect_wechat" | "CollectWechat" => Ok(CollectWechat)
+    "collect_whatsapp" | "CollectWhatsapp" => Ok(CollectWhatsapp)
+    "collect_feishu" | "CollectFeishu" => Ok(CollectFeishu)
+    "collect_dev" | "CollectDev" => Ok(CollectDev)
+    "pipeline_invoice" | "PipelineInvoice" => Ok(PipelineInvoice)
+    "pipeline_voice" | "PipelineVoice" => Ok(PipelineVoice)
+    "job_digest_and_health" | "JobDigestAndHealth" => Ok(JobDigestAndHealth)
+    other => Err(wb_core::InvalidInput("unknown task_id: " + other))
+  }
+}
+
+pub struct TaskContext {
+  pub assistant_home : String
+  pub config : wb_core::Config
+  pub store : wb_core::Store
+  pub llm : Option[wb_core::LlmClient]
+  pub notifier : wb_core::NotifyDispatcher
+  pub dry_run : Bool
+  pub force_digest : Bool
+  pub daemon_managed : Bool
+  pub now_rfc3339 : String
+  pub now_epoch_secs : Int64
+}
+
+pub struct TaskOutcome {
+  pub task_id : TaskId
+  pub mut status : String
+  pub mut fetched_count : Int
+  pub mut inserted_count : Int
+  pub mut skipped_count : Int
+  pub mut redacted_count : Int
+  pub mut llm_calls : Int
+  pub mut est_tokens : Int
+  pub mut summary : String
+  pub mut coverage_range : String
+  pub mut error_summary : String
+}
+
+pub fn task_outcome_ok(task_id : TaskId, summary : String) -> TaskOutcome {
+  TaskOutcome::{
+    task_id: task_id,
+    status: "ok",
+    fetched_count: 0,
+    inserted_count: 0,
+    skipped_count: 0,
+    redacted_count: 0,
+    llm_calls: 0,
+    est_tokens: 0,
+    summary: summary,
+    coverage_range: "",
+    error_summary: "",
+  }
+}
+
+pub fn task_outcome_dry_run(task_id : TaskId, summary : String) -> TaskOutcome {
+  TaskOutcome::{ ..task_outcome_ok(task_id, summary), status: "dry_run" }
+}
+
+pub fn task_outcome_skipped(task_id : TaskId, summary : String) -> TaskOutcome {
+  TaskOutcome::{ ..task_outcome_ok(task_id, summary), status: "skipped" }
+}
+
+pub fn task_outcome_fail(task_id : TaskId, error_summary : String) -> TaskOutcome {
+  TaskOutcome::{
+    ..task_outcome_ok(task_id, ""),
+    status: "fail",
+    error_summary: wb_core::redact(error_summary).text,
+  }
+}
+
+pub fn task_outcome_to_json(o : TaskOutcome) -> json::JsonValue {
+  json::JObj([
+    json::field("task_id", json::JStr(task_id_as_str(o.task_id))),
+    json::field("status", json::JStr(o.status)),
+    json::field("fetched_count", json::JInt(o.fetched_count.to_int64())),
+    json::field("inserted_count", json::JInt(o.inserted_count.to_int64())),
+    json::field("skipped_count", json::JInt(o.skipped_count.to_int64())),
+    json::field("redacted_count", json::JInt(o.redacted_count.to_int64())),
+    json::field("llm_calls", json::JInt(o.llm_calls.to_int64())),
+    json::field("est_tokens", json::JInt(o.est_tokens.to_int64())),
+    json::field("summary", json::JStr(o.summary)),
+    json::field("coverage_range", json::JStr(o.coverage_range)),
+    json::field("error_summary", json::JStr(o.error_summary)),
+  ])
+}
+
+fn outcome_json_str(v : json::JsonValue, k : String) -> String {
+  match json::obj_get(v, k) {
+    Some(json::JStr(s)) => s
+    _ => ""
+  }
+}
+
+fn outcome_json_int(v : json::JsonValue, k : String) -> Int {
+  match json::obj_get(v, k) {
+    Some(json::JInt(n)) => n.to_int()
+    _ => 0
+  }
+}
+
+pub fn task_outcome_from_json(v : json::JsonValue) -> Result[TaskOutcome, wb_core::CoreError] {
+  let tid_str = outcome_json_str(v, "task_id")
+  let tid = task_id_from_str(tid_str)?
+  let st = outcome_json_str(v, "status")
+  if st.length() == 0 {
+    return Err(wb_core::InvalidInput("TaskOutcome JSON missing status"))
+  }
+  Ok(TaskOutcome::{
+    task_id: tid,
+    status: st,
+    fetched_count: outcome_json_int(v, "fetched_count"),
+    inserted_count: outcome_json_int(v, "inserted_count"),
+    skipped_count: outcome_json_int(v, "skipped_count"),
+    redacted_count: outcome_json_int(v, "redacted_count"),
+    llm_calls: outcome_json_int(v, "llm_calls"),
+    est_tokens: outcome_json_int(v, "est_tokens"),
+    summary: outcome_json_str(v, "summary"),
+    coverage_range: outcome_json_str(v, "coverage_range"),
+    error_summary: outcome_json_str(v, "error_summary"),
+  })
+}
+
+pub fn dispatch_task(
+  w : World,
+  task_id : TaskId,
+  ctx : TaskContext,
+) -> Result[TaskOutcome, wb_core::CoreError] {
+  let started_at = wb_core::now_rfc3339_local(w)
+  let t0 = clock_now_ms(w)
+  let res = match task_id {
+    CollectWechat => run_collect_wechat(w, ctx)
+    CollectWhatsapp => run_collect_whatsapp(w, ctx)
+    CollectFeishu => run_collect_feishu(w, ctx)
+    CollectDev => run_collect_dev(w, ctx)
+    PipelineInvoice => run_pipeline_invoice(w, ctx)
+    PipelineVoice => run_pipeline_voice(w, ctx)
+    JobDigestAndHealth => run_job_digest_and_health(w, ctx)
+  }
+  let elapsed = clock_now_ms(w) - t0
+  let duration_ms = if elapsed < 0L { 0L } else { elapsed }
+  record_task_execution(w, ctx, task_id, started_at, duration_ms, res)
+}
+
+pub fn tasks_banner() -> String {
+  "wb_tasks/" + wb_core::version()
+}
+
+pub fn load_entity_chat_name_map(w : World, assistant_home : String) -> Map[String, String] {
+  let out : Map[String, String] = Map::new()
+  let path = wb_core::path_join(assistant_home, "entities.json")
+  if !fs_exists(w, path) {
+    return out
+  }
+  let raw = match fs::read_to_string(w, path) {
+    Ok(s) => s
+    Err(_) => return out
+  }
+  match json::parse(raw) {
+    Ok(v) => {
+      match json::obj_get(v, "chat_names") {
+        Some(json::JObj(entries)) => {
+          for e in entries {
+            match e.value {
+              json::JStr(name) => {
+                let k = e.key.trim()
+                let clean = name.trim()
+                if k.length() > 0 && clean.length() > 0 {
+                  out.set(k, clean)
+                }
+              }
+              _ => ()
+            }
+          }
+        }
+        _ => ()
+      }
+    }
+    Err(_) => ()
+  }
+  out
+}
+
+pub fn friendly_chat_label(channel : String, chat_id : String, chat_names : Map[String, String]) -> String {
+  if channel == "feishu_mail" && chat_id == "inbox" { return "飞书邮件(收件箱)" }
+  if channel == "feishu_mail" && chat_id == "sent" { return "飞书邮件(已发)" }
+  if channel == "feishu_calendar" && chat_id == "calendar_agenda" { return "飞书日程" }
+  if channel == "feishu_calendar" && chat_id == "calendar_conflicts" { return "日程冲突" }
+  if channel == "feishu_task" && chat_id == "my_tasks" { return "飞书任务" }
+  match chat_names.get(chat_id) {
+    Some(name) => {
+      let t = name.trim()
+      if t.length() > 0 { t } else { chat_id }
+    }
+    None => chat_id
+  }
+}
+
+/// Builds a two-line human-readable coverage summary for `runs.coverage_range`.
+pub fn format_coverage_range(
+  scope_label : String,
+  inserted_by_chat : Array[(String, String, Int)],
+  chat_names : Map[String, String],
+  scanned_names : Array[String],
+) -> String {
+  let entries : Array[(String, Int)] = []
+  for item in inserted_by_chat {
+    let (ch, cid, cnt) = item
+    entries.push((friendly_chat_label(ch, cid, chat_names), cnt))
+  }
+  // Insertion sort descending by cnt, then ascending by label
+  let n = entries.length()
+  for i in 1..n {
+    let key = entries[i]
+    let mut j = i - 1
+    while j >= 0 && (key.1 > entries[j].1 || (key.1 == entries[j].1 && key.0 < entries[j].0)) {
+      entries[j + 1] = entries[j]
+      j -= 1
+    }
+    entries[j + 1] = key
+  }
+
+  let line1 = if entries.length() == 0 {
+    scope_label + "（无新增）"
+  } else {
+    let limit = if entries.length() > 8 { 8 } else { entries.length() }
+    let shown : Array[String] = []
+    for i in 0..limit {
+      shown.push(entries[i].0 + "(" + entries[i].1.to_string() + ")")
+    }
+    if entries.length() > 8 {
+      scope_label + "；新增：" + shown.join("、") + " 等 " + entries.length().to_string() + " 处"
+    } else {
+      scope_label + "；新增：" + shown.join("、")
+    }
+  }
+
+  if scanned_names.length() == 0 {
+    return line1
+  }
+  let uniq : Array[String] = []
+  for s in scanned_names {
+    let t = s.trim()
+    if t.length() > 0 && !uniq.contains(t) {
+      uniq.push(t)
+    }
+  }
+  if uniq.length() == 0 {
+    return line1
+  }
+  let slim = if uniq.length() > 20 { 20 } else { uniq.length() }
+  let shown_sc : Array[String] = []
+  for i in 0..slim {
+    shown_sc.push(uniq[i])
+  }
+  let line2 = if uniq.length() > 20 {
+    "巡检范围：" + shown_sc.join("、") + " 等 " + uniq.length().to_string() + " 个群"
+  } else {
+    "巡检范围：" + shown_sc.join("、")
+  }
+  line1 + "\n" + line2
+}
+
+fn wa_err_is_tcc_denied(red_err : String) -> Bool {
+  let low = wb_core::ascii_lower(red_err)
+  low.contains("tcc_denied") || low.contains("operation not permitted") || low.contains("permission denied")
+}
+
+/// Returns true when the current process is an external (non-daemon-managed) CLI invocation
+/// and `daemon.lock` cannot be acquired non-blockingly (busy or conservative I/O error).
+pub fn is_external_cli_with_live_daemon(w : World, ctx : TaskContext) -> Bool {
+  if ctx.daemon_managed {
+    return false
+  }
+  let lock_path = wb_core::resolve_lock_path(w, ctx.assistant_home, "daemon.lock")
+  match wb_core::flock_acquire(w, lock_path, true) {
+    Ok(g) => {
+      wb_core::flock_release(g)
+      false
+    }
+    Err(wb_core::LockBusy(_)) => true
+    Err(_) => true
+  }
+}
+
+/// Returns true if `health.sources["collect_whatsapp"]` has an enabled, healthy, recent (<= 24h) `ok` state.
+pub fn wa_source_recently_healthy(ctx : TaskContext, health : wb_core::HealthState) -> Bool {
+  let wa_enabled = match ctx.config.tasks.get("collect_whatsapp") {
+    Some(tc) => tc.enabled
+    None => false
+  }
+  if !wa_enabled {
+    return false
+  }
+  match health.sources.get("collect_whatsapp") {
+    Some(src) => {
+      if src.status != "ok" || src.consecutive_fails != 0 {
+        return false
+      }
+      if src.last_ok_fetched_at.trim().length() == 0 {
+        return false
+      }
+      match wb_core::parse_rfc3339_epoch_secs(src.last_ok_fetched_at) {
+        Some(ts) => ctx.now_epoch_secs - ts <= 86400L && ts - ctx.now_epoch_secs <= 300L
+        None => false
+      }
+    }
+    None => false
+  }
+}
+
+pub fn update_source_health(
+  w : World,
+  ctx : TaskContext,
+  task_id : TaskId,
+  status : String,
+  sample : String,
+  err_msg : String,
+) -> Result[Unit, wb_core::CoreError] {
+  let now_str = wb_core::now_rfc3339_local(w)
+  let red_err = wb_core::redact(err_msg).text
+  let red_sample = wb_core::redact(sample).text
+  let paused = ctx.config.global.paused
+  let tid = task_id_as_str(task_id)
+  let task_dry = match ctx.config.tasks.get(tid) {
+    Some(tc) => tc.dry_run
+    None => true
+  }
+  let is_dry = ctx.dry_run || ctx.config.global.dry_run || task_dry
+  let effective_status = if status == "ok" && is_dry { "dry_run" } else { status }
+  let my_pid = wb_core::get_pid()
+  let external_live_daemon = if tid == "collect_whatsapp" {
+    is_external_cli_with_live_daemon(w, ctx)
+  } else {
+    false
+  }
+
+  let _ = wb_core::update_health_locked(w, ctx.assistant_home, fn(health : wb_core::HealthState) -> Unit {
+    health.updated_at = now_str
+    health.global_paused = paused
+    let protect_daemon_wa = tid == "collect_whatsapp" && external_live_daemon &&
+      health.daemon.pid > 0 && health.daemon.pid != my_pid &&
+      health.checks.tcc_whatsapp_ok && wa_source_recently_healthy(ctx, health)
+    let entry = match health.sources.get(tid) {
+      Some(e) => e
+      None => {
+        let ne = wb_core::source_health_default()
+        health.sources.set(tid, ne)
+        ne
+      }
+    }
+    if effective_status == "fail" || effective_status == "partial" {
+      if protect_daemon_wa && is_dry {
+        // F13/F15: Only external `--dry-run` CLI failures are suppressed; live scheduled or managed
+        // runs MUST record real failures and flip `tcc_whatsapp_ok=false` on explicit permission denial.
+        ()
+      } else {
+        entry.status = effective_status
+        entry.consecutive_fails += 1
+        entry.last_err = red_err
+        if effective_status == "partial" && red_sample.length() > 0 {
+          entry.last_sample = red_sample
+        }
+        if tid == "collect_whatsapp" && wa_err_is_tcc_denied(red_err) {
+          health.checks.tcc_whatsapp_ok = false
+        }
+      }
+    } else if effective_status == "skipped" || effective_status == "dry_run" {
+      if protect_daemon_wa && effective_status == "dry_run" {
+        // Do not downgrade live daemon's `ok` source status to `dry_run` from an external dry-run CLI.
+        ()
+      } else {
+        if entry.consecutive_fails == 0 {
+          entry.status = effective_status
+        }
+        if red_sample.length() > 0 {
+          entry.last_sample = red_sample
+        }
+      }
+    } else {
+      entry.status = effective_status
+      entry.consecutive_fails = 0
+      entry.last_err = ""
+      entry.last_ok_fetched_at = now_str
+      entry.last_sample = red_sample
+      // F14: Only self-heal `tcc_whatsapp_ok` from an actual SQLite read (not stat-only `unchanged`).
+      if tid == "collect_whatsapp" && effective_status == "ok" && !wb_core::ascii_lower(red_sample).contains("unchanged") {
+        health.checks.tcc_whatsapp_ok = true
+      }
+    }
+  })?
+  Ok(())
+}
+
+/// Persists task run record, updates task_schedule, and updates source health.
+pub fn record_task_execution(
+  w : World,
+  ctx : TaskContext,
+  task_id : TaskId,
+  started_at : String,
+  duration_ms : Int64,
+  res : Result[TaskOutcome, wb_core::CoreError],
+) -> Result[TaskOutcome, wb_core::CoreError] {
+  let finished_at = wb_core::now_rfc3339_local(w)
+  let tid = task_id_as_str(task_id)
+  match res {
+    Err(err) => {
+      let err_msg = wb_core::redact(wb_core::core_error_message(err)).text
+      let _ = wb_core::record_run(
+        ctx.store,
+        wb_core::NewRun::{
+          task_id: tid,
+          started_at: started_at,
+          finished_at: finished_at,
+          duration_ms: duration_ms,
+          exit_code: 1,
+          status: "fail",
+          coverage_range: "",
+          fetched_count: 0L,
+          inserted_count: 0L,
+          skipped_count: 0L,
+          redacted_count: 0L,
+          llm_calls: 0L,
+          est_tokens: 0L,
+          error_summary: err_msg,
+        },
+      )
+      let prev_slot = match wb_core::get_task_schedule(ctx.store, tid) {
+        Ok(Some(r)) => r.last_slot_key
+        _ => ""
+      }
+      let _ = wb_core::upsert_task_schedule(
+        ctx.store,
+        wb_core::TaskScheduleRow::{
+          task_id: tid,
+          last_run_at: finished_at,
+          last_status: "fail",
+          last_slot_key: prev_slot,
+          updated_at: finished_at,
+        },
+      )
+      let _ = update_source_health(w, ctx, task_id, "fail", "", err_msg)
+      Err(err)
+    }
+    Ok(outcome) => {
+      let cov = if outcome.coverage_range.trim().length() == 0 {
+        wb_core::redact(outcome.summary).text
+      } else {
+        wb_core::redact(outcome.coverage_range).text
+      }
+      let _ = wb_core::record_run(
+        ctx.store,
+        wb_core::NewRun::{
+          task_id: tid,
+          started_at: started_at,
+          finished_at: finished_at,
+          duration_ms: duration_ms,
+          exit_code: 0,
+          status: outcome.status,
+          coverage_range: cov,
+          fetched_count: outcome.fetched_count.to_int64(),
+          inserted_count: outcome.inserted_count.to_int64(),
+          skipped_count: outcome.skipped_count.to_int64(),
+          redacted_count: outcome.redacted_count.to_int64(),
+          llm_calls: outcome.llm_calls.to_int64(),
+          est_tokens: outcome.est_tokens.to_int64(),
+          error_summary: outcome.error_summary,
+        },
+      )?
+      let prev_slot = match wb_core::get_task_schedule(ctx.store, tid)? {
+        Some(r) => r.last_slot_key
+        None => ""
+      }
+      wb_core::upsert_task_schedule(
+        ctx.store,
+        wb_core::TaskScheduleRow::{
+          task_id: tid,
+          last_run_at: finished_at,
+          last_status: outcome.status,
+          last_slot_key: prev_slot,
+          updated_at: finished_at,
+        },
+      )?
+      let _ = update_source_health(w, ctx, task_id, outcome.status, outcome.summary, outcome.error_summary)
+      Ok(outcome)
+    }
+  }
+}
+
+test "wb_tasks_coverage_range_and_task_id" {
+  if task_id_as_str(CollectWhatsapp) != "collect_whatsapp" {
+    panic("bad task id str")
+  }
+  let names : Map[String, String] = Map::new()
+  names.set("oc_alpha", "Alpha Team")
+  names.set("oc_beta", "Beta Team")
+  let ins : Array[(String, String, Int)] = [
+    ("feishu", "oc_alpha", 2),
+    ("feishu_mail", "inbox", 3),
+  ]
+  let out = format_coverage_range("已巡检 2/4 群", ins, names, ["Alpha Team", "Beta Team", "Alpha Team"])
+  let expected = "已巡检 2/4 群；新增：飞书邮件(收件箱)(3)、Alpha Team(2)\n巡检范围：Alpha Team、Beta Team"
+  if out != expected {
+    panic("coverage mismatch: " + out)
+  }
+}

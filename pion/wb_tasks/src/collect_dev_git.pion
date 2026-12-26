@@ -1,0 +1,343 @@
+import "fs"
+import "wb_core"
+import "proc"
+
+struct GitRules {
+  absolute : Array[String]
+  relative : Array[String]
+  segments : Array[String]
+}
+
+fn git_lower(s : String) -> String {
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < s.length() {
+    let (cp,n) = wb_core::notify_cp_at(s,i)
+    sb.write_char(wb_core::notify_lower_cp(cp).unsafe_to_char())
+    i += n
+  }
+  sb.to_string()
+}
+
+fn git_blocked(path : String) -> Bool {
+  for part in path.split("/") {
+    let s = wb_core::ascii_lower(part)
+    if ["_private","clash","宝塔面板证书","开发者证书",".ssh",".gnupg",".lark-cli",".mcp-auth"].contains(s) ||
+    s.contains("1password") || s.contains("开发证书") { return true }
+  }
+  false
+}
+
+fn git_unsafe(w : World, path : String) -> Bool {
+  if git_blocked(path) { return true }
+  if fs::canonicalize_existing(w,path) is Ok(real) { return git_blocked(real) }
+  false
+}
+
+fn git_rules(w : World, raw : Array[String], home : String) -> GitRules {
+  let rules = GitRules::{absolute:[],relative:[],segments:[]}
+  let parts : Array[String] = []
+  for entry in raw {
+    let s = entry.trim().replace("\\","/")
+    if s.starts_with("/") || s == "~" || s.starts_with("~/") || s == "$HOME" || s.starts_with("$HOME/") ||
+    s.starts_with("${HOME}") || s == "$ASSISTANT_HOME" || s.starts_with("$ASSISTANT_HOME/") || s.starts_with("${ASSISTANT_HOME}") {
+      let path = wb_core::resolve_path_template(w,s,home)
+      if wb_core::normalize_and_resolve_path(w,path) is Some(norm) {
+        rules.absolute.push(git_lower(norm))
+        if fs::canonicalize_existing(w,norm) is Ok(real) { rules.absolute.push(git_lower(real)) }
+      }
+      continue
+    }
+    parts.clear()
+    for part in s.split("/") {
+      if part.is_empty() || part == "." { continue }
+      if part == ".." { if parts.pop().is_none() { break } } else { parts.push(git_lower(part)) }
+    }
+    if parts.length() == 1 { rules.segments.push(parts[0]) }
+    if parts.length() > 1 { rules.relative.push(parts.join("/")) }
+  }
+  rules
+}
+
+fn git_excluded(w : World, path : String, rel : String, rules : GitRules) -> Bool {
+  if !rules.absolute.is_empty() {
+    let normalized = wb_core::normalize_and_resolve_path(w,path).unwrap_or(path)
+    for candidate in [git_lower(path),git_lower(normalized)] {
+      for prefix in rules.absolute { if wb_core::cfg_path_starts_with(candidate,prefix) { return true } }
+    }
+  }
+  let lower = git_lower(rel)
+  for seg in lower.split("/") { if rules.segments.contains(seg) { return true } }
+  for prefix in rules.relative { if lower == prefix || lower.starts_with(prefix+"/") { return true } }
+  false
+}
+
+// A malformed marker is still a repository boundary. Never descend into it.
+fn git_marker(w : World, path : String) -> Option[Bool] {
+  let dot = path+"/.git"
+  let m = match fs::try_lstat(w,dot) { Ok(None) => return None, Ok(Some(x)) => x, Err(_) => return Some(false) }
+  if m.kind is fs::FileKind::Dir { return Some(true) }
+  if !(m.kind is fs::FileKind::File) { return Some(false) }
+  let line = col_read_bounded(w,dot,4096).unwrap_or("").split("\n")[0].trim()
+  if !line.starts_with("gitdir:") { return Some(false) }
+  let target = line.slice(7,line.length()).trim()
+  if target.is_empty() || wb_core::cfg_has_control_char(target) { return Some(false) }
+  let resolved = if target.starts_with("/") { target } else { path+"/"+target }
+  let norm = wb_core::normalize_and_resolve_path(w,resolved).unwrap_or(resolved)
+  Some(!git_unsafe(w,resolved) && !git_unsafe(w,norm))
+}
+
+struct GitRepo {
+  path : String
+  id : String
+  leaf : String
+  cached : String
+}
+
+fn git_discover(w : World, root : String, depth : Int, rules : GitRules) -> Array[GitRepo] {
+  let repos : Array[GitRepo] = []
+  let queue = [(root,0,"")]
+  let mut idx = 0
+  while idx < queue.length() && repos.length() < 500 {
+    let (dir,level,rel) = queue[idx]
+    idx += 1
+    if git_marker(w,dir) is Some(ok) {
+      if ok {
+        let leaf = wb_core::path_basename(dir)
+        let id = if level < 2 { leaf } else { rel }
+        let mut i = repos.length()
+        let repo = GitRepo::{path:dir,id,leaf,cached:""}
+        repos.push(repo)
+        while i > 0 && repos[i-1].id > id { repos[i] = repos[i-1]; i -= 1 }
+        repos[i] = repo
+      }
+      continue
+    }
+    if level >= depth { continue }
+    if fs::read_dir(w,dir) is Ok(entries) {
+      for entry in entries {
+        let name = entry.name
+        if !(entry.kind is fs::FileKind::Dir) || name.starts_with(".") ||
+        ["node_modules","target","venv","pods","build","dist","__pycache__","vendor","deriveddata","carthage"].contains(wb_core::ascii_lower(name)) { continue }
+        let path = wb_core::path_join(dir,name)
+        let child = if rel.is_empty() { name } else { rel+"/"+name }
+        if !git_unsafe(w,path) && !git_excluded(w,path,child,rules) { queue.push((path,level+1,child)) }
+      }
+    }
+  }
+  repos
+}
+
+struct GitDoc {
+  path : String
+  text : String
+  ns : Int64
+}
+
+fn git_ns(m : fs::Metadata) -> Int64 {
+  (m.mtime_ms/1000L)*1000000000L+m.mtime_nsec.to_int64()
+}
+
+fn git_doc(w : World, raw : String, home : String) -> Option[GitDoc] {
+  if raw.trim().is_empty() { return None }
+  let path = wb_core::resolve_path_template(w,raw.trim(),home)
+  if git_unsafe(w,path) { return None }
+  let f = match fs::open_read_nofollow(w,path) { Ok(x) => x, Err(_) => return None }
+  let meta = fs::file_metadata(w,f)
+  let text = col_read_file(w,f,2097152)
+  let _ = fs::close(w,f)
+  let body = text?
+  match meta { Ok(m) => Some(GitDoc::{path,text:git_lower(body),ns:git_ns(m)}), Err(_) => None }
+}
+
+fn git_stamp(m : fs::Metadata) -> Option[String] {
+  if (m.kind is fs::FileKind::Symlink) || m.mtime_ms < 0L { return None }
+  Some("len="+m.size.to_string()+":mt="+git_ns(m).to_string()+":ct="+(m.ctime_ms/1000L).to_string()+
+    "."+m.ctime_nsec.to_string()+":ino="+m.ino.to_string())
+}
+
+fn git_fingerprint(w : World, path : String, doc : Option[GitDoc]) -> Option[String] {
+  let dot = path+"/.git"
+  if fs::lstat(w,dot) is Ok(m) { if !(m.kind is fs::FileKind::Dir) { return None } } else { return None }
+  let parts : Array[String] = []
+  let mut remaining = 256
+  let stack : Array[String] = []
+  for label in ["root","HEAD","index","packed-refs","refs/heads","refs/remotes"] {
+    let p = if label == "root" { path } else { dot+"/"+label }
+    let meta = match fs::try_lstat(w,p) {
+      Ok(None) => { parts.push(label+"=missing"); continue }
+      Ok(Some(m)) => m
+      Err(_) => return None
+    }
+    parts.push(label+"="+git_stamp(meta)?)
+    if !label.starts_with("refs/") { continue }
+    if !(meta.kind is fs::FileKind::Dir) { return None }
+    stack.push(label)
+    while !stack.is_empty() {
+      let dir = stack.pop().unwrap_or("")
+      let entries = match fs::read_dir(w,dot+"/"+dir) { Ok(xs) => xs, Err(_) => return None }
+      for entry in entries {
+        if remaining == 0 { return None }
+        remaining -= 1
+        let rel = dir+"/"+entry.name
+        let m = match fs::lstat(w,dot+"/"+rel) { Ok(x) => x, Err(_) => return None }
+        let child = m.kind is fs::FileKind::Dir
+        if child { stack.push(rel) }
+        parts.push((if child { "ref:d:" } else { "ref:f:" })+rel+"="+git_stamp(m)?)
+      }
+    }
+  }
+  parts.push(match doc { Some(d) => "doc="+d.path+":"+d.ns.to_string(), None => "doc=none" })
+  Some(dev_hash(parts))
+}
+
+fn git_ident(cp : Int) -> Bool {
+  cp == 45 || cp == 95 || wb_core::notify_is_alnum_cp(cp)
+}
+
+fn git_mentions(text : String, name : String, nested : Bool) -> Bool {
+  let needle = git_lower(name.trim())
+  if needle.is_empty() { return false }
+  let mut i = 0
+  let mut prev = 0
+  let first = wb_core::notify_cp_at(needle,0).0
+  while i < text.length() {
+    let (cp,width) = wb_core::notify_cp_at(text,i)
+    if cp == first && !git_ident(prev) && !(nested && prev == 47) {
+      let end = i+needle.length()
+      if end <= text.length() && text.slice(i,end) == needle && (end == text.length() || !git_ident(wb_core::notify_cp_at(text,end).0)) { return true }
+    }
+    prev = cp
+    i += width
+  }
+  false
+}
+
+fn git_command(w : World, bin : String, dir : String, args : Array[String], cap : Int, deadline : Int64) -> (String,Bool,Bool) {
+  let left = deadline-proc::monotonic_ms(w)
+  if left <= 0L { return ("",false,true) }
+  let req = wb_core::ProcRequest::{..wb_core::proc_request(bin,args),cwd:dir,
+    timeout_ms:if left < 10000L { left.to_int() } else { 10000 },max_output_bytes:cap}
+  match wb_core::run_command(w,req) {
+    Ok(o) => {
+      if o.timed_out || o.output_truncated { return ("",false,true) }
+      if o.exit_code == 0 { (wb_core::proc_stdout_str(o),true,false) } else { ("",false,false) }
+    }
+    Err(_) => ("",false,true)
+  }
+}
+
+fn git_summary(raw : String) -> String {
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < raw.length() {
+    let (cp,n) = wb_core::notify_cp_at(raw,i)
+    if cp >= 32 && (cp < 127 || cp > 159) { sb.write_string(raw.slice(i,i+n)) }
+    i += n
+  }
+  sb.to_string().trim()
+}
+
+fn git_event(id : String, msg : String, sender : String, ts : String, now : String, body : String) -> wb_core::NewEvent {
+  wb_core::NewEvent::{..col_event("local_git",id,msg,sender,ts,now,body,"git:"+id,false),provenance:"user_direct"}
+}
+
+struct GitResult {
+  events : ImmArray[wb_core::NewEvent]
+  fp : String
+  id : String
+}
+
+fn git_inspect(w : World, repo : GitRepo, bin : String, now : String, doc : Option[GitDoc], deadline : Int64) -> GitResult {
+  let id = repo.id
+  let empty = GitResult::{events:[],fp:"",id}
+  if proc::monotonic_ms(w) >= deadline || git_unsafe(w,repo.path) || !git_marker(w,repo.path).unwrap_or(false) { return empty }
+  let fp = git_fingerprint(w,repo.path,doc).unwrap_or("")
+  if !fp.is_empty() && repo.cached == fp { return empty }
+  let status = git_command(w,bin,repo.path,["--no-optional-locks","-c","core.fsmonitor=false","status","--porcelain"],262144,deadline)
+  let log = git_command(w,bin,repo.path,["-c","core.fsmonitor=false","log","-1","--format=%H%x1f%cI%x1f%h %s"],32768,deadline)
+  let rev = git_command(w,bin,repo.path,["-c","core.fsmonitor=false","rev-list","--left-right","--count","@{u}...HEAD"],65536,deadline)
+  if proc::monotonic_ms(w) >= deadline { return empty }
+  let lines : Array[String] = []
+  for line in status.0.split("\n") {
+    let s = if line.ends_with("\r") { line.slice(0,line.length()-1) } else { line }
+    if !s.is_empty() { lines.push(s) }
+  }
+  lines.sort()
+  let head = log.0.split("\x1f")
+  let sha = col_first([head[0],"no-head"])
+  let iso = if head.length() > 1 { head[1].trim() } else { "" }
+  let summary = if head.length() > 2 { git_summary(log.0.slice(head[0].length()+head[1].length()+2,log.0.length())) } else { "" }
+  let counts = wb_core::notify_split_whitespace(rev.0)
+  let mut ahead = false
+  for s in counts { if s.to_int64().unwrap_or(0L) > 0L { ahead = true } }
+  let events : Array[wb_core::NewEvent] = []
+  if ahead || !lines.is_empty() {
+    let ab = counts.join(" ")
+    let hash = dev_hash([id,sha,lines.join("\n"),ab])
+    let body = "repo="+id+" dirty_files="+lines.length().to_string()+" ahead_behind='"+ab+"' head='"+summary+"'"
+    events.push(git_event(id,"git-"+id+"-"+hash,"git",now,now,body))
+  }
+  if doc is Some(d) {
+    if wb_core::parse_rfc3339_epoch_secs(iso) is Some(commit) {
+      let age = wb_core::parse_rfc3339_epoch_secs(now).unwrap_or(0L)-commit
+      if age >= -86400L && age <= 1209600L {
+        let listed = git_mentions(d.text,id,false) || git_mentions(d.text,repo.leaf,id != repo.leaf)
+        let stale = commit-d.ns/1000000000L > 1209600L
+        if !listed || stale {
+          let reason = if listed { "doc_mtime_gt_14d_behind_latest_commit" }
+          else if stale { "repo_unlisted_and_doc_mtime_gt_14d_behind" } else { "repo_unlisted_in_projects_doc" }
+          let body = "[PROJECTS_DOC_STALE] repo="+id+" head="+wb_core::notify_take_chars(sha,12)+" latest_commit="+iso+" reason="+reason+" doc="+d.path
+          events.push(git_event(id,"projects-stale-"+id+"-"+sha,"projects_doc_guard",iso,now,body))
+        }
+      }
+    }
+  }
+  GitResult::{id,events:events.to_imm(),fp:if status.1 && log.1 && !rev.2 { fp } else { "" }}
+}
+
+fn git_scan(w : World, ctx : TaskContext, run : DevRun, can_skip : Bool, bin : String) -> Unit {
+  let cfg = ctx.config.channels.dev
+  let home = ctx.assistant_home
+  let doc = git_doc(w,cfg.projects_doc_path,home)
+  let rules = git_rules(w,cfg.local_git_exclude_dirs,home)
+  let seen : Map[String,Bool] = Map::new()
+  let now = ctx.now_rfc3339
+  let ordered : Map[String,GitResult] = Map::new()
+  for raw in cfg.local_git_roots {
+    let root = wb_core::resolve_path_template(w,raw,home)
+    if !fs_exists(w,root) || wb_core::is_forbidden_scan_root(w,root,Some(home)) || git_unsafe(w,root) || git_excluded(w,root,"",rules) { continue }
+    let repos : Array[GitRepo] = []
+    for repo in git_discover(w,root,cfg.local_git_max_depth,rules) {
+      let real = match fs::canonicalize_existing(w,repo.path) { Ok(x) => x, Err(_) => continue }
+      if seen.get(real).is_some() { continue }
+      seen.set(real,true)
+      let cached = if can_skip { col_kv(ctx.store,"dev_git_fp:"+repo.id) } else { "" }
+      repos.push(GitRepo::{..repo,cached})
+    }
+    let jobs = repos.to_imm()
+    let next = AtomicInt::new(0)
+    let deadline = proc::deadline_after(w,45000)
+    let results : Channel[GitResult] = Channel::new(jobs.length()+1)
+    scope(w,fn(sc : Scope) -> Unit {
+      for i in 0..6 {
+        if i >= jobs.length() { break }
+        spawn(sc,fn() -> Unit {
+          while true {
+            let j = next.fetch_add(1)
+            if j >= jobs.length() { break }
+            let _ = results.send(git_inspect(w,jobs[j],bin,now,doc,deadline))
+          }
+        })
+      }
+    })
+    ordered.clear()
+    for _ in 0..jobs.length() { if results.recv() is Some(r) { ordered.set(r.id,r) } }
+    for repo in repos {
+      if ordered.get(repo.id) is Some(r) {
+        if !r.fp.is_empty() { run.cache.set("dev_git_fp:"+r.id,r.fp) }
+        for ev in r.events { run.events.push(ev) }
+      }
+    }
+  }
+}

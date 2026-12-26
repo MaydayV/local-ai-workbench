@@ -1,0 +1,6 @@
+// Copy this file to `.xcconfig.local` (gitignored) and fill in your own signing identity.
+// Never commit real Apple Team IDs or personal bundle identifiers.
+DEVELOPMENT_TEAM = XXXXXXXXXX
+PRODUCT_BUNDLE_IDENTIFIER = com.example.local-ai-workbench
+HELPER_BUNDLE_IDENTIFIER = com.example.local-ai-workbench.helper
+CODE_SIGN_STYLE = Automatic

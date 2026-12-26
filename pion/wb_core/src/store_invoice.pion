@@ -1,0 +1,103 @@
+fn invoice_remarks(raw : String) -> String {
+  let mut clean = redact(raw).text
+  // Only a confirmed buyer action may introduce this marker, never parsed invoice text.
+  while true {
+    let pos = ascii_lower(clean).index_of("[buyer_confirmed]")
+    if pos < 0 { break }
+    clean = clean.slice(0,pos) + clean.slice(pos+17,clean.length())
+  }
+  clean.trim()
+}
+
+pub fn insert_invoice_job_if_new(store : Store, job : NewInvoiceJob) -> Result[Option[Int64], CoreError] {
+  if job.source_sha256.trim().is_empty() || job.item_index < 0L { return Err(InvalidInput("invalid invoice source")) }
+  let sql = "INSERT INTO invoice_jobs(source_sha256, item_index, invoice_code, invoice_number, invoice_date, " +
+  "source_msg_id, file_path, doc_kind, reimburse_mode, expense_type, expense_content, payment_method, " +
+  "target_folder, buyer_name, buyer_tax_id, seller_name, seller_tax_id, item_content, amount_cents, " +
+  "currency, has_invoice, needs_manual_amount, remarks, batch_id, etc_group_id, excel_writeback_status, " +
+  "status, approval_instance_code, card_message_id, error_msg, created_at, updated_at) " +
+  "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING RETURNING id"
+  write_store(store, fn(db : SqliteDb) -> Result[Option[Int64], CoreError] {
+    Ok(first_row(query(db,sql,
+      [Txt(job.source_sha256), Num(job.item_index), Txt(job.invoice_code), Txt(job.invoice_number),
+        Txt(job.invoice_date), Txt(job.source_msg_id), Txt(job.file_path), Txt(job.doc_kind),
+        OptTxt(job.reimburse_mode), Txt(job.expense_type), Txt(job.expense_content), Txt(job.payment_method),
+        Txt(job.target_folder), Txt(job.buyer_name), Txt(job.buyer_tax_id), Txt(job.seller_name),
+        Txt(job.seller_tax_id), scrub(job.item_content), OptNum(job.amount_cents), Txt(job.currency),
+        Flag(job.has_invoice), Flag(job.needs_manual_amount), Txt(invoice_remarks(job.remarks)),
+        Txt(job.batch_id), Txt(job.etc_group_id), Txt(job.excel_writeback_status), Txt(job.status),
+        Txt(job.approval_instance_code), Txt(job.card_message_id), scrub(job.error_msg), Txt(job.created_at),
+        Txt(job.updated_at)],read_id)?))
+  })
+}
+
+pub fn get_invoice_job(store : Store, id : Int64) -> Result[Option[InvoiceJobRow], CoreError] {
+  Ok(first_row(select_store(store,"SELECT " + INVOICE_JOBS_COLS + " FROM invoice_jobs WHERE id=?",[Num(id)],read_invoice_jobs)?))
+}
+
+pub fn list_invoice_jobs(store : Store, status : Option[String], limit : Int) -> Result[Array[InvoiceJobRow], CoreError] {
+  select_store(store,"SELECT " + INVOICE_JOBS_COLS + " FROM invoice_jobs WHERE (?1 IS NULL OR status=?1) ORDER BY id DESC LIMIT ?2",
+    [filter_text(status), row_limit(limit)],read_invoice_jobs)
+}
+
+pub fn update_invoice_classification(store : Store, id : Int64, job : NewInvoiceJob) -> Result[Bool, CoreError] {
+  if !["classified_pending","card_sent","archived_excel","ignored","error"].contains(job.status) {
+    return Err(InvalidInput("invalid classification state"))
+  }
+  change(store,"UPDATE invoice_jobs SET reimburse_mode=?,expense_type=?,expense_content=?,payment_method=?," +
+    "target_folder=?,amount_cents=?,needs_manual_amount=?,remarks=?,excel_writeback_status=?,status=?," +
+    "card_message_id=?,error_msg=?,updated_at=? WHERE id=? AND source_sha256=? AND item_index=? " +
+    "AND status IN ('classified_pending','card_sent','error')",
+    [OptTxt(job.reimburse_mode), Txt(job.expense_type), Txt(job.expense_content), Txt(job.payment_method), Txt(job.target_folder),
+      OptNum(job.amount_cents), Flag(job.needs_manual_amount), Txt(invoice_remarks(job.remarks)), Txt(job.excel_writeback_status),
+      Txt(job.status), Txt(job.card_message_id), scrub(job.error_msg), Txt(job.updated_at), Num(id), Txt(job.source_sha256), Num(job.item_index)])
+}
+
+pub fn mark_batch_pending_submit(store : Store, batch : String, ids : Array[Int64]) -> Result[Unit, CoreError] {
+  if ids.is_empty() || batch.trim().is_empty() { return Err(InvalidInput("empty invoice batch")) }
+  write_store(store, fn(db : SqliteDb) -> Result[Unit, CoreError] {
+    for id in ids {
+      if execute(db,"UPDATE invoice_jobs SET status='pending_submit',batch_id=?,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ'," +
+        "'now') WHERE id=? AND status='archived_excel'",
+        [Txt(batch.trim()), Num(id)])? != 1 { return Err(InvalidInput("invoice unavailable for submission")) }
+    }
+    Ok(())
+  })
+}
+
+/// Unknown outcomes stay pending. Require authoritative evidence for the matching batch.
+pub fn reconcile_invoice_batch(store : Store, batch : String, ids : Array[Int64], status : String, code : String) -> Result[Unit, CoreError] {
+  if batch.trim().is_empty() || ids.is_empty() || code.trim().is_empty() || !["submitted","approved","rejected"].contains(status) {
+    return Err(InvalidInput("missing invoice approval evidence"))
+  }
+  write_store(store, fn(db : SqliteDb) -> Result[Unit, CoreError] {
+    for id in ids {
+      if execute(db,"UPDATE invoice_jobs SET status=?,approval_instance_code=?,excel_writeback_status='deferred_locked'," +
+        "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND batch_id=? AND status='pending_submit'",
+        [Txt(status), Txt(code.trim()), Num(id), Txt(batch.trim())])? != 1 { return Err(NotFound("invoice no longer pending in batch")) }
+    }
+    Ok(())
+  })
+}
+
+pub fn update_invoice_approval(store : Store, code : String, status : String) -> Result[Bool, CoreError] {
+  if code.trim().is_empty() || !["approved","rejected"].contains(status) { return Err(InvalidInput("invalid approval")) }
+  change(store,"UPDATE invoice_jobs SET status=?,excel_writeback_status='deferred_locked'," +
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE approval_instance_code=? " +
+    "AND status IN ('submitted','pending_submit')",
+    [Txt(status), Txt(code.trim())])
+}
+
+pub fn unlock_invoice_job(store : Store, id : Int64, resolution : String, approval_code : Option[String]) -> Result[Unit, CoreError] {
+  let code = approval_code.unwrap_or("").trim()
+  let status = match resolution {
+    "submitted" if !code.is_empty() => "submitted"
+    "allow-retry" => "archived_excel"
+    _ => return Err(InvalidInput("invalid resolution or missing approval code"))
+  }
+  if !change(store,"UPDATE invoice_jobs SET status=?1,approval_instance_code=CASE WHEN ?1='submitted' THEN ?2 ELSE " +
+    "approval_instance_code END,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') " +
+    "WHERE id=?3 AND status='pending_submit'",
+    [Txt(status), Txt(code), Num(id)])? { return Err(NotFound("invoice not pending_submit")) }
+  Ok(())
+}

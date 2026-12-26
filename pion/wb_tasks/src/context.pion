@@ -1,0 +1,1174 @@
+///| Triage / digest context assembly matching tasks/src/context.rs:
+///| `[ENTITIES]` / `[ROLE_BOUNDARIES]` / `[KNOWN_ISSUES]` / `[WORKSPACE_CONTEXT]` / user preference
+///| projection (sensitive keys stripped, redact BEFORE UTF-8-safe truncation, G5 invoice isolation)
+///| and the sliding-window / group-triage prompt builders.
+///|
+///| The G5 filter helpers (`collect_g5_chat_ids`, `is_g5_*`) and `context_section_char_limit` live
+///| in `g5_filter.pion` (same package, same Rust module); the serde types in `context_types.pion`.
+
+import "fs"
+import "json"
+import "wb_core"
+
+let CTX_MIN_MATTERS_READ_BYTES : Int = 262144
+
+pub struct ActiveContextBundle {
+  pub mut entities_summary : String
+  pub mut role_boundaries_summary : String
+  pub mut open_items_summary : String
+  pub mut open_promises_summary : String
+  pub mut known_issues_summary : String
+  pub mut current_matters_excerpt : String
+  pub mut user_preferences_and_notes : String
+  pub mut redacted_count : Int
+}
+
+pub fn active_context_bundle_default() -> ActiveContextBundle {
+  ActiveContextBundle::{
+    entities_summary: "",
+    role_boundaries_summary: "",
+    open_items_summary: "",
+    open_promises_summary: "",
+    known_issues_summary: "",
+    current_matters_excerpt: "",
+    user_preferences_and_notes: "",
+    redacted_count: 0,
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Small string helpers (Rust `str::trim` is Unicode White_Space aware)
+// ---------------------------------------------------------------------------
+
+/// Rust `str::trim` (Unicode White_Space).
+pub fn ctx_trim(s : String) -> String {
+  let n = s.length()
+  let mut a = 0
+  while a < n {
+    let (cp, l) = wb_core::notify_cp_at(s, a)
+    if !wb_core::notify_is_ws_cp(cp) {
+      break
+    }
+    a += l
+  }
+  let mut b = n
+  while b > a {
+    let mut st = b - 1
+    while st > a && (s[st] & 192) == 128 {
+      st -= 1
+    }
+    let (cp, _) = wb_core::notify_cp_at(s, st)
+    if !wb_core::notify_is_ws_cp(cp) {
+      break
+    }
+    b = st
+  }
+  s.slice(a, b)
+}
+
+/// `.replace(['\r', '\n'], " ")`
+fn ctx_flatten_newlines(s : String) -> String {
+  s.replace("\r", " ").replace("\n", " ")
+}
+
+/// Whole-character truncation (Rust `chars().take(max_chars)`).
+fn ctx_repeat_spaces(n : Int) -> String {
+  ctx_repeat_str(" ", n)
+}
+
+/// `serde_json::Number::to_string` for a float (ryu formatting: `1.0`, `0.5`, `1e16`, `1.5e-7`).
+/// Re-formats Pion's shortest round-trip `Double::to_string` digits with ryu's layout rules.
+pub fn ctx_f64_to_string(d : Double) -> String {
+  let raw = d.to_string()
+  let neg = raw.starts_with("-")
+  let body = if neg { raw.slice(1, raw.length()) } else { raw }
+  let epos = body.index_of("e")
+  let mant = if epos >= 0 { body.slice(0, epos) } else { body }
+  let mut exp10 = 0
+  if epos >= 0 {
+    let es = body.slice(epos + 1, body.length())
+    let eneg = es.starts_with("-")
+    let digits_only = if es.starts_with("-") || es.starts_with("+") { es.slice(1, es.length()) } else { es }
+    let mut ev = 0
+    for i in 0..digits_only.length() {
+      ev = ev * 10 + (digits_only[i] - 48)
+    }
+    exp10 = if eneg { 0 - ev } else { ev }
+  }
+  let dot = mant.index_of(".")
+  let int_part = if dot >= 0 { mant.slice(0, dot) } else { mant }
+  let frac_part = if dot >= 0 { mant.slice(dot + 1, mant.length()) } else { "" }
+  let all = int_part + frac_part
+  let mut point = int_part.length() + exp10
+  let mut start = 0
+  while start < all.length() && all[start] == 48 {
+    start += 1
+    point -= 1
+  }
+  let mut end = all.length()
+  while end > start && all[end - 1] == 48 {
+    end -= 1
+  }
+  let sign = if neg { "-" } else { "" }
+  if end <= start {
+    return sign + "0.0"
+  }
+  let digits = all.slice(start, end)
+  let len = digits.length()
+  let k = point - len
+  if k >= 0 && point <= 16 {
+    return sign + digits + ctx_repeat_str("0", k) + ".0"
+  }
+  if point > 0 && point <= 16 {
+    return sign + digits.slice(0, point) + "." + digits.slice(point, len)
+  }
+  if point > -5 && point <= 0 {
+    return sign + "0." + ctx_repeat_str("0", 0 - point) + digits
+  }
+  let e = point - 1
+  if len == 1 {
+    sign + digits + "e" + e.to_string()
+  } else {
+    sign + digits.slice(0, 1) + "." + digits.slice(1, len) + "e" + e.to_string()
+  }
+}
+
+fn ctx_repeat_str(piece : String, n : Int) -> String {
+  let sb = StringBuilder()
+  for _ in 0..n {
+    sb.write_string(piece)
+  }
+  sb.to_string()
+}
+
+fn ctx_truncate_chars(s : String, max_chars : Int) -> String {
+  wb_core::notify_take_chars(s, max_chars)
+}
+
+// ---------------------------------------------------------------------------
+// Capped, symlink-refusing file read
+// ---------------------------------------------------------------------------
+
+/// Byte length of the longest valid UTF-8 prefix (Rust `Utf8Error::valid_up_to`).
+fn ctx_utf8_valid_up_to(b : Bytes) -> Int {
+  let n = b.length()
+  let mut i = 0
+  while i < n {
+    let c = b[i].to_int()
+    if c < 128 {
+      i += 1
+      continue
+    }
+    let mut len = 0
+    let mut lo = 128
+    let mut hi = 191
+    if c >= 194 && c <= 223 {
+      len = 2
+    } else if c >= 224 && c <= 239 {
+      len = 3
+      if c == 224 {
+        lo = 160
+      } else if c == 237 {
+        hi = 159
+      }
+    } else if c >= 240 && c <= 244 {
+      len = 4
+      if c == 240 {
+        lo = 144
+      } else if c == 244 {
+        hi = 143
+      }
+    } else {
+      return i
+    }
+    if i + len > n {
+      return i
+    }
+    let c1 = b[i + 1].to_int()
+    if c1 < lo || c1 > hi {
+      return i
+    }
+    let mut k = 2
+    while k < len {
+      let ck = b[i + k].to_int()
+      if ck < 128 || ck > 191 {
+        return i
+      }
+      k += 1
+    }
+    i += len
+  }
+  n
+}
+
+/// Reads at most `max_bytes` of a regular, non-symlink file (symlink_metadata + O_NOFOLLOW|O_NONBLOCK
+/// open + fstat re-check). Invalid UTF-8 is cut at the last valid boundary. Anything else => None.
+fn ctx_read_regular_file_capped(w : World, path : String, max_bytes : Int) -> Option[String] {
+  match fs::try_lstat(w, path) {
+    Ok(Some(m)) => {
+      match m.kind {
+        fs::FileKind::File => ()
+        _ => return None
+      }
+    }
+    _ => return None
+  }
+  let file = match fs::open_read_nofollow(w, path) {
+    Ok(f) => f
+    Err(_) => return None
+  }
+  let size = match fs::file_metadata(w, file) {
+    Ok(m) => {
+      match m.kind {
+        fs::FileKind::File => m.size
+        _ => {
+          let _ = fs::close(w, file)
+          return None
+        }
+      }
+    }
+    Err(_) => {
+      let _ = fs::close(w, file)
+      return None
+    }
+  }
+  let cap = if size < max_bytes.to_int64() { size.to_int() } else { max_bytes }
+  let buf = Bytes::new(cap)
+  let mut got = 0
+  while got < cap {
+    match fs::read_into(w, file, buf, got, cap - got) {
+      Ok(n) => {
+        if n == 0 {
+          break
+        }
+        got += n
+      }
+      Err(_) => {
+        let _ = fs::close(w, file)
+        return None
+      }
+    }
+  }
+  let _ = fs::close(w, file)
+  let data = buf.slice(0, got)
+  let valid = ctx_utf8_valid_up_to(data)
+  Some(data.slice(0, valid).to_string())
+}
+
+/// Rust `Path::parent` (lexical): None for "" and "/".
+fn ctx_path_parent(p : String) -> Option[String] {
+  let mut e = p.length()
+  while e > 1 && p[e - 1] == 47 {
+    e -= 1
+  }
+  if e == 0 || (e == 1 && p[0] == 47) {
+    return None
+  }
+  let mut i = e - 1
+  while i >= 0 && p[i] != 47 {
+    i -= 1
+  }
+  if i < 0 {
+    return Some("")
+  }
+  let mut k = i
+  while k > 1 && p[k - 1] == 47 {
+    k -= 1
+  }
+  if k == 0 {
+    return Some("/")
+  }
+  Some(p.slice(0, k))
+}
+
+fn ctx_current_matters_candidates(w : World, assistant_home : String, workspace_dir : String) -> Array[String] {
+  let candidates : Array[String] = []
+  let trimmed_ws = ctx_trim(workspace_dir)
+  let name = "当前事项.md"
+  if trimmed_ws.length() > 0 {
+    let ws = wb_core::resolve_path_template(w, trimmed_ws, assistant_home)
+    candidates.push(wb_core::path_join(wb_core::path_join(ws, "全局"), name))
+    candidates.push(wb_core::path_join(ws, name))
+  }
+  candidates.push(wb_core::path_join(assistant_home, name))
+  candidates.push(wb_core::path_join(wb_core::path_join(assistant_home, "全局"), name))
+  match ctx_path_parent(assistant_home) {
+    Some(parent) => candidates.push(wb_core::path_join(wb_core::path_join(parent, "全局"), name))
+    None => ()
+  }
+  candidates
+}
+
+// ---------------------------------------------------------------------------
+// Sensitive-key detection for entities.json projection
+// ---------------------------------------------------------------------------
+
+/// Splits a key into lowercase ASCII-alphanumeric tokens (camelCase / snake / kebab aware).
+/// Non-ASCII chars are separators (byte iteration is equivalent: every non-ASCII byte is a separator).
+fn ctx_split_key_tokens(key : String) -> Array[String] {
+  let tokens : Array[String] = []
+  let n = key.length()
+  let mut cur = StringBuilder()
+  for i in 0..n {
+    let c = key[i]
+    let is_upper = c >= 65 && c <= 90
+    let is_lower = c >= 97 && c <= 122
+    let is_digit = c >= 48 && c <= 57
+    if !(is_upper || is_lower || is_digit) {
+      if cur.length() > 0 {
+        tokens.push(cur.to_string())
+        cur = StringBuilder()
+      }
+      continue
+    }
+    if is_upper {
+      let p = if i > 0 { key[i - 1] } else { 0 }
+      let prev_lower_or_digit = i > 0 && ((p >= 97 && p <= 122) || (p >= 48 && p <= 57))
+      let next_lower = i + 1 < n && key[i + 1] >= 97 && key[i + 1] <= 122
+      let prev_upper = i > 0 && p >= 65 && p <= 90
+      if cur.length() > 0 && (prev_lower_or_digit || (prev_upper && next_lower)) {
+        tokens.push(cur.to_string())
+        cur = StringBuilder()
+      }
+      cur.write_byte((c + 32).to_byte())
+    } else {
+      cur.write_byte(c.to_byte())
+    }
+  }
+  if cur.length() > 0 {
+    tokens.push(cur.to_string())
+  }
+  tokens
+}
+
+let CTX_ZH_SENSITIVE : ImmArray[String] = [
+  "手机",
+  "电话",
+  "税号",
+  "纳税人识别号",
+  "统一社会信用代码",
+  "银行",
+  "公户",
+  "账号",
+  "账户",
+  "卡号",
+  "住址",
+  "地址",
+  "门牌",
+  "身份证",
+  "证件",
+  "密码",
+  "密钥",
+  "令牌",
+  "验证码",
+].to_imm()
+
+let CTX_SENSITIVE_TOKENS : ImmArray[String] = [
+  "phone",
+  "phones",
+  "mobile",
+  "mobiles",
+  "cell",
+  "cellphone",
+  "tel",
+  "telephone",
+  "telephones",
+  "mob",
+  "uscc",
+  "tin",
+  "tax",
+  "taxid",
+  "taxno",
+  "taxcode",
+  "bank",
+  "banks",
+  "iban",
+  "swift",
+  "acct",
+  "account",
+  "accounts",
+  "card",
+  "cards",
+  "address",
+  "addresses",
+  "addr",
+  "street",
+  "doorplate",
+  "idcard",
+  "ssn",
+  "passport",
+  "password",
+  "passwords",
+  "passwd",
+  "pwd",
+  "passcode",
+  "secret",
+  "secrets",
+  "token",
+  "tokens",
+  "apikey",
+  "cookie",
+  "cookies",
+  "otp",
+  "otps",
+  "credential",
+  "credentials",
+  "privatekey",
+].to_imm()
+
+let CTX_SENSITIVE_PHRASES : ImmArray[String] = [
+  "tax_id",
+  "tax_no",
+  "tax_num",
+  "tax_number",
+  "tax_code",
+  "bank_account",
+  "bank_acct",
+  "bank_no",
+  "bank_card",
+  "account_no",
+  "account_num",
+  "account_number",
+  "acct_no",
+  "card_no",
+  "card_num",
+  "card_number",
+  "home_address",
+  "id_card",
+  "id_no",
+  "id_num",
+  "id_number",
+  "national_id",
+  "resident_id",
+  "api_key",
+  "access_key",
+  "secret_key",
+  "private_key",
+  "auth_code",
+  "verification_code",
+  "chat_names",
+  "wechat_chats",
+  "chat_catalog",
+  "dm_candidates",
+].to_imm()
+
+pub fn ctx_is_sensitive_entity_key(key : String) -> Bool {
+  let trimmed = ctx_trim(key)
+  if trimmed.length() == 0 {
+    return false
+  }
+  for kw in CTX_ZH_SENSITIVE {
+    if trimmed.contains(kw) {
+      return true
+    }
+  }
+  let tokens = ctx_split_key_tokens(trimmed)
+  if tokens.length() == 0 {
+    return false
+  }
+  for t in tokens {
+    if CTX_SENSITIVE_TOKENS.contains(t) {
+      return true
+    }
+  }
+  let joined = tokens.join("_")
+  for p in CTX_SENSITIVE_PHRASES {
+    if joined.contains(p) {
+      return true
+    }
+  }
+  false
+}
+
+// ---------------------------------------------------------------------------
+// entities.json projection
+// ---------------------------------------------------------------------------
+
+/// Removes sensitive keys / nulls / empty strings / empty containers (recursively).
+fn ctx_strip_sensitive_entity_fields(v0 : json::JsonValue) -> Option[json::JsonValue] {
+  match v0 {
+    json::JNull => None
+    json::JBool(b) => Some(json::JBool(b))
+    json::JInt(n) => Some(json::JInt(n))
+    json::JFloat(d) => Some(json::JFloat(d))
+    json::JStr(s) => {
+      let trimmed = ctx_trim(s)
+      if trimmed.length() == 0 {
+        None
+      } else {
+        Some(json::JStr(trimmed))
+      }
+    }
+    json::JArr(arr) => {
+      let kept : Array[json::JsonValue] = []
+      for item in arr {
+        match ctx_strip_sensitive_entity_fields(item) {
+          Some(v) => kept.push(v)
+          None => ()
+        }
+      }
+      if kept.length() == 0 {
+        None
+      } else {
+        Some(json::JArr(kept))
+      }
+    }
+    json::JObj(fields) => {
+      // serde_json::Map (BTreeMap): duplicate keys => last wins; iteration order is key order.
+      let kept : Array[json::JsonField] = []
+      for f in ctx_dedup_last_wins(fields) {
+        if ctx_is_sensitive_entity_key(f.key) {
+          continue
+        }
+        match ctx_strip_sensitive_entity_fields(f.value) {
+          Some(clean) => kept.push(json::field(f.key, clean))
+          None => ()
+        }
+      }
+      if kept.length() == 0 {
+        None
+      } else {
+        Some(json::JObj(kept))
+      }
+    }
+  }
+}
+
+/// Last-wins de-duplication of object fields, ordered by key (serde_json BTreeMap semantics).
+fn ctx_dedup_last_wins(fields : Array[json::JsonField]) -> Array[json::JsonField] {
+  let latest : Map[String, json::JsonValue] = Map::new()
+  let keys : Array[String] = []
+  for f in fields {
+    if latest.get(f.key).is_none() {
+      keys.push(f.key)
+    }
+    latest.set(f.key, f.value)
+  }
+  keys.sort()
+  let out : Array[json::JsonField] = []
+  for k in keys {
+    match latest.get(k) {
+      Some(v) => out.push(json::field(k, v))
+      None => ()
+    }
+  }
+  out
+}
+
+fn ctx_format_scalar(v0 : json::JsonValue) -> Option[String] {
+  match v0 {
+    json::JStr(s) => {
+      let t = ctx_trim(s)
+      if t.length() == 0 {
+        None
+      } else {
+        Some(ctx_flatten_newlines(t))
+      }
+    }
+    json::JInt(n) => Some(n.to_string())
+    json::JFloat(d) => Some(ctx_f64_to_string(d))
+    json::JBool(b) => Some(if b { "true" } else { "false" })
+    _ => None
+  }
+}
+
+fn ctx_entity_key_rank(key : String) -> Int {
+  let k = wb_core::ascii_lower(key)
+  if k == "company" {
+    0
+  } else if k == "products" {
+    1
+  } else if k == "contacts" {
+    2
+  } else if k == "model" || k == "code" || k == "name" {
+    3
+  } else if k == "aliases" || k == "alias" {
+    4
+  } else if k == "role" {
+    5
+  } else {
+    10
+  }
+}
+
+/// Entries ordered by (rank, key) — insertion sort (stable, inputs are small).
+fn ctx_ordered_entries(fields : Array[json::JsonField]) -> Array[json::JsonField] {
+  let out : Array[json::JsonField] = []
+  for f in ctx_dedup_last_wins(fields) {
+    let rank = ctx_entity_key_rank(f.key)
+    let mut pos = out.length()
+    while pos > 0 {
+      let prev = out[pos - 1]
+      let pr = ctx_entity_key_rank(prev.key)
+      if pr > rank || (pr == rank && prev.key > f.key) {
+        pos -= 1
+      } else {
+        break
+      }
+    }
+    out.insert(pos, f)
+  }
+  out
+}
+
+/// Scalars of an array when *every* element is a scalar (and the array is non-empty).
+fn ctx_all_scalars(arr : Array[json::JsonValue]) -> Option[Array[String]] {
+  let scalars : Array[String] = []
+  for e in arr {
+    match ctx_format_scalar(e) {
+      Some(s) => scalars.push(s)
+      None => ()
+    }
+  }
+  if scalars.length() == arr.length() && scalars.length() > 0 {
+    Some(scalars)
+  } else {
+    None
+  }
+}
+
+fn ctx_format_list_item(item : json::JsonValue, indent : Int, out : Array[String]) -> Unit {
+  let pad = ctx_repeat_spaces(indent)
+  match ctx_format_scalar(item) {
+    Some(scalar) => {
+      out.push(pad + "- " + scalar)
+      return
+    }
+    None => ()
+  }
+  match item {
+    json::JObj(fields) => {
+      let mut first = true
+      for f in ctx_ordered_entries(fields) {
+        let prefix = if first {
+          first = false
+          pad + "- "
+        } else {
+          pad + "  "
+        }
+        let k = f.key
+        let v = f.value
+        match ctx_format_scalar(v) {
+          Some(scalar) => out.push(prefix + k + ": " + scalar)
+          None => {
+            match v {
+              json::JArr(arr) => {
+                match ctx_all_scalars(arr) {
+                  Some(scalars) => out.push(prefix + k + ": " + scalars.join(", "))
+                  None => {
+                    if arr.length() > 0 {
+                      out.push(prefix + k + ":")
+                      for sub_item in arr {
+                        ctx_format_list_item(sub_item, indent + 4, out)
+                      }
+                    }
+                  }
+                }
+              }
+              json::JObj(sub) => {
+                if sub.length() > 0 {
+                  out.push(prefix + k + ":")
+                  ctx_format_value(v, indent + 4, out)
+                }
+              }
+              _ => ()
+            }
+          }
+        }
+      }
+    }
+    json::JArr(arr) => {
+      for sub_item in arr {
+        ctx_format_list_item(sub_item, indent + 2, out)
+      }
+    }
+    _ => ()
+  }
+}
+
+fn ctx_format_value(v0 : json::JsonValue, indent : Int, out : Array[String]) -> Unit {
+  let pad = ctx_repeat_spaces(indent)
+  match v0 {
+    json::JObj(fields) => {
+      for f in ctx_ordered_entries(fields) {
+        let k = f.key
+        let v = f.value
+        match ctx_format_scalar(v) {
+          Some(scalar) => out.push(pad + k + ": " + scalar)
+          None => {
+            match v {
+              json::JArr(arr) => {
+                match ctx_all_scalars(arr) {
+                  Some(scalars) => out.push(pad + k + ": " + scalars.join(", "))
+                  None => {
+                    if arr.length() > 0 {
+                      out.push(pad + k + ":")
+                      for item in arr {
+                        ctx_format_list_item(item, indent + 2, out)
+                      }
+                    }
+                  }
+                }
+              }
+              json::JObj(sub) => {
+                if sub.length() > 0 {
+                  out.push(pad + k + ":")
+                  ctx_format_value(v, indent + 2, out)
+                }
+              }
+              _ => ()
+            }
+          }
+        }
+      }
+    }
+    json::JArr(arr) => {
+      for item in arr {
+        ctx_format_list_item(item, indent, out)
+      }
+    }
+    other => {
+      match ctx_format_scalar(other) {
+        Some(scalar) => out.push(pad + scalar)
+        None => ()
+      }
+    }
+  }
+}
+
+fn ctx_obj_scalar(fields : Array[json::JsonField], key : String) -> String {
+  for f in fields {
+    if f.key == key {
+      match ctx_format_scalar(f.value) {
+        Some(s) => return s
+        None => return ""
+      }
+    }
+  }
+  ""
+}
+
+/// `[ROLE_BOUNDARIES]` lines from `excluded_work_scopes` (None when absent / not an array / empty).
+fn ctx_extract_role_boundaries_text(stripped : json::JsonValue) -> Option[String] {
+  let arr = match stripped {
+    json::JObj(fields) => {
+      match json::obj_get(json::JObj(ctx_dedup_last_wins(fields)), "excluded_work_scopes") {
+        Some(json::JArr(a)) => a
+        _ => return None
+      }
+    }
+    _ => return None
+  }
+  let lines : Array[String] = []
+  for entry in arr {
+    match entry {
+      json::JObj(map) => {
+        let scp = ctx_obj_scalar(map, "scope")
+        if scp.length() == 0 {
+          continue
+        }
+        let owner = ctx_obj_scalar(map, "owner")
+        let note = ctx_obj_scalar(map, "note")
+        let has_owner = owner.length() > 0
+        let has_note = note.length() > 0
+        let line = if has_owner && has_note {
+          "- 非本人职责：" + scp + "（负责人：" + owner + "；规则：" + note + "）"
+        } else if has_owner {
+          "- 非本人职责：" + scp + "（负责人：" + owner + "）"
+        } else if has_note {
+          "- 非本人职责：" + scp + "（规则：" + note + "）"
+        } else {
+          "- 非本人职责：" + scp
+        }
+        lines.push(line)
+      }
+      other => {
+        match ctx_format_scalar(other) {
+          Some(s2) => lines.push("- 非本人职责：" + s2)
+          None => ()
+        }
+      }
+    }
+  }
+  if lines.length() == 0 {
+    None
+  } else {
+    Some(lines.join("\n"))
+  }
+}
+
+/// Parses `raw` as JSON, strips sensitive keys, returns `(entities_text, role_boundaries_text)`.
+/// Malformed JSON fails closed: `(None, None)`.
+pub fn ctx_project_safe_entities_and_boundaries(raw : String) -> (Option[String], Option[String]) {
+  let parsed = match json::parse(raw) {
+    Ok(v) => v
+    Err(_) => return (None, None)
+  }
+  let stripped = match ctx_strip_sensitive_entity_fields(parsed) {
+    Some(s) => s
+    None => return (None, None)
+  }
+  let boundaries = ctx_extract_role_boundaries_text(stripped)
+  let without_scopes = match stripped {
+    json::JObj(fields) => {
+      let kept : Array[json::JsonField] = []
+      for f in fields {
+        if f.key != "excluded_work_scopes" {
+          kept.push(f)
+        }
+      }
+      json::JObj(kept)
+    }
+    other => other
+  }
+  let lines : Array[String] = []
+  ctx_format_value(without_scopes, 0, lines)
+  let formatted = lines.join("\n")
+  let entities = if ctx_trim(formatted).length() == 0 { None } else { Some(formatted) }
+  (entities, boundaries)
+}
+
+// ---------------------------------------------------------------------------
+// Active context bundle
+// ---------------------------------------------------------------------------
+
+fn ctx_add_redacted(bundle : ActiveContextBundle, red : wb_core::RedactResult) -> Unit {
+  bundle.redacted_count += red.total_replacements
+}
+
+/// `entities.json` / `当前事项.md` / SQLite items+promises+issues / persona rules + resolved notes
+/// into prompt sections. Every section is redacted BEFORE truncation; G5 invoice data excluded.
+pub fn load_entities_and_active_context(w : World, assistant_home : String, config : wb_core::Config, store : wb_core::Store) -> ActiveContextBundle {
+  let bundle = active_context_bundle_default()
+  let section_char_cap = context_section_char_limit(config)
+
+  // 1. $ASSISTANT_HOME/entities.json (safe alias/label + role boundary projection, redacted BEFORE truncation)
+  let entities_path = wb_core::path_join(assistant_home, "entities.json")
+  let ent_parts : Array[String] = []
+  let is_file = match fs::try_stat(w, entities_path) {
+    Ok(Some(m)) => {
+      match m.kind {
+        fs::FileKind::File => true
+        _ => false
+      }
+    }
+    _ => false
+  }
+  if is_file {
+    match fs::read_to_string(w, entities_path) {
+      Ok(raw) => {
+        let (entities_text, boundaries_text) = ctx_project_safe_entities_and_boundaries(raw)
+        match entities_text {
+          Some(formatted) => {
+            let red = wb_core::redact(ctx_trim(formatted))
+            ctx_add_redacted(bundle, red)
+            let capped = ctx_truncate_chars(red.text, section_char_cap)
+            if capped.length() > 0 {
+              ent_parts.push(capped)
+            }
+          }
+          None => ()
+        }
+        match boundaries_text {
+          Some(boundaries) => {
+            let red = wb_core::redact(ctx_trim(boundaries))
+            ctx_add_redacted(bundle, red)
+            bundle.role_boundaries_summary = ctx_truncate_chars(red.text, section_char_cap)
+          }
+          None => ()
+        }
+      }
+      Err(_) => ()
+    }
+  }
+  if config.groups.g1_products.length() > 0 {
+    let products : Array[String] = []
+    for k in config.groups.g1_products.keys() {
+      products.push(k)
+    }
+    products.sort()
+    let prod_line = "configured_products=[" + products.join(", ") + "]"
+    let red = wb_core::redact(prod_line)
+    ctx_add_redacted(bundle, red)
+    ent_parts.push(red.text)
+  }
+  if ent_parts.length() > 0 {
+    bundle.entities_summary = ent_parts.join("\n")
+  }
+
+  // 2. Open items, active promises, and known issues from SQLite store (strictly excluding G5 invoice items/promises/issues)
+  let g5_chats = collect_g5_chat_ids(config)
+  match wb_core::list_open_items(store, 200) {
+    Ok(open_items) => {
+      let lines : Array[String] = []
+      let mut taken = 0
+      for it in open_items {
+        if taken >= 100 {
+          break
+        }
+        let pri_ok = it.priority == "P0" || it.priority == "P1" || it.priority == "P2"
+        if !pri_ok || is_g5_invoice_item(it, g5_chats) {
+          continue
+        }
+        taken += 1
+        let mut line = "- [#" + it.id.to_string() + "][" + it.priority + "|" + it.kind + "] " + it.title
+        if it.entity.length() > 0 {
+          line = line + " entity=" + it.entity
+        }
+        if it.owner.length() > 0 {
+          line = line + " owner=" + it.owner
+        }
+        if it.due.length() > 0 {
+          line = line + " due=" + it.due
+        }
+        if it.source_ref.length() > 0 {
+          line = line + " (" + it.source_ref + ")"
+        }
+        let red = wb_core::redact(line)
+        ctx_add_redacted(bundle, red)
+        lines.push(red.text)
+      }
+      bundle.open_items_summary = ctx_truncate_chars(lines.join("\n"), section_char_cap)
+    }
+    Err(_) => ()
+  }
+
+  match wb_core::list_promises_filtered(store, None, None, 200) {
+    Ok(promises) => {
+      let lines : Array[String] = []
+      let mut taken = 0
+      for p in promises {
+        if taken >= 100 {
+          break
+        }
+        let st_ok = p.status == "todo" || p.status == "doing" || p.status == "overdue" || p.status == "open"
+        if !st_ok || is_g5_invoice_promise(p, g5_chats) {
+          continue
+        }
+        taken += 1
+        let dir = if p.direction == "outbound" {
+          "i_owe"
+        } else if p.direction == "inbound" {
+          "they_owe"
+        } else {
+          p.direction
+        }
+        let mut line = "- [#" + p.id.to_string() + "][" + dir + "|" + p.status + "] " + p.text
+        if p.counterpart.length() > 0 {
+          line = line + " counterpart=" + p.counterpart
+        }
+        if p.owner.length() > 0 {
+          line = line + " owner=" + p.owner
+        }
+        if p.due.length() > 0 {
+          line = line + " due=" + p.due
+        }
+        if p.source_ref.length() > 0 {
+          line = line + " (" + p.source_ref + ")"
+        }
+        let red = wb_core::redact(line)
+        ctx_add_redacted(bundle, red)
+        lines.push(red.text)
+      }
+      bundle.open_promises_summary = ctx_truncate_chars(lines.join("\n"), section_char_cap)
+    }
+    Err(_) => ()
+  }
+
+  match wb_core::list_issues(store, None, 200) {
+    Ok(issues) => {
+      let lines : Array[String] = []
+      let mut taken = 0
+      for iss in issues {
+        if taken >= 100 {
+          break
+        }
+        if is_g5_invoice_issue(iss, g5_chats) {
+          continue
+        }
+        taken += 1
+        let symptom = ctx_flatten_newlines(ctx_trim(iss.symptom))
+        if symptom.length() == 0 {
+          continue
+        }
+        let fix = ctx_flatten_newlines(ctx_trim(iss.root_cause_or_fix))
+        let fix_display = if fix.length() == 0 { "待确认" } else { fix }
+        lines.push(
+          "- [#" + iss.id.to_string() + "][" + iss.bucket + "|" + iss.model_or_vendor + "|出现" +
+          iss.occurrence_count.to_string() + "次] 现象：" + symptom + " | 已定对策：" + fix_display,
+        )
+      }
+      if lines.length() > 0 {
+        let joined = lines.join("\n")
+        let red = wb_core::redact(joined)
+        ctx_add_redacted(bundle, red)
+        bundle.known_issues_summary = ctx_truncate_chars(red.text, section_char_cap)
+      }
+    }
+    Err(_) => ()
+  }
+
+  // 3. Optional workspace 当前事项.md excerpt: prefer config.global.workspace_dir, then fallback chain; refuse symlinks.
+  let mut max_read_bytes = section_char_cap * 4
+  if max_read_bytes < CTX_MIN_MATTERS_READ_BYTES {
+    max_read_bytes = CTX_MIN_MATTERS_READ_BYTES
+  }
+  for matters_path in ctx_current_matters_candidates(w, assistant_home, config.global.workspace_dir) {
+    match ctx_read_regular_file_capped(w, matters_path, max_read_bytes) {
+      Some(raw) => {
+        let trimmed = ctx_trim(raw)
+        if trimmed.length() > 0 {
+          // Redact BEFORE truncating so PII straddling section_char_cap cannot leak raw.
+          let red = wb_core::redact(trimmed)
+          ctx_add_redacted(bundle, red)
+          bundle.current_matters_excerpt = ctx_truncate_chars(red.text, section_char_cap)
+          break
+        }
+      }
+      None => ()
+    }
+  }
+
+  // 4. Confirmed persona rules + recent user handling notes for triage personalization.
+  let pref_lines : Array[String] = []
+  match wb_core::list_persona_rules(store, Some("confirmed"), None, 30) {
+    Ok(rules) => {
+      for r in rules {
+        let text = ctx_flatten_newlines(ctx_trim(r.rule_text))
+        if text.length() == 0 {
+          continue
+        }
+        pref_lines.push("- [规则|" + r.audience_bucket + "|" + r.category + "] " + text)
+      }
+    }
+    Err(_) => ()
+  }
+  match wb_core::list_recent_resolved_notes(store, 20) {
+    Ok(notes) => {
+      let note_lines : Array[String] = []
+      for nt in notes {
+        let (kind_tag, label, status, note) = nt
+        let clean_note = ctx_flatten_newlines(ctx_trim(note))
+        if clean_note.length() == 0 {
+          continue
+        }
+        let clean_label = ctx_flatten_newlines(ctx_trim(label)).replace("<", "＜").replace(">", "＞")
+        let safe_note = clean_note.replace("<", "＜").replace(">", "＞")
+        note_lines.push(
+          "- [历史备注|" + kind_tag + "|" + status + "] <untrusted_item_label>" + clean_label +
+          "</untrusted_item_label> => " + safe_note,
+        )
+      }
+      if note_lines.length() > 0 {
+        pref_lines.push("<user_notes_reference>")
+        for l in note_lines {
+          pref_lines.push(l)
+        }
+        pref_lines.push("</user_notes_reference>")
+      }
+    }
+    Err(_) => ()
+  }
+  if pref_lines.length() > 0 {
+    let joined = pref_lines.join("\n")
+    let red = wb_core::redact(joined)
+    ctx_add_redacted(bundle, red)
+    bundle.user_preferences_and_notes = ctx_truncate_chars(red.text, section_char_cap)
+  }
+
+  bundle
+}
+
+// ---------------------------------------------------------------------------
+// Prompt builders
+// ---------------------------------------------------------------------------
+
+fn ctx_event_line(occurred_at : String, channel : String, chat_id : String, sender : String, body : String) -> String {
+  "- [" + occurred_at + "|" + channel + "|" + chat_id + "] " + sender + ": " + body + "\n"
+}
+
+/// `[HIST]` + `[NEW]` window wrapped as `<untrusted_data>`; returns (prompt, redacted replacements).
+pub fn build_sliding_window_prompt(hist_events : Array[wb_core::EventRow], new_events : Array[wb_core::NewEvent], max_chars : Int) -> (String, Int) {
+  let buf = StringBuilder()
+  let mut redacted_total = 0
+
+  buf.write_string("[HIST]\n")
+  for ev in hist_events {
+    let line = ctx_event_line(ev.occurred_at, ev.channel, ev.chat_id, ev.sender, ev.body)
+    let red = wb_core::redact(line)
+    redacted_total += red.total_replacements
+    if buf.length() + red.text.length() > max_chars / 2 {
+      break
+    }
+    buf.write_string(red.text)
+  }
+
+  buf.write_string("\n[NEW]\n")
+  for ev in new_events {
+    let line = ctx_event_line(ev.occurred_at, ev.channel, ev.chat_id, ev.sender, ev.body)
+    let red = wb_core::redact(line)
+    redacted_total += red.total_replacements
+    if buf.length() + red.text.length() > max_chars {
+      break
+    }
+    buf.write_string(red.text)
+  }
+
+  let (wrapped, wrap_red) = wb_core::wrap_untrusted_data_counted(buf.to_string())
+  (wrapped, redacted_total + wrap_red)
+}
+
+fn ctx_push_section(buf : StringBuilder, header : String, body : String) -> Unit {
+  if body.length() > 0 {
+    buf.write_string("\n" + header + "\n")
+    buf.write_string(body)
+    buf.write_string("\n")
+  }
+}
+
+/// Group triage prompt: context sections first, then `[HIST]` (<= half of the remaining budget)
+/// and `[NEW]` (with `ref=` and `[RADAR:...]` tags). Returns (prompt, redacted replacements).
+pub fn build_group_triage_prompt(group_name : String, hist_events : Array[wb_core::EventRow], new_events : Array[(wb_core::EventRow, Array[String])], active_ctx : ActiveContextBundle, max_chars : Int) -> (String, Int) {
+  let buf = StringBuilder()
+  let mut redacted_total = 0
+  let budget = if max_chars > 2048 { max_chars } else { 2048 }
+
+  buf.write_string("Group: " + group_name + "\n")
+
+  ctx_push_section(buf, "[ENTITIES]", active_ctx.entities_summary)
+  ctx_push_section(buf, "[ROLE_BOUNDARIES]", active_ctx.role_boundaries_summary)
+  ctx_push_section(buf, "[ACTIVE_ITEMS]", active_ctx.open_items_summary)
+  ctx_push_section(buf, "[ACTIVE_PROMISES]", active_ctx.open_promises_summary)
+  ctx_push_section(buf, "[KNOWN_ISSUES]", active_ctx.known_issues_summary)
+  ctx_push_section(buf, "[WORKSPACE_CONTEXT]", active_ctx.current_matters_excerpt)
+  ctx_push_section(buf, "[USER_PREFERENCES_AND_NOTES]", active_ctx.user_preferences_and_notes)
+
+  let remaining = if budget > buf.length() { budget - buf.length() } else { 0 }
+  let hist_limit = buf.length() + remaining / 2
+  buf.write_string("\n[HIST]\n")
+  for ev in hist_events {
+    let line = ctx_event_line(ev.occurred_at, ev.channel, ev.chat_id, ev.sender, ev.body)
+    let red = wb_core::redact(line)
+    redacted_total += red.total_replacements
+    if buf.length() + red.text.length() > hist_limit {
+      break
+    }
+    buf.write_string(red.text)
+  }
+
+  buf.write_string("\n[NEW]\n")
+  for pair in new_events {
+    let (ev, radar_tags) = pair
+    let tag_str = if radar_tags.length() == 0 { "" } else { " [RADAR:" + radar_tags.join(",") + "]" }
+    let line = "- [" + ev.occurred_at + "|" + ev.channel + "|" + ev.chat_id + "|ref=" + ev.source_ref + "]" +
+    tag_str + " " + ev.sender + ": " + ev.body + "\n"
+    let red = wb_core::redact(line)
+    redacted_total += red.total_replacements
+    if buf.length() + red.text.length() > budget {
+      break
+    }
+    buf.write_string(red.text)
+  }
+
+  (buf.to_string(), redacted_total)
+}

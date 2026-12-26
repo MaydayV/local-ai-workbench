@@ -1,0 +1,686 @@
+///| collect_wechat typed JSON decoding: serde-compatible `deserialize_with` helpers and the
+///| wire structs of tasks/src/collect_wechat.rs (`de_null_default`, `de_null_string_or_u64`,
+///| `de_opt_bool`, `de_opt_string_or_u64`, field `alias`es, duplicate-field detection).
+///| Every decoder is strict where serde is strict: a wrongly typed field is an `Err(String)`.
+
+import "json"
+
+pub struct CwChatSnapshot {
+  pub mut last_message_at : String
+  pub mut last_message_preview : String
+  pub mut unread_count : Int64
+  pub mut message_count : Int64
+  pub mut count_calibrated : Bool
+  pub mut needs_count_recheck : Bool
+  pub mut chat_name : String
+}
+
+pub fn cw_chat_snapshot_default() -> CwChatSnapshot {
+  CwChatSnapshot::{
+    last_message_at: "",
+    last_message_preview: "",
+    unread_count: 0L,
+    message_count: 0L,
+    count_calibrated: false,
+    needs_count_recheck: false,
+    chat_name: "",
+  }
+}
+
+pub struct CwMeta {
+  pub mut instance_id : String
+  pub mut login_generation : String
+  pub mut chat_snapshots : Map[String, CwChatSnapshot]
+  pub mut wave2_last_run_at : String
+  pub mut wave3_last_run_at : String
+  pub mut from_now_cutoff : Option[String]
+}
+
+pub fn cw_meta_default() -> CwMeta {
+  CwMeta::{
+    instance_id: "",
+    login_generation: "",
+    chat_snapshots: Map::new(),
+    wave2_last_run_at: "",
+    wave3_last_run_at: "",
+    from_now_cutoff: None,
+  }
+}
+
+pub struct CwRpc {
+  pub result : Option[json::JsonValue]
+  pub error : Option[json::JsonValue]
+}
+
+pub struct CwAccount {
+  pub account_id : String
+  pub instance_id : String
+  pub login_generation : String
+}
+
+pub struct CwAccountsResponse {
+  pub account_id : String
+  pub instance_id : String
+  pub login_generation : String
+  pub accounts : Array[CwAccount]
+}
+
+pub struct CwTag {
+  pub tag_id : String
+  pub name : String
+}
+
+pub struct CwTagsPage {
+  pub tags : Option[Array[CwTag]]
+  pub has_more : Option[Bool]
+  pub next_cursor : Option[String]
+}
+
+pub struct CwTagMembersPage {
+  pub members : Option[Array[json::JsonValue]]
+  pub has_more : Option[Bool]
+  pub next_cursor : Option[String]
+}
+
+pub struct CwConversation {
+  pub conversation_id : String
+  pub display_name : String
+  pub conv_type : String
+  pub is_dm : Bool
+  pub tags : Array[String]
+  pub last_message_at : String
+  pub last_message_preview : String
+  pub unread_count : Int64
+  pub message_count : Option[Int64]
+}
+
+pub struct CwConversationsPage {
+  pub instance_id : String
+  pub login_generation : String
+  pub conversations : Array[CwConversation]
+  pub has_more : Option[Bool]
+  pub next_cursor : Option[String]
+}
+
+pub struct CwAttachment {
+  pub availability : String
+  pub media_ref : String
+  pub file_name : String
+  pub read_status : String
+  pub read_tool : String
+  pub att_type : String
+}
+
+pub struct CwMessage {
+  pub message_ref : String
+  pub sender_name : Option[String]
+  pub sender_id : Option[String]
+  pub created_at : Option[String]
+  pub text : Option[String]
+  pub body : Option[String]
+  pub content : Option[json::JsonValue]
+  pub attachments : Array[CwAttachment]
+  pub attachment_name : Option[String]
+  pub is_self : Bool
+}
+
+pub struct CwMessagesPage {
+  pub messages : Array[CwMessage]
+  pub has_more : Option[Bool]
+  pub next_cursor : Option[String]
+}
+
+// ---------------------------------------------------------------------------
+// primitive decoders
+// ---------------------------------------------------------------------------
+
+fn cw_kind(v : json::JsonValue) -> String {
+  match v {
+    json::JNull => "null"
+    json::JBool(b) => "boolean `" + (if b { "true" } else { "false" }) + "`"
+    json::JInt(n) => "integer `" + n.to_string() + "`"
+    json::JFloat(_) => "floating point number"
+    json::JStr(s) => "string \"" + s + "\""
+    json::JArr(_) => "sequence"
+    json::JObj(_) => "map"
+  }
+}
+
+fn cw_invalid(v : json::JsonValue, expected : String) -> String {
+  "invalid type: " + cw_kind(v) + ", expected " + expected
+}
+
+fn cw_is_null(o : Option[json::JsonValue]) -> Bool {
+  match o {
+    None => true
+    Some(json::JNull) => true
+    Some(_) => false
+  }
+}
+
+/// Fields of a JSON object, or a serde-style "expected struct" error.
+fn cw_fields(v : json::JsonValue, what : String) -> Result[Array[json::JsonField], String] {
+  match v {
+    json::JObj(fs) => Ok(fs)
+    _ => Err(cw_invalid(v, "struct " + what))
+  }
+}
+
+/// Looks up a field by its canonical name and aliases; two spellings present at once (or one
+/// repeated key) is serde's "duplicate field" error.
+fn cw_lookup(fs : Array[json::JsonField], names : Array[String]) -> Result[Option[json::JsonValue], String] {
+  let mut found : Option[json::JsonValue] = None
+  let mut hits = 0
+  for f in fs {
+    if names.contains(f.key) {
+      hits += 1
+      if hits == 1 {
+        found = Some(f.value)
+      }
+    }
+  }
+  if hits > 1 {
+    return Err("duplicate field `" + names[0] + "`")
+  }
+  Ok(found)
+}
+
+pub fn cw_de_str_default(o : Option[json::JsonValue]) -> Result[String, String] {
+  match o {
+    None => Ok("")
+    Some(json::JNull) => Ok("")
+    Some(json::JStr(s)) => Ok(s)
+    Some(v) => Err(cw_invalid(v, "a string"))
+  }
+}
+
+pub fn cw_de_u64_default(o : Option[json::JsonValue]) -> Result[Int64, String] {
+  match o {
+    None => Ok(0L)
+    Some(json::JNull) => Ok(0L)
+    Some(json::JInt(n)) => {
+      if n < 0L {
+        Err("invalid value: integer `" + n.to_string() + "`, expected u64")
+      } else {
+        Ok(n)
+      }
+    }
+    Some(v) => Err(cw_invalid(v, "u64"))
+  }
+}
+
+pub fn cw_de_bool_default(o : Option[json::JsonValue]) -> Result[Bool, String] {
+  match o {
+    None => Ok(false)
+    Some(json::JNull) => Ok(false)
+    Some(json::JBool(b)) => Ok(b)
+    Some(v) => Err(cw_invalid(v, "a boolean"))
+  }
+}
+
+/// `de_null_string_or_u64`: string, integer, or null (-> empty string).
+pub fn cw_de_str_or_u64(o : Option[json::JsonValue]) -> Result[String, String] {
+  match o {
+    None => Ok("")
+    Some(json::JNull) => Ok("")
+    Some(json::JStr(s)) => Ok(s)
+    Some(json::JInt(n)) => Ok(n.to_string())
+    Some(v) => Err(cw_invalid(v, "string, integer, or null"))
+  }
+}
+
+/// `de_opt_string_or_u64`: optional string or integer (null -> None).
+pub fn cw_de_opt_str_or_u64(o : Option[json::JsonValue]) -> Result[Option[String], String] {
+  match o {
+    None => Ok(None)
+    Some(json::JNull) => Ok(None)
+    Some(json::JStr(s)) => Ok(Some(s))
+    Some(json::JInt(n)) => Ok(Some(n.to_string()))
+    Some(v) => Err(cw_invalid(v, "optional string or integer"))
+  }
+}
+
+/// Plain `Option<bool>` (no coercion).
+pub fn cw_de_opt_bool(o : Option[json::JsonValue]) -> Result[Option[Bool], String] {
+  match o {
+    None => Ok(None)
+    Some(json::JNull) => Ok(None)
+    Some(json::JBool(b)) => Ok(Some(b))
+    Some(v) => Err(cw_invalid(v, "a boolean"))
+  }
+}
+
+/// `de_opt_bool`: null -> false.
+pub fn cw_de_opt_bool_false(o : Option[json::JsonValue]) -> Result[Bool, String] {
+  cw_de_bool_default(o)
+}
+
+/// Plain `Option<u64>` (no coercion).
+pub fn cw_de_opt_u64(o : Option[json::JsonValue]) -> Result[Option[Int64], String] {
+  match o {
+    None => Ok(None)
+    Some(json::JNull) => Ok(None)
+    Some(json::JInt(n)) => {
+      if n < 0L {
+        Err("invalid value: integer `" + n.to_string() + "`, expected u64")
+      } else {
+        Ok(Some(n))
+      }
+    }
+    Some(v) => Err(cw_invalid(v, "u64"))
+  }
+}
+
+/// `Vec<String>` with `de_null_default`.
+pub fn cw_de_str_array_default(o : Option[json::JsonValue]) -> Result[Array[String], String] {
+  match o {
+    None => Ok([])
+    Some(json::JNull) => Ok([])
+    Some(json::JArr(items)) => {
+      let out : Array[String] = []
+      for it in items {
+        match it {
+          json::JStr(s) => out.push(s)
+          _ => return Err(cw_invalid(it, "a string"))
+        }
+      }
+      Ok(out)
+    }
+    Some(v) => Err(cw_invalid(v, "a sequence"))
+  }
+}
+
+/// `Vec<serde_json::Value>`-ish array (None / null handled by the caller).
+fn cw_de_value_array(v : json::JsonValue) -> Result[Array[json::JsonValue], String] {
+  match v {
+    json::JArr(items) => Ok(items)
+    _ => Err(cw_invalid(v, "a sequence"))
+  }
+}
+
+// ---------------------------------------------------------------------------
+// struct decoders
+// ---------------------------------------------------------------------------
+
+pub fn cw_decode_chat_snapshot(v : json::JsonValue) -> Result[CwChatSnapshot, String] {
+  let fs = cw_fields(v, "ChatSnapshot")?
+  Ok(CwChatSnapshot::{
+    last_message_at: cw_de_str_default(cw_lookup(fs, ["last_message_at"])?)?,
+    last_message_preview: cw_de_str_default(cw_lookup(fs, ["last_message_preview"])?)?,
+    unread_count: cw_de_u64_default(cw_lookup(fs, ["unread_count"])?)?,
+    message_count: cw_de_u64_default(cw_lookup(fs, ["message_count"])?)?,
+    count_calibrated: cw_de_bool_default(cw_lookup(fs, ["count_calibrated"])?)?,
+    needs_count_recheck: cw_de_bool_default(cw_lookup(fs, ["needs_count_recheck"])?)?,
+    chat_name: cw_de_str_default(cw_lookup(fs, ["chat_name"])?)?,
+  })
+}
+
+/// Decodes the persisted `meta_json`; the caller maps any `Err` to `WechatMeta::default()`.
+pub fn cw_decode_meta(v : json::JsonValue) -> Result[CwMeta, String] {
+  let fs = cw_fields(v, "WechatMeta")?
+  let snaps : Map[String, CwChatSnapshot] = Map::new()
+  match cw_lookup(fs, ["chat_snapshots"])? {
+    None => ()
+    Some(json::JObj(entries)) => {
+      for e in entries {
+        snaps.set(e.key, cw_decode_chat_snapshot(e.value)?)
+      }
+    }
+    Some(other) => return Err(cw_invalid(other, "a map"))
+  }
+  let cutoff : Option[String] = match cw_lookup(fs, ["from_now_cutoff"])? {
+    None => None
+    Some(json::JNull) => None
+    Some(json::JStr(s)) => Some(s)
+    Some(other) => return Err(cw_invalid(other, "a string"))
+  }
+  Ok(CwMeta::{
+    instance_id: cw_de_str_default(cw_lookup(fs, ["instance_id"])?)?,
+    login_generation: cw_de_str_or_u64(cw_lookup(fs, ["login_generation"])?)?,
+    chat_snapshots: snaps,
+    wave2_last_run_at: cw_de_str_default(cw_lookup(fs, ["wave2_last_run_at"])?)?,
+    wave3_last_run_at: cw_de_str_default(cw_lookup(fs, ["wave3_last_run_at"])?)?,
+    from_now_cutoff: cutoff,
+  })
+}
+
+/// Result/error of a JSON-RPC envelope (`Option<Value>`: null and absent are both `None`).
+pub fn cw_decode_rpc(v : json::JsonValue) -> Result[CwRpc, String] {
+  let fs = cw_fields(v, "McpRpcResponse")?
+  let r = cw_lookup(fs, ["result"])?
+  let e = cw_lookup(fs, ["error"])?
+  Ok(CwRpc::{
+    result: if cw_is_null(r) { None } else { r },
+    error: if cw_is_null(e) { None } else { e },
+  })
+}
+
+fn cw_decode_account(v : json::JsonValue) -> Result[CwAccount, String] {
+  let fs = cw_fields(v, "WechatAccount")?
+  Ok(CwAccount::{
+    account_id: cw_de_str_default(cw_lookup(fs, ["account_id"])?)?,
+    instance_id: cw_de_str_default(cw_lookup(fs, ["instance_id"])?)?,
+    login_generation: cw_de_str_or_u64(cw_lookup(fs, ["login_generation"])?)?,
+  })
+}
+
+pub fn cw_decode_accounts(v : json::JsonValue) -> Result[CwAccountsResponse, String] {
+  let fs = cw_fields(v, "AccountsResponse")?
+  let accounts : Array[CwAccount] = []
+  match cw_lookup(fs, ["accounts"])? {
+    None => ()
+    Some(json::JNull) => ()
+    Some(arr) => {
+      for item in cw_de_value_array(arr)? {
+        accounts.push(cw_decode_account(item)?)
+      }
+    }
+  }
+  Ok(CwAccountsResponse::{
+    account_id: cw_de_str_default(cw_lookup(fs, ["account_id"])?)?,
+    instance_id: cw_de_str_default(cw_lookup(fs, ["instance_id"])?)?,
+    login_generation: cw_de_str_or_u64(cw_lookup(fs, ["login_generation"])?)?,
+    accounts: accounts,
+  })
+}
+
+fn cw_decode_tag(v : json::JsonValue) -> Result[CwTag, String] {
+  let fs = cw_fields(v, "WechatTag")?
+  Ok(CwTag::{
+    tag_id: cw_de_str_or_u64(cw_lookup(fs, ["tag_id", "id"])?)?,
+    name: cw_de_str_default(cw_lookup(fs, ["name", "tag_name", "label"])?)?,
+  })
+}
+
+pub fn cw_decode_tags_page(v : json::JsonValue) -> Result[CwTagsPage, String] {
+  let fs = cw_fields(v, "TagsPage")?
+  let tags : Option[Array[CwTag]] = match cw_lookup(fs, ["tags", "items"])? {
+    None => None
+    Some(json::JNull) => None
+    Some(arr) => {
+      let out : Array[CwTag] = []
+      for item in cw_de_value_array(arr)? {
+        out.push(cw_decode_tag(item)?)
+      }
+      Some(out)
+    }
+  }
+  Ok(CwTagsPage::{
+    tags: tags,
+    has_more: cw_de_opt_bool(cw_lookup(fs, ["has_more"])?)?,
+    next_cursor: cw_de_opt_str_or_u64(cw_lookup(fs, ["next_cursor"])?)?,
+  })
+}
+
+pub fn cw_decode_tag_members_page(v : json::JsonValue) -> Result[CwTagMembersPage, String] {
+  let fs = cw_fields(v, "TagMembersPage")?
+  let members : Option[Array[json::JsonValue]] = match cw_lookup(fs, ["members", "items"])? {
+    None => None
+    Some(json::JNull) => None
+    Some(arr) => Some(cw_de_value_array(arr)?)
+  }
+  Ok(CwTagMembersPage::{
+    members: members,
+    has_more: cw_de_opt_bool(cw_lookup(fs, ["has_more"])?)?,
+    next_cursor: cw_de_opt_str_or_u64(cw_lookup(fs, ["next_cursor"])?)?,
+  })
+}
+
+fn cw_decode_conversation(v : json::JsonValue) -> Result[CwConversation, String] {
+  let fs = cw_fields(v, "WechatConversation")?
+  let conversation_id = match cw_lookup(fs, ["conversation_id", "chat_id", "id"])? {
+    None => return Err("missing field `conversation_id`")
+    Some(json::JStr(s)) => s
+    Some(other) => return Err(cw_invalid(other, "a string"))
+  }
+  Ok(CwConversation::{
+    conversation_id: conversation_id,
+    display_name: cw_de_str_default(cw_lookup(fs, ["display_name", "name"])?)?,
+    conv_type: cw_de_str_default(cw_lookup(fs, ["type", "conversation_type"])?)?,
+    is_dm: cw_de_bool_default(cw_lookup(fs, ["is_dm"])?)?,
+    tags: cw_de_str_array_default(cw_lookup(fs, ["tags"])?)?,
+    last_message_at: cw_de_str_or_u64(cw_lookup(fs, ["last_message_at"])?)?,
+    last_message_preview: cw_de_str_default(cw_lookup(fs, ["last_message_preview"])?)?,
+    unread_count: cw_de_u64_default(cw_lookup(fs, ["unread_count"])?)?,
+    message_count: cw_de_opt_u64(cw_lookup(fs, ["message_count"])?)?,
+  })
+}
+
+pub fn cw_decode_conversations_page(v : json::JsonValue) -> Result[CwConversationsPage, String] {
+  let fs = cw_fields(v, "ConversationsPage")?
+  let convs : Array[CwConversation] = []
+  match cw_lookup(fs, ["conversations"])? {
+    None => ()
+    Some(json::JNull) => ()
+    Some(arr) => {
+      for item in cw_de_value_array(arr)? {
+        convs.push(cw_decode_conversation(item)?)
+      }
+    }
+  }
+  Ok(CwConversationsPage::{
+    instance_id: cw_de_str_default(cw_lookup(fs, ["instance_id"])?)?,
+    login_generation: cw_de_str_or_u64(cw_lookup(fs, ["login_generation"])?)?,
+    conversations: convs,
+    has_more: cw_de_opt_bool(cw_lookup(fs, ["has_more"])?)?,
+    next_cursor: cw_de_opt_str_or_u64(cw_lookup(fs, ["next_cursor"])?)?,
+  })
+}
+
+/// `CountResponse { count: Option<u64> }` with aliases `message_count` / `total`.
+pub fn cw_decode_count(v : json::JsonValue) -> Result[Option[Int64], String] {
+  let fs = cw_fields(v, "CountResponse")?
+  cw_de_opt_u64(cw_lookup(fs, ["count", "message_count", "total"])?)
+}
+
+fn cw_decode_attachment(v : json::JsonValue) -> Result[CwAttachment, String] {
+  let fs = cw_fields(v, "WechatAttachment")?
+  Ok(CwAttachment::{
+    availability: cw_de_str_default(cw_lookup(fs, ["availability"])?)?,
+    media_ref: cw_de_str_default(cw_lookup(fs, ["media_ref"])?)?,
+    file_name: cw_de_str_default(cw_lookup(fs, ["file_name", "name", "filename"])?)?,
+    read_status: cw_de_str_default(cw_lookup(fs, ["read_status"])?)?,
+    read_tool: cw_de_str_default(cw_lookup(fs, ["read_tool"])?)?,
+    att_type: cw_de_str_default(cw_lookup(fs, ["type"])?)?,
+  })
+}
+
+fn cw_decode_message(v : json::JsonValue) -> Result[CwMessage, String] {
+  let fs = cw_fields(v, "WechatMessage")?
+  let attachments : Array[CwAttachment] = []
+  match cw_lookup(fs, ["attachments"])? {
+    None => ()
+    Some(json::JNull) => ()
+    Some(arr) => {
+      for item in cw_de_value_array(arr)? {
+        attachments.push(cw_decode_attachment(item)?)
+      }
+    }
+  }
+  let content : Option[json::JsonValue] = match cw_lookup(fs, ["content"])? {
+    Some(json::JNull) => None
+    other => other
+  }
+  Ok(CwMessage::{
+    message_ref: cw_de_str_or_u64(cw_lookup(fs, ["message_ref", "msg_id", "message_id", "id"])?)?,
+    sender_name: cw_de_opt_str_or_u64(cw_lookup(fs, ["sender_name", "sender"])?)?,
+    sender_id: cw_de_opt_str_or_u64(cw_lookup(fs, ["sender_id"])?)?,
+    created_at: cw_de_opt_str_or_u64(cw_lookup(fs, ["created_at", "occurred_at", "timestamp"])?)?,
+    text: cw_de_opt_str_or_u64(cw_lookup(fs, ["text"])?)?,
+    body: cw_de_opt_str_or_u64(cw_lookup(fs, ["body"])?)?,
+    content: content,
+    attachments: attachments,
+    attachment_name: cw_de_opt_str_or_u64(cw_lookup(fs, ["attachment_name", "file_name"])?)?,
+    is_self: cw_de_opt_bool_false(cw_lookup(fs, ["is_self"])?)?,
+  })
+}
+
+pub fn cw_decode_messages_page(v : json::JsonValue) -> Result[CwMessagesPage, String] {
+  let fs = cw_fields(v, "MessagesPage")?
+  let msgs : Array[CwMessage] = []
+  match cw_lookup(fs, ["messages", "items"])? {
+    None => ()
+    Some(json::JNull) => ()
+    Some(arr) => {
+      for item in cw_de_value_array(arr)? {
+        msgs.push(cw_decode_message(item)?)
+      }
+    }
+  }
+  Ok(CwMessagesPage::{
+    messages: msgs,
+    has_more: cw_de_opt_bool(cw_lookup(fs, ["has_more"])?)?,
+    next_cursor: cw_de_opt_str_or_u64(cw_lookup(fs, ["next_cursor"])?)?,
+  })
+}
+
+/// `WechatMessage::resolved_text`.
+pub fn cw_resolved_text(m : CwMessage) -> String {
+  match m.text {
+    Some(t) => {
+      if t.length() > 0 {
+        return t
+      }
+    }
+    None => ()
+  }
+  match m.body {
+    Some(b) => {
+      if b.length() > 0 {
+        return b
+      }
+    }
+    None => ()
+  }
+  match m.content {
+    Some(json::JStr(s)) => s
+    Some(json::JObj(fs)) => {
+      let parts : Array[String] = []
+      for k in ["text", "body", "title", "description", "url"] {
+        for f in fs {
+          if f.key == k {
+            match f.value {
+              json::JStr(s) => {
+                if s.length() > 0 {
+                  parts.push(s)
+                }
+              }
+              _ => ()
+            }
+            break
+          }
+        }
+      }
+      parts.join(" ")
+    }
+    _ => ""
+  }
+}
+
+// ---------------------------------------------------------------------------
+// meta serialization (field order of the Rust struct; snapshots sorted like a BTreeMap)
+// ---------------------------------------------------------------------------
+
+fn cw_sort_strings(xs : Array[String]) -> Array[String] {
+  let out : Array[String] = []
+  for x in xs {
+    out.push(x)
+  }
+  let n = out.length()
+  for i in 1..n {
+    let key = out[i]
+    let mut j = i - 1
+    while j >= 0 && key < out[j] {
+      out[j + 1] = out[j]
+      j -= 1
+    }
+    out[j + 1] = key
+  }
+  out
+}
+
+pub fn cw_snapshot_to_json(s : CwChatSnapshot) -> json::JsonValue {
+  json::JObj([
+    json::field("last_message_at", json::JStr(s.last_message_at)),
+    json::field("last_message_preview", json::JStr(s.last_message_preview)),
+    json::field("unread_count", json::JInt(s.unread_count)),
+    json::field("message_count", json::JInt(s.message_count)),
+    json::field("count_calibrated", json::JBool(s.count_calibrated)),
+    json::field("needs_count_recheck", json::JBool(s.needs_count_recheck)),
+    json::field("chat_name", json::JStr(s.chat_name)),
+  ])
+}
+
+pub fn cw_meta_to_string(m : CwMeta) -> String {
+  let snaps : Array[json::JsonField] = []
+  for k in cw_sort_strings(m.chat_snapshots.keys()) {
+    match m.chat_snapshots.get(k) {
+      Some(s) => snaps.push(json::field(k, cw_snapshot_to_json(s)))
+      None => ()
+    }
+  }
+  let cutoff = match m.from_now_cutoff {
+    Some(s) => json::JStr(s)
+    None => json::JNull
+  }
+  json::stringify(json::JObj([
+    json::field("instance_id", json::JStr(m.instance_id)),
+    json::field("login_generation", json::JStr(m.login_generation)),
+    json::field("chat_snapshots", json::JObj(snaps)),
+    json::field("wave2_last_run_at", json::JStr(m.wave2_last_run_at)),
+    json::field("wave3_last_run_at", json::JStr(m.wave3_last_run_at)),
+    json::field("from_now_cutoff", cutoff),
+  ]))
+}
+
+/// `serde_json::from_str::<WechatMeta>(..).ok().unwrap_or_default()`.
+pub fn cw_meta_from_string(text : String) -> CwMeta {
+  match json::parse(text) {
+    Ok(v) => {
+      match cw_decode_meta(v) {
+        Ok(m) => m
+        Err(_) => cw_meta_default()
+      }
+    }
+    Err(_) => cw_meta_default()
+  }
+}
+
+/// Recursively sorts object keys (serde_json without `preserve_order` is a BTreeMap), so
+/// `Value::to_string()` and request bodies are byte-identical to the Rust output.
+pub fn cw_sort_json(v : json::JsonValue) -> json::JsonValue {
+  match v {
+    json::JObj(fs) => {
+      let keys : Array[String] = []
+      for f in fs {
+        if !keys.contains(f.key) {
+          keys.push(f.key)
+        }
+      }
+      let out : Array[json::JsonField] = []
+      for k in cw_sort_strings(keys) {
+        // serde_json keeps the LAST duplicate key.
+        let mut last : json::JsonValue = json::JNull
+        for f in fs {
+          if f.key == k {
+            last = f.value
+          }
+        }
+        out.push(json::field(k, cw_sort_json(last)))
+      }
+      json::JObj(out)
+    }
+    json::JArr(items) => {
+      let out : Array[json::JsonValue] = []
+      for it in items {
+        out.push(cw_sort_json(it))
+      }
+      json::JArr(out)
+    }
+    other => other
+  }
+}
+
+pub fn cw_json_to_string(v : json::JsonValue) -> String {
+  json::stringify(cw_sort_json(v))
+}

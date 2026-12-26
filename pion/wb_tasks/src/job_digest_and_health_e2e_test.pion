@@ -1,0 +1,1044 @@
+///| Wave 3C (`job_digest_and_health`) end-to-end & security regression tests:
+///| - R19 G5 invoice full-chain isolation (input events, 72h history, backfill, open items,
+///|   promises, recurring issues, snoozed P0 alerts, LLM triage/reduce injection attempts,
+///|   daily live/degraded Markdown, weekly Markdown, monthly Markdown)
+///| - Stage-2 LLM triage lifecycle (`item_updates`, `promise_updates`, deduplication, canonical
+///|   origin resolution, self-event P0 suppression)
+///| - R8 quota enforcement (`daily_call_cap`, per-attempt reservation, no refund) & multi-group
+///|   partial HTTP 500 atomic rollback
+///| - Decoupled watermarks (`last_p0_radar_event_id` vs `last_daily_persist_event_id`) & 0-token gate
+///| - `dispatch_due_snoozed_p0_alerts` callback token binding, snooze clearing & idempotence
+///| - Daily / Weekly / Monthly rendering, 3000-byte DM truncation, `force_digest`, `dry_run` isolation,
+///|   persona weekly synthesis trigger & daily retention rotation
+
+import "fs"
+import "json"
+import "wb_core"
+
+fn jdh_t_assert_no_g5_leak(label : String, text : String) -> Unit {
+  let forbidden = [
+    "G5_SECRET_TOKEN_ALPHA",
+    "G5_SECRET_HIST_BETA",
+    "G5_SECRET_ITEM_GAMMA",
+    "G5_SECRET_PROMISE_DELTA",
+    "G5_SECRET_ISSUE_EPSILON",
+    "G5_INJECTED_LLM_TITLE",
+    "G5_INJECTED_PROMISE",
+    "G5_INJECTED_ISSUE",
+    "G5_INJECTED_REDUCE",
+    "oc_demo_g5_cfg_chat",
+    "oc_demo_g5_group_chat",
+    "50000000099@chatroom",
+  ]
+  for marker in forbidden {
+    assert(!text.contains(marker), label + " leaked G5 marker `" + marker + "` in:\n" + text)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 1. R19 G5 Full-Chain Isolation Across Triage, Digest, Weekly, Monthly & Snooze
+// ---------------------------------------------------------------------------
+
+test "jdh r19 g5 full_chain isolation blocks input hist backfill items promises issues alerts and reduce" (w : World) {
+  let dir = jdh_t_dir(w, "r19-g5")
+  let (cfg, _) = jdh_t_base_config(w, dir, "http://127.0.0.1:9/v1")
+  let store = jdh_t_must(wb_core::store_open(w, wb_core::path_join(dir, "assistant.db")))
+
+  jdh_t_must(wb_core::insert_events_with_cursor(
+    store,
+    [
+      jdh_t_new_event("wechat", "50000000099@chatroom", "g5_h1", "Fin", "2026-12-26T10:00:00+08:00", "G5_SECRET_HIST_BETA 发票号 9911", "wechat:50000000099@chatroom", "g5_invoice", false),
+      jdh_t_new_event("invoice", "oc_any", "g5_e1", "Fin", "2026-12-27T08:10:00+08:00", "G5_SECRET_TOKEN_ALPHA 专票 8800元", "invoice:msg_01", "", false),
+      jdh_t_new_event("feishu", "oc_demo_g5_cfg_chat", "g5_e2", "Fin", "2026-12-27T08:12:00+08:00", "G5_SECRET_TOKEN_ALPHA 报销单", "feishu:chat:oc_demo_g5_cfg_chat", "", false),
+      jdh_t_new_event("feishu", "oc_demo_g5_group_chat", "g5_e3", "Fin", "2026-12-27T08:14:00+08:00", "G5_SECRET_TOKEN_ALPHA 税额", "feishu:chat:oc_demo_g5_group_chat", "g5_invoice", false),
+      jdh_t_new_event("wechat", "50000000011@chatroom", "ok_e1", "Lead", "2026-12-27T08:20:00+08:00", "FS8 主板改版今天需确认打样", "wechat:50000000011@chatroom", "G1_FS8", false),
+    ],
+    None,
+  ))
+
+  let g5_item_id = jdh_t_must(wb_core::insert_item_full(
+    store,
+    None,
+    "invoice",
+    "oc_demo_g5_cfg_chat",
+    "P0",
+    "action",
+    "g5_invoice",
+    "G5_SECRET_ITEM_GAMMA",
+    "G5_SECRET_ITEM_GAMMA summary",
+    "invoice:item_1",
+    "external_untrusted",
+    "2026-12-27T07:00:00+08:00",
+    "G5_SECRET_ITEM_GAMMA",
+    "approve invoice",
+    "me",
+    "2026-12-27",
+  ))
+  jdh_t_must(wb_core::update_item_status_and_note(
+    store,
+    g5_item_id,
+    None,
+    None,
+    Some("2026-12-27T08:00:00+08:00"),
+    "2026-12-27T07:05:00+08:00",
+  ))
+  let g5_prom_id = jdh_t_must(wb_core::insert_promise_with_status(
+    store,
+    "i_owe",
+    "overdue",
+    "G5_SECRET_PROMISE_DELTA",
+    "税务专员",
+    "me",
+    "2026-12-26",
+    "wechat:50000000099@chatroom",
+  ))
+  jdh_t_must(wb_core::upsert_recurring_issue_with_ref(
+    store,
+    "g5_invoice",
+    "TaxVendor",
+    "G5_SECRET_ISSUE_EPSILON",
+    "fix",
+    "invoice:iss_1",
+    "2026-12-27T07:00:00+08:00",
+  ))
+
+  let triage_json = json::stringify(json::JObj([
+    json::field("group", json::JStr("G1_FS8")),
+    json::field("items", json::JArr([
+      json::JObj([
+        json::field("priority", json::JStr("P1")),
+        json::field("kind", json::JStr("decision")),
+        json::field("entity", json::JStr("FS8主板")),
+        json::field("title", json::JStr("确认FS8主板打样")),
+        json::field("summary", json::JStr("需今日拍板打样数量")),
+        json::field("action_needed", json::JStr("确认打样")),
+        json::field("owner", json::JStr("me")),
+        json::field("source_ref", json::JStr("wechat:50000000011@chatroom")),
+      ]),
+      json::JObj([
+        json::field("priority", json::JStr("P0")),
+        json::field("title", json::JStr("G5_INJECTED_LLM_TITLE_A")),
+        json::field("summary", json::JStr("G5_INJECTED_LLM_TITLE")),
+        json::field("action_needed", json::JStr("leak")),
+        json::field("source_ref", json::JStr("wechat:50000000099@chatroom")),
+      ]),
+      json::JObj([
+        json::field("priority", json::JStr("P0")),
+        json::field("channel", json::JStr("invoice")),
+        json::field("title", json::JStr("G5_INJECTED_LLM_TITLE_B")),
+        json::field("summary", json::JStr("G5_INJECTED_LLM_TITLE")),
+        json::field("source_ref", json::JStr("wechat:50000000011@chatroom")),
+      ]),
+      json::JObj([
+        json::field("priority", json::JStr("P0")),
+        json::field("chat_id", json::JStr("oc_demo_g5_group_chat")),
+        json::field("title", json::JStr("G5_INJECTED_LLM_TITLE_C")),
+        json::field("summary", json::JStr("G5_INJECTED_LLM_TITLE")),
+        json::field("source_ref", json::JStr("")),
+      ]),
+    ])),
+    json::field("item_updates", json::JArr([
+      json::JObj([
+        json::field("id", json::JInt(g5_item_id)),
+        json::field("status", json::JStr("done")),
+        json::field("summary_update", json::JStr("mutated by normal triage")),
+      ]),
+    ])),
+    json::field("promises", json::JArr([
+      json::JObj([
+        json::field("direction", json::JStr("i_owe")),
+        json::field("status", json::JStr("todo")),
+        json::field("text", json::JStr("G5_INJECTED_PROMISE")),
+        json::field("source_ref", json::JStr("feishu:chat:oc_demo_g5_cfg_chat")),
+      ]),
+    ])),
+    json::field("promise_updates", json::JArr([
+      json::JObj([
+        json::field("id", json::JInt(g5_prom_id)),
+        json::field("status", json::JStr("done")),
+      ]),
+    ])),
+    json::field("recurring_issues", json::JArr([
+      json::JObj([
+        json::field("bucket", json::JStr("G1_FS8")),
+        json::field("model_or_vendor", json::JStr("Tax")),
+        json::field("symptom", json::JStr("G5_INJECTED_ISSUE")),
+        json::field("source_ref", json::JStr("invoice:leak")),
+      ]),
+    ])),
+    json::field("need_backfill", json::JArr([
+      json::JObj([
+        json::field("chat_id", json::JStr("50000000099@chatroom")),
+        json::field("keyword", json::JStr("发票")),
+        json::field("reason", json::JStr("probe g5")),
+      ]),
+    ])),
+  ]))
+
+  let reduce_json = json::stringify(json::JObj([
+    json::field("headline", json::JStr("今日重点推进 FS8 主板打样")),
+    json::field("p0_actions", json::JArr([
+      json::JObj([
+        json::field("title", json::JStr("G5_INJECTED_REDUCE")),
+        json::field("detail", json::JStr("G5_INJECTED_REDUCE detail")),
+        json::field("source_ref", json::JStr("wechat:50000000099@chatroom")),
+      ]),
+    ])),
+    json::field("rd_product", json::JArr([
+      json::JObj([
+        json::field("title", json::JStr("FS8 主板打样确认")),
+        json::field("detail", json::JStr("Lead 待拍板数量")),
+        json::field("source_ref", json::JStr("wechat:50000000011@chatroom")),
+      ]),
+    ])),
+  ]))
+
+  let synth_weekly = json::stringify(json::JObj([
+    json::field("headline", json::JStr("本周 FS8 研发稳步推进")),
+    json::field("executive_summary", json::JStr("无发票数据混入")),
+    json::field("key_highlights", json::JArr([json::JStr("FS8 主板打样进入确认")])),
+  ]))
+  let synth_monthly = json::stringify(json::JObj([
+    json::field("headline", json::JStr("12 月运营例会摘要")),
+    json::field("executive_summary", json::JStr("研发与供应链正常运转")),
+    json::field("key_highlights", json::JArr([json::JStr("完成 FS8 评审")])),
+  ]))
+
+  jdh_t_with_http_server(
+    w,
+    [jdh_t_llm_ok(triage_json), jdh_t_llm_ok(reduce_json), jdh_t_llm_ok(synth_weekly), jdh_t_llm_ok(synth_monthly)],
+    fn(port : Int, reqs : Channel[String]) -> Unit {
+      cfg.llm.base_url = "http://127.0.0.1:" + port.to_string() + "/v1"
+      let llm = jdh_t_llm(cfg)
+
+      let ctx_sun = jdh_t_ctx_at(dir, cfg, store, Some(llm), false, false, 2026, 12, 27, 21, 10, 0)
+      let out_sun = jdh_t_must(run_job_digest_and_health(w, ctx_sun))
+      assert(out_sun.status == "ok", "sunday status ok, got: " + out_sun.status + " " + out_sun.error_summary)
+
+      for _ in 0..3 {
+        if reqs.try_recv() is Ok(Some(req_body)) {
+          jdh_t_assert_no_g5_leak("outbound LLM prompt", req_body)
+        }
+      }
+
+      jdh_t_must(wb_core::upsert_task_schedule(
+        store,
+        wb_core::TaskScheduleRow::{
+          task_id: "job_digest_and_health",
+          last_run_at: "2026-12-30T09:05:00+08:00",
+          last_status: "ok",
+          last_slot_key: "daily:2026-12-30",
+          updated_at: "2026-12-30T09:05:00+08:00",
+        },
+      ))
+      let ctx_mon = jdh_t_ctx_at(dir, cfg, store, Some(llm), false, false, 2026, 12, 30, 10, 0, 0)
+      let out_mon = jdh_t_must(run_job_digest_and_health(w, ctx_mon))
+      assert(out_mon.status == "ok", "monthly status ok")
+      if reqs.try_recv() is Ok(Some(req_body4)) {
+        jdh_t_assert_no_g5_leak("monthly synthesis prompt", req_body4)
+      }
+    },
+  )
+
+  let ctx_dry = jdh_t_ctx_at(dir, cfg, store, None, true, true, 2026, 12, 27, 21, 15, 0)
+  jdh_t_must(run_job_digest_and_health(w, ctx_dry))
+
+  let daily_live = jdh_t_read_str(w, wb_core::path_join(wb_core::path_join(dir, "daily"), "2026-12-27.md"))
+  let daily_dry = jdh_t_read_str(w, wb_core::path_join(wb_core::path_join(dir, "daily"), "dry_run_2026-12-27.md"))
+  let weekly_md = jdh_t_read_str(w, wb_core::path_join(wb_core::path_join(dir, "weekly"), "2026-W52.md"))
+  let monthly_md = jdh_t_read_str(w, wb_core::path_join(wb_core::path_join(dir, "monthly"), "2026-12.md"))
+  assert(daily_live.contains("FS8 主板打样确认"), "legitimate item in daily live")
+  jdh_t_assert_no_g5_leak("daily live md", daily_live)
+  jdh_t_assert_no_g5_leak("daily degraded md", daily_dry)
+  jdh_t_assert_no_g5_leak("weekly md", weekly_md)
+  jdh_t_assert_no_g5_leak("monthly md", monthly_md)
+
+  let open_items = jdh_t_must(wb_core::list_open_items(store, 50))
+  for it in open_items {
+    assert(!it.title.contains("G5_INJECTED"), "injected G5 item must be blocked")
+  }
+  let g5_item_after = jdh_t_some(jdh_t_must(wb_core::get_item_by_id(store, g5_item_id)), "g5_item")
+  assert(g5_item_after.status == "open", "G5 item must not be closed by normal triage item_updates")
+  assert(g5_item_after.snoozed_until == "2026-12-27T08:00:00+08:00", "G5 snoozed item must not be dispatched/cleared")
+
+  let g5_prom_after = jdh_t_some(jdh_t_must(wb_core::get_promise_by_id(store, g5_prom_id)), "g5_prom")
+  assert(g5_prom_after.status == "overdue", "G5 promise must not be closed by normal triage promise_updates")
+  for p in jdh_t_must(wb_core::list_promises(store, None, 50)) {
+    assert(!p.text.contains("G5_INJECTED"), "injected G5 promise blocked")
+  }
+  for iss in jdh_t_must(wb_core::list_issues(store, None, 50)) {
+    assert(!iss.symptom.contains("G5_INJECTED"), "injected G5 issue blocked")
+  }
+  for n in jdh_t_must(wb_core::list_notifications(store, 50)) {
+    jdh_t_assert_no_g5_leak("notification " + n.dedup_key, n.title + "\n" + n.body_summary)
+  }
+
+  let _ = fs::remove_all(w, dir)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Triage Lifecycle, R8 Quota Enforcement, Outage Atomicity & Watermarks
+// ---------------------------------------------------------------------------
+
+test "jdh triage lifecycle item_updates promise_updates dedup canonical origin and self p0 suppression" (w : World) {
+  let dir = jdh_t_dir(w, "lifecycle")
+  let (cfg, _) = jdh_t_base_config(w, dir, "http://127.0.0.1:9/v1")
+  let store = jdh_t_must(wb_core::store_open(w, wb_core::path_join(dir, "assistant.db")))
+  let ts = "2026-12-25T08:30:00+08:00"
+
+  let item_to_close = jdh_t_must(wb_core::insert_item_full(
+    store, None, "wechat", "50000000011@chatroom", "P1", "action", "", "确认外壳模具报价", "等待供应商报价单",
+    "wechat:50000000011@chatroom", "external_untrusted", "2026-12-24T15:00:00+08:00", "外壳模具", "核对报价", "me", "",
+  ))
+  let item_to_merge = jdh_t_must(wb_core::insert_item_full(
+    store, None, "wechat", "50000000011@chatroom", "P1", "action", "", "FS8 固件功耗优化", "待测休眠电流",
+    "wechat:50000000011@chatroom", "external_untrusted", "2026-12-24T16:00:00+08:00", "FS8固件", "复测电流", "张工", "",
+  ))
+  let prom_to_close = jdh_t_must(wb_core::insert_promise_with_status(
+    store, "i_owe", "todo", "周五前发出 SDK 文档", "客户王总", "me", "2026-12-25", "wechat:50000000011@chatroom",
+  ))
+
+  jdh_t_must(wb_core::insert_events_with_cursor(
+    store,
+    [
+      jdh_t_new_event("wechat", "50000000011@chatroom", "ev_ext", "张工", ts, "模具报价已确认，功耗降到 1.2mA", "wechat:50000000011@chatroom:ev_ext", "G1_FS8", false),
+      jdh_t_new_event("wechat", "50000000011@chatroom", "ev_self", "me", ts, "我这边紧急盯一下自测清单", "wechat:50000000011@chatroom:ev_self", "G1_FS8", true),
+    ],
+    None,
+  ))
+
+  let triage_json = json::stringify(json::JObj([
+    json::field("group", json::JStr("G1_FS8")),
+    json::field("item_updates", json::JArr([
+      json::JObj([
+        json::field("id", json::JInt(item_to_close)),
+        json::field("status", json::JStr("done")),
+        json::field("summary_update", json::JStr("报价单已签字闭环")),
+      ]),
+    ])),
+    json::field("promise_updates", json::JArr([
+      json::JObj([
+        json::field("id", json::JInt(prom_to_close)),
+        json::field("status", json::JStr("done")),
+        json::field("note", json::JStr("SDK 文档已发送")),
+      ]),
+    ])),
+    json::field("items", json::JArr([
+      json::JObj([
+        json::field("priority", json::JStr("P1")),
+        json::field("entity", json::JStr("外壳模具")),
+        json::field("title", json::JStr("确认外壳模具报价")),
+        json::field("summary", json::JStr("报价单已签字")),
+        json::field("source_ref", json::JStr("wechat:50000000011@chatroom:ev_ext")),
+      ]),
+      json::JObj([
+        json::field("priority", json::JStr("P1")),
+        json::field("entity", json::JStr("FS8固件")),
+        json::field("title", json::JStr("FS8 固件功耗优化")),
+        json::field("summary", json::JStr("休眠电流已降至 1.2mA")),
+        json::field("due", json::JStr("2026-12-28")),
+        json::field("source_ref", json::JStr("wechat:50000000011@chatroom:ev_ext")),
+      ]),
+      json::JObj([
+        json::field("priority", json::JStr("P2")),
+        json::field("title", json::JStr("归档量产测试报告")),
+        json::field("summary", json::JStr("整理飞书任务附件")),
+        json::field("source_ref", json::JStr("feishu:task:guid_task_777")),
+      ]),
+      json::JObj([
+        json::field("priority", json::JStr("P0")),
+        json::field("title", json::JStr("自测清单跟进")),
+        json::field("summary", json::JStr("本人发出的备忘")),
+        json::field("action_needed", json::JStr("自查")),
+        json::field("source_ref", json::JStr("wechat:50000000011@chatroom:ev_self")),
+      ]),
+    ])),
+  ]))
+  let reduce_json = json::stringify(json::JObj([
+    json::field("headline", json::JStr("模具报价闭环，功耗优化达标")),
+  ]))
+
+  jdh_t_with_http_server(w, [jdh_t_llm_ok(triage_json), jdh_t_llm_ok(reduce_json)], fn(port : Int, _reqs : Channel[String]) -> Unit {
+    cfg.llm.base_url = "http://127.0.0.1:" + port.to_string() + "/v1"
+    let ctx = jdh_t_ctx_at(dir, cfg, store, Some(jdh_t_llm(cfg)), false, false, 2026, 12, 25, 9, 10, 0)
+    let out = jdh_t_must(run_job_digest_and_health(w, ctx))
+    assert(out.status == "ok", "triage + reduce ok")
+  })
+
+  let closed_it = jdh_t_some(jdh_t_must(wb_core::get_item_by_id(store, item_to_close)), "closed_it")
+  assert(closed_it.status == "done", "item #1 closed")
+  let merged_it = jdh_t_some(jdh_t_must(wb_core::get_item_by_id(store, item_to_merge)), "merged_it")
+  assert(merged_it.status == "open" && merged_it.summary.contains("1.2mA") && merged_it.due == "2026-12-28", "item #2 merged progress")
+  let closed_pr = jdh_t_some(jdh_t_must(wb_core::get_promise_by_id(store, prom_to_close)), "closed_pr")
+  assert(closed_pr.status == "done", "promise #1 closed")
+
+  let open_items = jdh_t_must(wb_core::list_open_items(store, 50))
+  assert(open_items.length() == 3, "expected 3 open items, got " + open_items.length().to_string())
+  let mut saw_task_origin = false
+  for it in open_items {
+    if it.title == "归档量产测试报告" {
+      assert(it.channel == "feishu_task" && it.chat_id == "my_tasks", "canonical feishu_task origin derived from source_ref")
+      saw_task_origin = true
+    }
+  }
+  assert(saw_task_origin, "feishu_task item persisted")
+
+  for n in jdh_t_must(wb_core::list_notifications(store, 50)) {
+    assert(!n.dedup_key.starts_with("p0-radar-"), "is_self event must never fire P0 alert: " + n.dedup_key)
+  }
+
+  let _ = fs::remove_all(w, dir)
+}
+
+test "jdh r8 quota daily_call_cap enforced per_attempt no_refund and multi_group 500 atomic rollback" (w : World) {
+  let wall_now = wb_core::now_rfc3339_local(w)
+  let wall_day = wall_now.slice(0, 10)
+  let wall_month = wall_now.slice(0, 7)
+
+  let dir_a = jdh_t_dir(w, "r8-atomic")
+  let (cfg_a, _) = jdh_t_base_config(w, dir_a, "http://127.0.0.1:9/v1")
+  let store_a = jdh_t_must(wb_core::store_open(w, wb_core::path_join(dir_a, "assistant.db")))
+  jdh_t_must(wb_core::insert_events_with_cursor(
+    store_a,
+    [
+      jdh_t_new_event("wechat", "50000000011@chatroom", "a1", "U1", "2026-12-25T08:10:00+08:00", "G1 紧急故障", "wechat:50000000011@chatroom", "G1_FS8", false),
+      jdh_t_new_event("wechat", "50000000022@chatroom", "a2", "U2", "2026-12-25T08:12:00+08:00", "G2 物料延迟", "wechat:50000000022@chatroom", "G2_supply", false),
+      jdh_t_new_event("whatsapp", "120363000111@g.us", "a3", "U3", "2026-12-25T08:14:00+08:00", "G3 海外催单", "whatsapp:120363000111@g.us", "G3_customers", false),
+    ],
+    None,
+  ))
+  let g1_ok = jdh_t_llm_ok(json::stringify(json::JObj([
+    json::field("group", json::JStr("G1_FS8")),
+    json::field("items", json::JArr([
+      json::JObj([
+        json::field("priority", json::JStr("P0")),
+        json::field("title", json::JStr("不应落盘的半途事项")),
+        json::field("summary", json::JStr("第二组失败时必须整体回滚不落盘")),
+        json::field("action_needed", json::JStr("回滚检查")),
+        json::field("source_ref", json::JStr("wechat:50000000011@chatroom")),
+      ]),
+    ])),
+  ])))
+  let err_500 = jdh_t_http_resp("500 Internal Server Error", "application/json", "{\"error\":\"upstream down\"}")
+
+  jdh_t_with_http_server(w, [g1_ok, err_500, err_500, err_500, err_500], fn(port : Int, _reqs : Channel[String]) -> Unit {
+    cfg_a.llm.base_url = "http://127.0.0.1:" + port.to_string() + "/v1"
+    let ctx_a = jdh_t_ctx_at(dir_a, cfg_a, store_a, Some(jdh_t_llm(cfg_a)), false, false, 2026, 12, 25, 9, 5, 0)
+    let out_a = jdh_t_must(run_job_digest_and_health(w, ctx_a))
+    assert(out_a.status == "partial", "degraded live run must report status=partial, got " + out_a.status)
+    assert(jdh_t_must(wb_core::list_open_items(store_a, 20)).length() == 0, "all-or-nothing: zero items persisted on partial outage")
+    for n in jdh_t_must(wb_core::list_notifications(store_a, 20)) {
+      assert(!n.dedup_key.starts_with("p0-radar-"), "zero P0 alerts sent on partial outage")
+    }
+    assert(jdh_t_must(wb_core::get_task_schedule(store_a, "job_digest_and_health")).is_none(), "degraded run must not burn daily slot")
+    let (used_a, _) = jdh_t_must(wb_core::llm_usage_counts(store_a, wall_day, wall_month))
+    assert(used_a == 5L, "1 ok + 4 failed 500 attempts (initial + 3 retries) all reserved and never refunded, got " + used_a.to_string())
+  })
+  let _ = fs::remove_all(w, dir_a)
+
+  let dir_b = jdh_t_dir(w, "r8-cap")
+  let (cfg_b, _) = jdh_t_base_config(w, dir_b, "http://127.0.0.1:9/v1")
+  cfg_b.llm.daily_call_cap = 2
+  let store_b = jdh_t_must(wb_core::store_open(w, wb_core::path_join(dir_b, "assistant.db")))
+  jdh_t_must(wb_core::insert_events_with_cursor(
+    store_b,
+    [
+      jdh_t_new_event("wechat", "50000000011@chatroom", "b1", "U1", "2026-12-25T08:10:00+08:00", "G1", "wechat:50000000011@chatroom", "G1_FS8", false),
+      jdh_t_new_event("wechat", "50000000022@chatroom", "b2", "U2", "2026-12-25T08:12:00+08:00", "G2", "wechat:50000000022@chatroom", "G2_supply", false),
+      jdh_t_new_event("whatsapp", "120363000111@g.us", "b3", "U3", "2026-12-25T08:14:00+08:00", "G3", "whatsapp:120363000111@g.us", "G3_customers", false),
+    ],
+    None,
+  ))
+  let empty_triage = jdh_t_llm_ok("{\"group\":\"ok\",\"items\":[]}")
+  jdh_t_with_http_server(w, [empty_triage, empty_triage], fn(port : Int, _reqs : Channel[String]) -> Unit {
+    cfg_b.llm.base_url = "http://127.0.0.1:" + port.to_string() + "/v1"
+    let ctx_b = jdh_t_ctx_at(dir_b, cfg_b, store_b, Some(jdh_t_llm(cfg_b)), false, false, 2026, 12, 25, 9, 5, 0)
+    let out_b = jdh_t_must(run_job_digest_and_health(w, ctx_b))
+    assert(out_b.status == "partial", "cap reached degrades to partial")
+    assert(out_b.error_summary.contains("调用上限"), "error_summary explains quota cap: " + out_b.error_summary)
+    let (used_b, _) = jdh_t_must(wb_core::llm_usage_counts(store_b, wall_day, wall_month))
+    assert(used_b == 2L, "strictly capped at 2 ledger rows, got " + used_b.to_string())
+  })
+  let md_b = jdh_t_read_str(w, wb_core::path_join(wb_core::path_join(dir_b, "daily"), "2026-12-25.md"))
+  assert(md_b.contains(DEGRADED_MARKER), "degraded marker present in fallback markdown")
+
+  let _ = fs::remove_all(w, dir_b)
+}
+
+test "jdh decoupled watermarks hourly p0 radar preserves routine events for 0900 digest and zero_token gate" (w : World) {
+  let dir = jdh_t_dir(w, "watermarks")
+  let (cfg, _) = jdh_t_base_config(w, dir, "http://127.0.0.1:9/v1")
+  let store = jdh_t_must(wb_core::store_open(w, wb_core::path_join(dir, "assistant.db")))
+
+  jdh_t_must(wb_core::insert_events_with_cursor(
+    store,
+    [
+      jdh_t_new_event("wechat", "50000000022@chatroom", "r1", "Buyer", "2026-12-25T08:05:00+08:00", "包材色卡已收到，下周核对尺寸", "wechat:50000000022@chatroom:r1", "G2_supply", false),
+    ],
+    None,
+  ))
+  let ctx_0810 = jdh_t_ctx_at(dir, cfg, store, Some(jdh_t_llm(cfg)), false, false, 2026, 12, 25, 8, 10, 0)
+  let out_0810 = jdh_t_must(run_job_digest_and_health(w, ctx_0810))
+  assert(out_0810.status == "ok" && out_0810.llm_calls == 0, "0-token stage-1 gate must make 0 LLM calls on routine events")
+
+  jdh_t_must(wb_core::insert_events_with_cursor(
+    store,
+    [
+      jdh_t_new_event("wechat", "50000000011@chatroom", "p0_1", "QA", "2026-12-25T08:25:00+08:00", "产线停产风险，紧急拍板返工方案", "wechat:50000000011@chatroom:p0_1", "G1_FS8", false),
+    ],
+    None,
+  ))
+  let radar_triage = jdh_t_llm_ok(json::stringify(json::JObj([
+    json::field("group", json::JStr("G1_FS8")),
+    json::field("items", json::JArr([
+      json::JObj([
+        json::field("priority", json::JStr("P0")),
+        json::field("title", json::JStr("产线返工方案拍板")),
+        json::field("summary", json::JStr("QA 报告停产风险")),
+        json::field("action_needed", json::JStr("立即确认返工")),
+        json::field("source_ref", json::JStr("wechat:50000000011@chatroom:p0_1")),
+      ]),
+    ])),
+  ])))
+  let daily_g1 = jdh_t_llm_ok(json::stringify(json::JObj([
+    json::field("group", json::JStr("G1_FS8")),
+    json::field("items", json::JArr([
+      json::JObj([
+        json::field("priority", json::JStr("P0")),
+        json::field("title", json::JStr("产线返工方案拍板")),
+        json::field("summary", json::JStr("QA 报告停产风险")),
+        json::field("action_needed", json::JStr("立即确认返工")),
+        json::field("source_ref", json::JStr("wechat:50000000011@chatroom:p0_1")),
+      ]),
+    ])),
+  ])))
+  let daily_g2 = jdh_t_llm_ok(json::stringify(json::JObj([
+    json::field("group", json::JStr("G2_supply")),
+    json::field("items", json::JArr([
+      json::JObj([
+        json::field("priority", json::JStr("P2")),
+        json::field("title", json::JStr("核对包材色卡尺寸")),
+        json::field("summary", json::JStr("下周核对包材色卡")),
+        json::field("source_ref", json::JStr("wechat:50000000022@chatroom:r1")),
+      ]),
+    ])),
+  ])))
+  let daily_reduce = jdh_t_llm_ok(json::stringify(json::JObj([
+    json::field("headline", json::JStr("产线返工与包材跟进")),
+  ])))
+
+  jdh_t_with_http_server(w, [radar_triage, daily_g1, daily_g2, daily_reduce], fn(port : Int, _reqs : Channel[String]) -> Unit {
+    cfg.llm.base_url = "http://127.0.0.1:" + port.to_string() + "/v1"
+    let llm = jdh_t_llm(cfg)
+    let ctx_0830 = jdh_t_ctx_at(dir, cfg, store, Some(llm), false, false, 2026, 12, 25, 8, 30, 0)
+    let out_0830 = jdh_t_must(run_job_digest_and_health(w, ctx_0830))
+    assert(out_0830.status == "ok" && out_0830.llm_calls == 1, "08:30 radar makes 1 LLM call")
+
+    let ctx_0905 = jdh_t_ctx_at(dir, cfg, store, Some(llm), false, false, 2026, 12, 25, 9, 5, 0)
+    let out_0905 = jdh_t_must(run_job_digest_and_health(w, ctx_0905))
+    assert(out_0905.status == "ok" && out_0905.llm_calls == 3, "09:05 daily makes 2 group + 1 reduce calls")
+  })
+
+  let open_items = jdh_t_must(wb_core::list_open_items(store, 20))
+  assert(open_items.length() == 2, "both P0 radar item (once) and earlier routine G2 item persisted, got " + open_items.length().to_string())
+
+  let _ = fs::remove_all(w, dir)
+}
+
+// ---------------------------------------------------------------------------
+// 3. P0 Snooze Dispatch (`dispatch_due_snoozed_p0_alerts`)
+// ---------------------------------------------------------------------------
+
+test "jdh dispatch_due_snoozed_p0_alerts re_alerts due open item binds token clears snooze and blocks g5" (w : World) {
+  let dir = jdh_t_dir(w, "snooze")
+  let (cfg, _) = jdh_t_base_config(w, dir, "http://127.0.0.1:9/v1")
+  let store = jdh_t_must(wb_core::store_open(w, wb_core::path_join(dir, "assistant.db")))
+
+  let due_id = jdh_t_must(wb_core::insert_item_full(
+    store, None, "feishu", "oc_fs8_rd", "P0", "action", "", "[P0] 固件签名证书过期", "需今日更新苹果证书",
+    "feishu:chat:oc_fs8_rd", "external_untrusted", "2026-12-25T07:00:00+08:00", "签名证书", "续期证书", "me", "今天 12:00",
+  ))
+  jdh_t_must(wb_core::update_item_status_and_note(
+    store, due_id, None, None, Some("2026-12-25T09:00:00+08:00"), "2026-12-25T07:10:00+08:00",
+  ))
+
+  let future_id = jdh_t_must(wb_core::insert_item_full(
+    store, None, "feishu", "oc_fs8_rd", "P0", "action", "", "下午评审会", "未到期暂缓",
+    "feishu:chat:oc_fs8_rd", "external_untrusted", "2026-12-25T07:00:00+08:00", "", "参会", "me", "",
+  ))
+  jdh_t_must(wb_core::update_item_status_and_note(
+    store, future_id, None, None, Some("2026-12-25T14:00:00+08:00"), "2026-12-25T07:10:00+08:00",
+  ))
+
+  let done_id = jdh_t_must(wb_core::insert_item_full(
+    store, None, "feishu", "oc_fs8_rd", "P0", "action", "", "已关闭事项", "已完成",
+    "feishu:chat:oc_fs8_rd", "external_untrusted", "2026-12-25T07:00:00+08:00", "", "无", "me", "",
+  ))
+  jdh_t_must(wb_core::update_item_status_and_note(
+    store, done_id, Some("done"), None, Some("2026-12-25T08:00:00+08:00"), "2026-12-25T07:10:00+08:00",
+  ))
+
+  let ctx = jdh_t_ctx_at(dir, cfg, store, None, false, false, 2026, 12, 25, 9, 30, 0)
+  assert(jdh_t_must(dispatch_due_snoozed_p0_alerts(w, ctx, true)) == 0, "dry_run sends 0 snooze alerts")
+
+  let sent1 = jdh_t_must(dispatch_due_snoozed_p0_alerts(w, ctx, false))
+  assert(sent1 == 1, "exactly 1 due open snoozed P0 item re-alerted")
+
+  let due_after = jdh_t_some(jdh_t_must(wb_core::get_item_by_id(store, due_id)), "due_after")
+  assert(due_after.snoozed_until == "", "due item snoozed_until cleared after dispatch")
+  let future_after = jdh_t_some(jdh_t_must(wb_core::get_item_by_id(store, future_id)), "future_after")
+  assert(future_after.snoozed_until == "2026-12-25T14:00:00+08:00", "future snoozed item untouched")
+
+  let tok = jdh_t_query_sql_text(
+    store,
+    "SELECT callback_token FROM notifications WHERE dedup_key LIKE 'p0-snooze-" + due_id.to_string() + "-%'",
+  )
+  assert(tok.length() == 32, "32-char hex callback_token persisted in notifications, got: " + tok)
+
+  let sent2 = jdh_t_must(dispatch_due_snoozed_p0_alerts(w, ctx, false))
+  assert(sent2 == 0, "idempotent second snooze dispatch")
+
+  let _ = fs::remove_all(w, dir)
+}
+
+// ---------------------------------------------------------------------------
+// 4. Daily / Weekly / Monthly Rendering, `dry_run`, `force_digest`, Persona & Retention
+// ---------------------------------------------------------------------------
+
+test "jdh daily live map_reduce promise split no_due footer 3000b dm truncation force_digest and dry_run isolation" (w : World) {
+  let dir = jdh_t_dir(w, "daily-render")
+  let (cfg, send_log) = jdh_t_base_config(w, dir, "http://127.0.0.1:9/v1")
+  let store = jdh_t_must(wb_core::store_open(w, wb_core::path_join(dir, "assistant.db")))
+
+  for i in 0..22 {
+    jdh_t_must(wb_core::insert_promise_with_status(
+      store, "i_owe", "todo", "我方交付承诺_" + i.to_string(), "客户A", "me", "2026-12-29", "wechat:50000000011@chatroom",
+    ))
+  }
+  jdh_t_must(wb_core::insert_promise_with_status(
+    store, "they_owe", "doing", "供应商寄出 30*30*10mm 散热样品", "供应商B", "李工", "2026-12-28", "wechat:50000000022@chatroom",
+  ))
+
+  let ts = "2026-12-25T08:40:00+08:00"
+  jdh_t_must(wb_core::insert_events_with_cursor(
+    store,
+    [
+      jdh_t_new_event("feishu_task", "my_tasks", "t_nodue_1", "task", ts, "[NO_DUE] 旧文档整理A", "feishu:task:nd1", "", false),
+      jdh_t_new_event("feishu_task", "my_tasks", "t_nodue_2", "task", ts, "[NO_DUE] 旧文档整理B", "feishu:task:nd2", "", false),
+      jdh_t_new_event("feishu_calendar", "calendar_agenda", "cal_1", "cal", ts, "10:00-11:00 供应链周会", "feishu:calendar:c1", "", false),
+      jdh_t_new_event("feishu_calendar", "calendar_conflicts", "cal_2", "cal", ts, "[CALENDAR_CONFLICT] 14:00 评审会与面试重叠", "feishu:calendar:c2", "", false),
+      jdh_t_new_event("wechat", "50000000011@chatroom", "w_1", "Alice", ts, "请联系 13800138000 确认 30*30*10mm 散热片", "wechat:50000000011@chatroom", "G1_FS8", false),
+    ],
+    None,
+  ))
+
+  let ctx_dry = jdh_t_ctx_at(dir, cfg, store, Some(jdh_t_llm(cfg)), true, false, 2026, 12, 25, 9, 15, 0)
+  let out_dry = jdh_t_must(run_job_digest_and_health(w, ctx_dry))
+  assert(out_dry.status == "dry_run" && out_dry.llm_calls == 0, "dry_run makes 0 LLM calls")
+  assert(!fs_exists(w, send_log), "dry_run must NEVER invoke live lark-cli send")
+  assert(jdh_t_must(wb_core::get_task_schedule(store, "job_digest_and_health")).is_none(), "dry_run must not burn slot")
+  let dry_path = wb_core::path_join(wb_core::path_join(dir, "daily"), "dry_run_2026-12-25.md")
+  let dry_md = jdh_t_read_str(w, dry_path)
+  assert(!dry_md.contains("13800138000"), "phone redacted in dry_run md")
+  assert(dry_md.contains("30×30×10mm"), "dimension asterisk normalized in dry_run md")
+  assert(dry_md.contains("另有 2 条飞书无截止日历史任务"), "no_due footer rendered")
+  assert((jdh_t_must(wb_core::file_mode_bits(dry_path)) & 511) == 384, "dry_run report file mode is 0600")
+
+  let long_entries : Array[json::JsonValue] = []
+  for i in 0..24 {
+    long_entries.push(json::JObj([
+      json::field("title", json::JStr("研发推进事项_" + i.to_string())),
+      json::field("detail", json::JStr(jdh_t_rep("详细进展描述文本", 14) + " 30*30*10mm")),
+      json::field("source_ref", json::JStr("wechat:50000000011@chatroom")),
+    ]))
+  }
+  let t1 = jdh_t_llm_ok("{\"group\":\"G1_FS8\",\"items\":[]}")
+  let r1 = jdh_t_llm_ok(json::stringify(json::JObj([
+    json::field("headline", json::JStr("散热片打样与承诺跟进")),
+    json::field("rd_product", json::JArr(long_entries)),
+  ])))
+  let t2 = jdh_t_llm_ok("{\"group\":\"G1_FS8\",\"items\":[]}")
+  let r2 = jdh_t_llm_ok(json::stringify(json::JObj([
+    json::field("headline", json::JStr("强制刷新晨报版本")),
+    json::field("rd_product", json::JArr([
+      json::JObj([
+        json::field("title", json::JStr("强制重跑条目")),
+        json::field("detail", json::JStr("验证 force_digest 清理当日 slot")),
+        json::field("source_ref", json::JStr("wechat:50000000011@chatroom")),
+      ]),
+    ])),
+  ])))
+
+  jdh_t_with_http_server(w, [t1, r1, t2, r2], fn(port : Int, _reqs : Channel[String]) -> Unit {
+    cfg.llm.base_url = "http://127.0.0.1:" + port.to_string() + "/v1"
+    let llm = jdh_t_llm(cfg)
+
+    let ctx_live = jdh_t_ctx_at(dir, cfg, store, Some(llm), false, false, 2026, 12, 25, 9, 20, 0)
+    let out_live = jdh_t_must(run_job_digest_and_health(w, ctx_live))
+    assert(out_live.status == "ok", "live daily ok")
+
+    let ctx_skip = jdh_t_ctx_at(dir, cfg, store, Some(llm), false, false, 2026, 12, 25, 10, 0, 0)
+    let out_skip = jdh_t_must(run_job_digest_and_health(w, ctx_skip))
+    assert(out_skip.llm_calls == 0 && out_skip.summary.contains("already sent"), "slot dedup skips second daily run")
+
+    let ctx_force = jdh_t_ctx_at(dir, cfg, store, Some(llm), false, true, 2026, 12, 25, 10, 30, 45)
+    let out_force = jdh_t_must(run_job_digest_and_health(w, ctx_force))
+    assert(out_force.status == "ok" && out_force.llm_calls == 2, "force_digest re-runs map+reduce")
+  })
+
+  let live_path = wb_core::path_join(wb_core::path_join(dir, "daily"), "2026-12-25.md")
+  assert((jdh_t_must(wb_core::file_mode_bits(live_path)) & 511) == 384, "live daily report file mode is 0600")
+  let live_md = jdh_t_read_str(w, live_path)
+  assert(live_md.contains("### 我欠别人") && live_md.contains("### 别人欠我"), "both promise directions rendered")
+  assert(live_md.contains("30×30×10mm 散热样品"), "they_owe promise survived >20 i_owe rows")
+  assert(live_md.contains("## 📅 今日日程") && live_md.contains("## ⚠️ 日程冲突"), "authoritative calendar sections rendered")
+
+  let n1 = jdh_t_must(wb_core::list_notifications_filtered(store, Some("digest-2026-12-25"), 1))
+  assert(n1.length() == 1, "digest-2026-12-25 notification recorded")
+  assert(n1[0].body_summary.length() <= 3000, "DM body_summary <= 3000 bytes: " + n1[0].body_summary.length().to_string())
+  assert(wb_core::llm_is_valid_utf8(n1[0].body_summary), "DM truncation UTF-8 clean")
+  assert(n1[0].body_summary.contains("系统健康:"), "mandatory health footer preserved after truncation")
+
+  let nf = jdh_t_must(wb_core::list_notifications_filtered(store, Some("digest-2026-12-25-103045"), 1))
+  assert(nf.length() == 1 && nf[0].status == "sent", "force_digest timestamped notification sent")
+
+  let _ = fs::remove_all(w, dir)
+}
+
+test "jdh sunday weekly review persona synthesis and month_end monthly draft with slot dedup" (w : World) {
+  let dir = jdh_t_dir(w, "weekly-monthly")
+  let (cfg, _) = jdh_t_base_config(w, dir, "http://127.0.0.1:9/v1")
+  cfg.persona.enabled = true
+  let store = jdh_t_must(wb_core::store_open(w, wb_core::path_join(dir, "assistant.db")))
+
+  jdh_t_must(wb_core::set_kv(store, "weekly_seen_chats", "{\"oc_old\":\"旧项目群\"}"))
+  let cur_cursor = wb_core::CursorRow::{
+    source_key: "collect_feishu",
+    latest_event_at: "",
+    source_updated_at: "",
+    last_ok_fetched_at: "",
+    last_ok_cursor: "",
+    processed_cursor: "",
+    writeback_status: "",
+    last_err: "",
+    consecutive_fails: 0L,
+    meta_json: "{\"seen_chat_names\":{\"oc_new\":\"新项目群\"}}",
+  }
+  jdh_t_must(wb_core::insert_events_with_cursor(
+    store,
+    [
+      jdh_t_new_event("feishu_task", "my_tasks", "wt1", "task", "2026-12-27T12:00:00+08:00", "[TASK_OVERDUE] 补齐认证测试", "feishu:task:wt1", "", false),
+      jdh_t_new_event("local_git", "workbench", "wg1", "git", "2026-12-27T13:00:00+08:00", "[PROJECTS_DOC_STALE] 10 commits ahead", "git:workbench", "", false),
+      jdh_t_new_event("wechat", "50000000022@chatroom", "ws1", "Vendor", "2026-12-27T14:00:00+08:00", "下批连接器备货 5k", "wechat:50000000022@chatroom", "G2_supply", false),
+    ],
+    Some(cur_cursor),
+  ))
+  jdh_t_must(wb_core::insert_promise_with_status(
+    store, "they_owe", "todo", "年底前交齐连接器测试报告", "连接器厂", "采购", "2026-12-20", "wechat:50000000022@chatroom",
+  ))
+  jdh_t_must(wb_core::upsert_recurring_issue_with_ref(
+    store, "G2_supply", "VendorX", "连接器公差偏紧", "改用 V2 治具", "wechat:50000000022@chatroom", "2026-12-27T14:00:00+08:00",
+  ))
+
+  let ep_now = wb_core::now_rfc3339_local(w)
+  for i in 0..3 {
+    jdh_t_must(wb_core::insert_behavior_episode(
+      store,
+      wb_core::NewBehaviorEpisode::{
+        item_id: None,
+        channel: "wechat",
+        chat_id: "50000000022@chatroom",
+        audience_bucket: "supplier",
+        topic_bucket: "delivery",
+        context_summary: "供应商交期确认_" + i.to_string(),
+        ai_draft: "好的收到",
+        user_action: "reply",
+        user_reply: "请直接给出到货日期和批次号",
+        delegate_to: "",
+        outcome: "resolved",
+        edit_distance_ratio: 0.5,
+        provenance: "user_direct",
+        source_ref: "wechat:50000000022@chatroom",
+        dedup_key: "ep-sup-" + i.to_string(),
+        created_at: ep_now,
+        updated_at: ep_now,
+      },
+    ))
+  }
+
+  jdh_t_must(wb_core::upsert_task_schedule(
+    store,
+    wb_core::TaskScheduleRow::{
+      task_id: "job_digest_and_health",
+      last_run_at: "2026-12-27T09:05:00+08:00",
+      last_status: "ok",
+      last_slot_key: "daily:2026-12-27",
+      updated_at: "2026-12-27T09:05:00+08:00",
+    },
+  ))
+
+  let weekly_syn = jdh_t_llm_ok(json::stringify(json::JObj([
+    json::field("headline", json::JStr("W52 供应链与任务复盘")),
+    json::field("key_highlights", json::JArr([json::JStr("监控到群聊变更与文档滞后")])),
+  ])))
+  let persona_syn = jdh_t_llm_ok(json::stringify(json::JObj([
+    json::field("rules", json::JArr([
+      json::JObj([
+        json::field("category", json::JStr("style")),
+        json::field("rule_text", json::JStr("对供应商必须要求明确到货日期与批次号")),
+      ]),
+    ])),
+  ])))
+  let monthly_syn = jdh_t_llm_ok(json::stringify(json::JObj([
+    json::field("headline", json::JStr("2026-12 月度运营例会总览")),
+    json::field("next_actions", json::JArr([json::JStr("闭环连接器治具切换")])),
+  ])))
+
+  jdh_t_with_http_server(w, [weekly_syn, persona_syn, monthly_syn], fn(port : Int, _reqs : Channel[String]) -> Unit {
+    cfg.llm.base_url = "http://127.0.0.1:" + port.to_string() + "/v1"
+    let llm = jdh_t_llm(cfg)
+
+    let ctx_w = jdh_t_ctx_at(dir, cfg, store, Some(llm), false, false, 2026, 12, 27, 21, 5, 0)
+    let out_w = jdh_t_must(run_job_digest_and_health(w, ctx_w))
+    assert(out_w.status == "ok", "weekly status ok")
+    assert(out_w.summary.contains("weekly/2026-W52.md") && out_w.summary.contains("persona weekly synthesis"), "weekly summary: " + out_w.summary)
+
+    let sched_w = jdh_t_some(jdh_t_must(wb_core::get_task_schedule(store, "job_digest_and_health")), "sched_w")
+    assert(sched_w.last_slot_key.contains("weekly:2026-W52"), "weekly slot recorded")
+    jdh_t_must(wb_core::upsert_task_schedule(
+      store,
+      wb_core::TaskScheduleRow::{
+        task_id: "job_digest_and_health",
+        last_run_at: "2026-12-30T09:05:00+08:00",
+        last_status: "ok",
+        last_slot_key: "daily:2026-12-30|weekly:2026-W52",
+        updated_at: "2026-12-30T09:05:00+08:00",
+      },
+    ))
+    let ctx_m1 = jdh_t_ctx_at(dir, cfg, store, Some(llm), false, false, 2026, 12, 30, 10, 0, 0)
+    let out_m1 = jdh_t_must(run_job_digest_and_health(w, ctx_m1))
+    assert(out_m1.status == "ok" && out_m1.summary.contains("monthly/2026-12.md"), "monthly draft generated on Dec 30")
+
+    let sched_m = jdh_t_some(jdh_t_must(wb_core::get_task_schedule(store, "job_digest_and_health")), "sched_m")
+    assert(sched_m.last_slot_key.contains("monthly:2026-12"), "monthly slot recorded: " + sched_m.last_slot_key)
+    jdh_t_must(wb_core::upsert_task_schedule(
+      store,
+      wb_core::TaskScheduleRow::{
+        task_id: "job_digest_and_health",
+        last_run_at: "2026-12-31T09:05:00+08:00",
+        last_status: "ok",
+        last_slot_key: "daily:2026-12-31|" + sched_m.last_slot_key,
+        updated_at: "2026-12-31T09:05:00+08:00",
+      },
+    ))
+    let ctx_m2 = jdh_t_ctx_at(dir, cfg, store, Some(llm), false, false, 2026, 12, 31, 10, 0, 0)
+    let out_m2 = jdh_t_must(run_job_digest_and_health(w, ctx_m2))
+    assert(out_m2.llm_calls == 0 && !out_m2.summary.contains("monthly/"), "monthly slot dedup prevents re-fire on Dec 31")
+  })
+
+  let w_path = wb_core::path_join(wb_core::path_join(dir, "weekly"), "2026-W52.md")
+  let m_path = wb_core::path_join(wb_core::path_join(dir, "monthly"), "2026-12.md")
+  assert((jdh_t_must(wb_core::file_mode_bits(w_path)) & 511) == 384, "weekly 0600")
+  assert((jdh_t_must(wb_core::file_mode_bits(m_path)) & 511) == 384, "monthly 0600")
+  let w_md = jdh_t_read_str(w, w_path)
+  let m_md = jdh_t_read_str(w, m_path)
+  assert(w_md.contains("## AI 综合摘要") && w_md.contains("New chat: oc_new (新项目群)") && w_md.contains("Removed chat: oc_old (旧项目群)"), "weekly chat diff + synthesis")
+  assert(w_md.contains("[PROJECTS_DOC_STALE]") && w_md.contains("[OVERDUE|they_owe]") && w_md.contains("## 行为分身学习指标"), "weekly sections complete")
+  assert(
+    m_md.contains("## 1. 月度进度") &&
+    m_md.contains("## 2. 系统工具") &&
+    m_md.contains("## 3. 重点订单备货") &&
+    m_md.contains("## 4. 下月排期与费用") &&
+    m_md.contains("## 5. 复发问题与待确认项"),
+    "monthly all 5 mandatory sections present",
+  )
+  let rules = jdh_t_must(wb_core::list_persona_rules(store, None, Some("supplier"), 10))
+  assert(rules.length() == 1, "weekly persona rule synthesized")
+
+  let _ = fs::remove_all(w, dir)
+}
+
+test "jdh daily retention prunes old events rotates backups keeps symlinks and dirs" (w : World) {
+  let dir = jdh_t_dir(w, "retention")
+  let store = jdh_t_must(wb_core::store_open(w, wb_core::path_join(dir, "assistant.db")))
+
+  jdh_t_must(wb_core::insert_events_with_cursor(
+    store,
+    [
+      jdh_t_new_event("wechat", "c1", "old_1", "A", "2020-01-01T00:00:00+08:00", "ancient event", "wechat:c1", "", false),
+      jdh_t_new_event("wechat", "c1", "new_1", "A", wb_core::now_rfc3339_local(w), "fresh event", "wechat:c1", "", false),
+    ],
+    None,
+  ))
+  jdh_t_must(wb_core::record_run(
+    store,
+    wb_core::NewRun::{
+      task_id: "job_digest_and_health",
+      started_at: "2026-12-24T09:00:00+08:00",
+      finished_at: "2026-12-24T09:01:00+08:00",
+      duration_ms: 1000L,
+      exit_code: 0,
+      status: "ok",
+      coverage_range: "",
+      fetched_count: 1L,
+      inserted_count: 1L,
+      skipped_count: 0L,
+      redacted_count: 0L,
+      llm_calls: 1L,
+      est_tokens: 42L,
+      error_summary: "",
+    },
+  ))
+
+  let backups_dir = wb_core::path_join(dir, "backups")
+  let _ = fs::create_dir_all(w, backups_dir)
+  let now_ms = clock_now_ms(w)
+  for i in 0..9 {
+    let p = wb_core::path_join(backups_dir, "assistant_0" + i.to_string() + ".db")
+    jdh_t_write_str(w, p, "db-" + i.to_string())
+    let ts_ms = now_ms - (9 - i).to_int64() * 60000L
+    let _ = fs::set_times(w, p, ts_ms, ts_ms)
+  }
+
+  let logs_dir = wb_core::path_join(dir, "logs")
+  let _ = fs::create_dir_all(w, logs_dir)
+  let old_ms = now_ms - 20L * 86400L * 1000L
+  let old_log = wb_core::path_join(logs_dir, "old.log")
+  jdh_t_write_str(w, old_log, "old")
+  let _ = fs::set_times(w, old_log, old_ms, old_ms)
+
+  let fresh_log = wb_core::path_join(logs_dir, "fresh.log")
+  jdh_t_write_str(w, fresh_log, "fresh")
+
+  let keep_target = wb_core::path_join(dir, "outside_keep.txt")
+  jdh_t_write_str(w, keep_target, "keep")
+  let sym_log = wb_core::path_join(logs_dir, "symlink.log")
+  let _ = fs::symlink(w, keep_target, sym_log)
+  let _ = fs::set_times_nofollow(w, sym_log, old_ms, old_ms)
+
+  let sub_dir = wb_core::path_join(logs_dir, "archive_subdir")
+  let _ = fs::create_dir_all(w, sub_dir)
+  let _ = fs::set_times(w, sub_dir, old_ms, old_ms)
+
+  let note1 = jdh_run_daily_retention_and_rotation(w, dir, store, "2026-12-25")
+  let note1_str = jdh_t_some(note1, "retention ran on first invocation")
+  assert(
+    note1_str == "retention: pruned 1 event(s), 2 backup(s), 1 log(s)",
+    "exact retention counts: " + note1_str,
+  )
+  assert(!fs_exists(w, wb_core::path_join(backups_dir, "assistant_00.db")), "oldest backup 00 removed")
+  assert(!fs_exists(w, wb_core::path_join(backups_dir, "assistant_01.db")), "oldest backup 01 removed")
+  assert(fs_exists(w, wb_core::path_join(backups_dir, "assistant_02.db")), "7th newest backup 02 kept")
+  assert(!fs_exists(w, old_log), "old regular log deleted")
+  assert(fs_exists(w, fresh_log), "fresh log kept")
+  let sym_exists = match fs::try_lstat(w, sym_log) {
+    Ok(Some(_)) => true
+    _ => false
+  }
+  assert(sym_exists, "symlink in logs preserved")
+  assert(fs_exists(w, sub_dir), "subdir in logs preserved")
+
+  assert(jdh_run_daily_retention_and_rotation(w, dir, store, "2026-12-25").is_none(), "same-day retention idempotent")
+
+  let _ = fs::remove_all(w, dir)
+}
+
+test "jdh persona reply drafts cold_start and r19 g5 draft exclusion" (w : World) {
+  let dir = jdh_t_dir(w, "persona-drafts")
+  let (cfg, _) = jdh_t_base_config(w, dir, "http://127.0.0.1:9/v1")
+  cfg.persona.enabled = true
+  cfg.persona.self_aliases = ["Alex"]
+  let store = jdh_t_must(wb_core::store_open(w, wb_core::path_join(dir, "assistant.db")))
+  jdh_t_write_str(
+    w,
+    wb_core::path_join(dir, "entities.json"),
+    "{\"chat_names\":{\"50000000022@chatroom\":\"模具供应商群\"}}",
+  )
+
+  // Verify `jdh_item_needs_user_reply` owner routing: colleague-owned item skipped, self/unassigned/P0 accepted.
+  let colleague_item = wb_core::ItemRow::{
+    id: 1L, event_id: None, channel: "wechat", chat_id: "50000000022@chatroom", priority: "P1", kind: "action",
+    relation: "", title: "核对交期", summary: "跟进", source_ref: "wechat:50000000022@chatroom",
+    provenance: "external_untrusted", status: "open", occurred_at: "2026-12-25T08:00:00+08:00",
+    created_at: "2026-12-25T08:00:00+08:00", updated_at: "2026-12-25T08:00:00+08:00",
+    entity: "", action_needed: "回复交期", owner: "张工", due: "", resolution_note: "", snoozed_until: "",
+  }
+  let self_item = wb_core::ItemRow::{
+    id: 2L, event_id: None, channel: "wechat", chat_id: "50000000022@chatroom", priority: "P1", kind: "action",
+    relation: "", title: "确认付款节点", summary: "需我拍板", source_ref: "wechat:50000000022@chatroom",
+    provenance: "external_untrusted", status: "open", occurred_at: "2026-12-25T08:00:00+08:00",
+    created_at: "2026-12-25T08:00:00+08:00", updated_at: "2026-12-25T08:00:00+08:00",
+    entity: "", action_needed: "回复供应商", owner: "Alex/张工", due: "", resolution_note: "", snoozed_until: "",
+  }
+  assert(!jdh_item_needs_user_reply(colleague_item, "supplier", ["Alex"]), "colleague-owned item does not draft for user")
+  assert(jdh_item_needs_user_reply(self_item, "supplier", ["Alex"]), "multi-owner containing self alias drafts for user")
+
+  // Seed 15 episodes in `supplier` bucket (triggers non-Sunday 15-episode cold start!),
+  // 1 fresh supplier event + open P1 item, and 1 G5 open P0 item (must NEVER draft!).
+  let ep_ts = wb_core::now_rfc3339_local(w)
+  for i in 0..15 {
+    jdh_t_must(wb_core::insert_behavior_episode(
+      store,
+      wb_core::NewBehaviorEpisode::{
+        item_id: None, channel: "wechat", chat_id: "50000000022@chatroom", audience_bucket: "supplier",
+        topic_bucket: "quote", context_summary: "供应商询价_" + i.to_string(), ai_draft: "",
+        user_action: "reply", user_reply: "请发正式含税报价单并标注交期", delegate_to: "",
+        outcome: "resolved", edit_distance_ratio: 0.0, provenance: "user_direct",
+        source_ref: "wechat:50000000022@chatroom", dedup_key: "cs-ep-" + i.to_string(),
+        created_at: ep_ts, updated_at: ep_ts,
+      },
+    ))
+  }
+
+  let ev_ts = "2026-12-25T08:15:00+08:00"
+  jdh_t_must(wb_core::insert_events_with_cursor(
+    store,
+    [
+      jdh_t_new_event("wechat", "50000000022@chatroom", "sup_ev1", "供应商刘总", ev_ts, "请问新模具打样排期能否今天确认？", "wechat:50000000022@chatroom", "G2_supply", false),
+    ],
+    None,
+  ))
+  let sup_item_id = jdh_t_must(wb_core::insert_item_full(
+    store, None, "wechat", "50000000022@chatroom", "P1", "action", "", "新模具打样排期确认", "供应商询问今天能否确认打样排期",
+    "wechat:50000000022@chatroom", "external_untrusted", ev_ts, "新模具", "回复排期", "Alex", "",
+  ))
+  let g5_draft_item_id = jdh_t_must(wb_core::insert_item_full(
+    store, None, "wechat", "50000000099@chatroom", "P0", "action", "g5_invoice", "G5_DRAFT_FORBIDDEN", "发票确认",
+    "wechat:50000000099@chatroom", "external_untrusted", ev_ts, "发票", "回复财务", "Alex", "",
+  ))
+
+  let cold_start_resp = jdh_t_llm_ok(json::stringify(json::JObj([
+    json::field("rules", json::JArr([
+      json::JObj([
+        json::field("category", json::JStr("decision")),
+        json::field("rule_text", json::JStr("供应商排期确认前须锁定含税报价单")),
+      ]),
+    ])),
+  ])))
+  let draft_resp = jdh_t_llm_ok(json::stringify(json::JObj([
+    json::field("should_reply", json::JBool(true)),
+    json::field("draft", json::JStr("刘总好，今天下班前确认排期，请同步发下正式报价单。")),
+  ])))
+
+  // Run at 08:20 on Friday (not daily_due, not weekly_due; routine event won't fire P0 radar) -> triggers cold-start + reply draft!
+  jdh_t_with_http_server(w, [cold_start_resp, draft_resp], fn(port : Int, _reqs : Channel[String]) -> Unit {
+    cfg.llm.base_url = "http://127.0.0.1:" + port.to_string() + "/v1"
+    let ctx = jdh_t_ctx_at(dir, cfg, store, Some(jdh_t_llm(cfg)), false, false, 2026, 12, 25, 8, 20, 0)
+    let out = jdh_t_must(run_job_digest_and_health(w, ctx))
+    assert(out.status == "ok", "cold-start + reply draft run ok")
+    assert(out.summary.contains("persona cold-start synthesis: 1 rule(s) upserted"), "cold-start triggered: " + out.summary)
+    assert(out.summary.contains("sent 1 persona reply draft card(s)"), "reply draft sent: " + out.summary)
+  })
+
+  assert(jdh_t_must(wb_core::get_kv(store, "persona_cold_start_done")).is_some(), "cold_start_done KV latched")
+  assert(
+    jdh_t_must(wb_core::list_notifications_filtered(store, Some("reply-draft-item-" + sup_item_id.to_string()), 1)).length() == 1,
+    "supplier item draft card sent",
+  )
+  assert(
+    jdh_t_must(wb_core::list_notifications_filtered(store, Some("reply-draft-item-" + g5_draft_item_id.to_string()), 1)).length() == 0,
+    "R19: G5 item NEVER receives persona reply draft",
+  )
+
+  let _ = fs::remove_all(w, dir)
+}

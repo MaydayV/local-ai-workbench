@@ -1,0 +1,158 @@
+///| Shared helpers for the notify tests (temp dirs, fake lark-cli scripts, unwrap).
+
+import "fs"
+import "os"
+
+pub fn ntf_ok[T](r : Result[T, CoreError]) -> T {
+  match r {
+    Ok(v) => v
+    Err(e) => panic(core_error_message(e))
+  }
+}
+
+pub fn ntf_tmpdir(w : World, tag : String) -> String {
+  let dir = "/tmp/wb-ntf-" + tag + "-" + os::pid(w).to_string() + "-" + clock_now_ms(w).to_string()
+  match fs::create_dir_all(w, dir) {
+    Ok(_) => dir
+    Err(e) => panic(e.message)
+  }
+}
+
+pub fn ntf_write_file(w : World, path : String, text : String, mode : Int) -> Unit {
+  match fs::write_file(w, path, text.to_bytes()) {
+    Ok(_) => ()
+    Err(e) => panic(e.message)
+  }
+  match fs::set_permissions(w, path, mode) {
+    Ok(_) => ()
+    Err(e) => panic(e.message)
+  }
+}
+
+pub fn ntf_read(w : World, path : String) -> String {
+  match fs::read_to_string(w, path) {
+    Ok(s) => s
+    Err(e) => panic(e.message)
+  }
+}
+
+pub fn ntf_names(w : World, dir : String) -> Array[String] {
+  let out : Array[String] = []
+  match fs::read_dir(w, dir) {
+    Ok(entries) => {
+      for e in entries {
+        out.push(e.name)
+      }
+    }
+    Err(_) => ()
+  }
+  out
+}
+
+/// Strict fake `lark-cli`: validates `im +messages-send` flags like the real contract, appends
+/// `idem|msg_type|user_id|content` to `log_path`, then runs `tail` (shell).
+pub fn ntf_fake_lark(w : World, dir : String, name : String, log_path : String, tail : String) -> String {
+  let path = dir + "/" + name
+  let script = "#!/bin/sh\n" +
+  "[ \"$1\" = im ] && [ \"$2\" = +messages-send ] || { echo \"unexpected subcommand: $*\" >&2; exit 2; }\n" +
+  "shift 2\n" +
+  "as=; uid=; mt=; content=; idem=; hasjson=0\n" +
+  "while [ $# -gt 0 ]; do\n" +
+  "  case \"$1\" in\n" +
+  "    --as) as=\"$2\"; shift 2;;\n" +
+  "    --user-id) uid=\"$2\"; shift 2;;\n" +
+  "    --msg-type) mt=\"$2\"; shift 2;;\n" +
+  "    --content) content=\"$2\"; shift 2;;\n" +
+  "    --idempotency-key) idem=\"$2\"; shift 2;;\n" +
+  "    --json) hasjson=1; shift;;\n" +
+  "    *) echo \"unexpected flag: $1\" >&2; exit 2;;\n" +
+  "  esac\n" +
+  "done\n" +
+  "[ \"$as\" = bot ] && [ -n \"$uid\" ] && [ -n \"$idem\" ] && [ \"$hasjson\" = 1 ] && [ -n \"$mt\" ] || { echo missing flags >&2; exit 2; }\n" +
+  "[ ${#idem} -le 50 ] || { echo idem too long >&2; exit 2; }\n" +
+  "printf '%s|%s|%s|%s\\n' \"$idem\" \"$mt\" \"$uid\" \"$content\" >> \"" + log_path + "\"\n" +
+  tail + "\n"
+  ntf_write_file(w, path, script, 493)
+  path
+}
+
+pub let NTF_OK_TAIL : String = "printf '{\"ok\":true,\"data\":{\"message_id\":\"om_live_ok\"}}\\n'"
+
+pub fn ntf_test_settings(lark_bin : String) -> NotifySettings {
+  NotifySettings::{
+    ..notify_settings_default(),
+    lark_cli_bin: lark_bin,
+    user_open_id: "ou_demo_001",
+    notify_window: "09:00-23:00",
+    flood_threshold_msgs: 50,
+    flood_threshold_hours: 6,
+  }
+}
+
+pub fn ntf_t(day : Int, hour : Int, minute : Int) -> NotifyTime {
+  ntf_ok(notify_time_from_civil(2026, 12, day, hour, minute, 0, 28800))
+}
+
+pub fn ntf_req(key : String) -> NotifyRequest {
+  NotifyRequest::{
+    dedup_key: key,
+    channel: "feishu",
+    priority: "P1",
+    title: "Title " + key,
+    body_summary: "Body " + key,
+    is_hard_p0: false,
+    dry_run: false,
+  }
+}
+
+pub fn ntf_count_lines(s : String) -> Int {
+  let mut n = 0
+  for l in s.split("\n") {
+    if l.length() > 0 {
+      n += 1
+    }
+  }
+  n
+}
+
+pub struct NtfEnv {
+  pub dir : String
+  pub home : String
+  pub log : String
+  pub mode_file : String
+  pub settings : NotifySettings
+}
+
+/// Temp env with a mode-switchable fake lark-cli (`ok` | `fail` | `uncertain` | `slow`).
+pub fn ntf_env(w : World, tag : String) -> NtfEnv {
+  let dir = ntf_tmpdir(w, tag)
+  let home = dir + "/home"
+  let log = dir + "/calls.log"
+  let mode_file = dir + "/mode"
+  ntf_write_file(w, mode_file, "ok", 420)
+  let tail = "mode=$(cat \"" + mode_file + "\")\n" +
+  "case \"$mode\" in\n" +
+  "  ok) printf '{\"ok\":true,\"data\":{\"message_id\":\"om_live_ok\"}}\\n';;\n" +
+  "  fail) echo denied >&2; exit 1;;\n" +
+  "  uncertain) echo oops;;\n" +
+  "  slow) sleep 5;;\n" +
+  "esac"
+  let bin = ntf_fake_lark(w, dir, "mock-lark", log, tail)
+  NtfEnv::{ dir: dir, home: home, log: log, mode_file: mode_file, settings: ntf_test_settings(bin) }
+}
+
+pub fn ntf_set_mode(w : World, env : NtfEnv, mode : String) -> Unit {
+  ntf_write_file(w, env.mode_file, mode, 420)
+}
+
+pub fn ntf_calls(w : World, env : NtfEnv) -> Int {
+  if fs_exists(w, env.log) {
+    ntf_count_lines(ntf_read(w, env.log))
+  } else {
+    0
+  }
+}
+
+pub fn ntf_cleanup(w : World, env : NtfEnv) -> Unit {
+  let _ = fs::remove_all(w, env.dir)
+}

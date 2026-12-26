@@ -1,0 +1,680 @@
+///| M5 Persona Learner & Behavior Episode Engine (port of tasks/src/persona_learner.rs, lines 1-2010).
+///| This file holds the shared constants, public report/outcome types and the Unicode/JSON/time
+///| helpers; the entity matchers, text cleaning and passive pairing live in `persona_learner_a_*.pion`.
+///| Every item is `pub` because `persona_learner_b_*.pion` and `collect_wechat*.pion` call into it.
+///|
+///| Rust `usize` maps to `Int`, `i64` to `Int64`. Rust `HashSet<String>` maps to `Map[String, Bool]`
+///| (`m.contains(k)`), `Option<&'static str>` buckets map to `Option[String]`.
+///|
+///| DIFF: Rust `str::trim` / `char::is_whitespace` use Unicode White_Space; Pion `String::trim()` is ASCII
+///| only, so `pla_trim*` / `pla_ws_len_at` re-implement the Unicode behaviour. `char::is_alphabetic` is
+///| approximated by `pla_is_alphabetic_cp` (ASCII, Latin, Greek, Cyrillic, CJK, kana, hangul ranges).
+
+import "json"
+import "time"
+import "wb_core"
+
+pub let MAX_ENTITIES_JSON_BYTES : Int64 = 2097152L
+pub let MAX_EDIT_DISTANCE_CHARS : Int = 2000
+pub let MAX_CONTEXT_SUMMARY_CHARS : Int = 400
+pub let MAX_CARD_DRAFT_CHARS : Int = 800
+pub let MAX_SYNTHESIS_RULES_PER_BUCKET : Int = 3
+pub let PASSIVE_DEFAULT_LOOKBACK_HOURS : Int64 = 2L
+pub let PASSIVE_MAIL_LOOKBACK_HOURS : Int64 = 48L
+pub let PASSIVE_BURST_MAX_GAP_SECS : Int64 = 180L
+pub let PASSIVE_SESSION_MAX_GAP_SECS : Int64 = 600L
+pub let PASSIVE_SESSION_MAX_SPAN_SECS : Int64 = 1800L
+pub let MAX_PASSIVE_TIMELINE_EVENTS : Int = 500
+pub let MAX_PASSIVE_CONTEXT_MESSAGES : Int = 3
+pub let MAX_ROLE_CONTEXT_CONTACTS : Int = 20
+pub let MAX_ROLE_CONTEXT_EXCLUDED_SCOPES : Int = 15
+pub let MAX_ROLE_FIELD_CHARS : Int = 100
+pub let MAX_ROLE_CONTEXT_TOTAL_CHARS : Int = 2000
+pub let MAX_TOPIC_KEYWORDS : Int = 5
+pub let MAX_TOPIC_BACKFILL_HITS : Int = 6
+pub let MAX_DRAFT_CHAT_EVENTS : Int = 12
+pub let PERSONA_CROSS_BUCKET_FALLBACK_THRESHOLD : Int = 4
+
+pub let ATTACHMENT_EXTENSIONS : ImmArray[String] = [
+  ".pdf", ".xlsx", ".xls", ".docx", ".doc", ".pptx", ".ppt", ".zip", ".rar", ".7z", ".png",
+  ".jpg", ".jpeg", ".webp", ".gif", ".mp4", ".mov", ".csv", ".bin", ".apk", ".dmg",
+].to_imm()
+
+pub let XML_ATTACHMENT_TAGS : ImmArray[String] = [
+  "file", "image", "img", "audio", "video", "media", "p", "br", "div", "span", "b", "strong",
+  "em",
+].to_imm()
+
+// Ordered longest-first so compound connectors split before single-char particles.
+pub let TOPIC_CJK_SPLITTERS : ImmArray[String] = [
+  "确认", "跟进", "处理", "安排", "事项", "问题", "时间", "计划", "需要", "推进", "更新", "反馈",
+  "沟通", "提醒", "同步", "检查", "回复", "待办", "关于", "以及", "是否", "已经", "及时", "尽快",
+  "提前", "及", "与", "和", "的", "并",
+].to_imm()
+
+pub let PRIVATE_KEYWORDS : ImmArray[String] = [
+  "家人", "family", "亲友", "娱乐", "八卦", "私人", "private", "personal",
+].to_imm()
+
+pub struct PersonaPairingReport {
+  pub mut self_events_scanned : Int
+  pub mut episodes_inserted : Int
+  pub mut items_auto_closed : Int
+}
+
+pub fn persona_pairing_report_default() -> PersonaPairingReport {
+  PersonaPairingReport::{ self_events_scanned: 0, episodes_inserted: 0, items_auto_closed: 0 }
+}
+
+pub struct PersonaSynthesisReport {
+  pub mut rules_upserted : Int
+  pub mut candidate_rule_ids_to_notify : Array[Int64]
+  pub mut succeeded_buckets : Int
+  pub mut llm_calls : Int
+  pub mut est_tokens : Int
+}
+
+pub fn persona_synthesis_report_default() -> PersonaSynthesisReport {
+  PersonaSynthesisReport::{
+    rules_upserted: 0,
+    candidate_rule_ids_to_notify: [],
+    succeeded_buckets: 0,
+    llm_calls: 0,
+    est_tokens: 0,
+  }
+}
+
+pub fn default_true_bool() -> Bool {
+  true
+}
+
+pub struct ReplyDraftCardContext {
+  pub mut source_label : String
+  pub mut quote_snippet : String
+}
+
+pub fn reply_draft_card_context_default() -> ReplyDraftCardContext {
+  ReplyDraftCardContext::{ source_label: "", quote_snippet: "" }
+}
+
+#derive(Eq)
+pub enum ReplyDraftOutcome {
+  /// `Drafted { draft, calls, est_tokens }`
+  Drafted(String, Int, Int)
+  /// `Skipped { reason, calls, est_tokens }`
+  Skipped(String, Int, Int)
+  Unavailable
+}
+
+/// serde `#[derive(Deserialize)]` target: `need_reply` defaults to `true`, the rest to `""`.
+pub struct DraftReplyOutput {
+  pub mut need_reply : Bool
+  pub mut reason : String
+  pub mut draft : String
+}
+
+pub fn draft_reply_output_default() -> DraftReplyOutput {
+  DraftReplyOutput::{ need_reply: default_true_bool(), reason: "", draft: "" }
+}
+
+pub struct ReplyStyleStats {
+  pub count : Int
+  pub median_chars : Int
+  pub avg_chars : Int
+  pub min_chars : Int
+  pub max_chars : Int
+}
+
+pub struct SynthesisCandidateRule {
+  pub mut category : String
+  pub mut rule_text : String
+  pub mut source_note : String
+}
+
+pub fn synthesis_candidate_rule_default() -> SynthesisCandidateRule {
+  SynthesisCandidateRule::{ category: "", rule_text: "", source_note: "" }
+}
+
+pub struct SynthesisOutput {
+  pub mut rules : Array[SynthesisCandidateRule]
+}
+
+pub fn synthesis_output_default() -> SynthesisOutput {
+  SynthesisOutput::{ rules: [] }
+}
+
+// ---------------------------------------------------------------------------
+// serde-equivalent decoding of the three LLM output structs. serde semantics: the value must be a
+// JSON object (else error); a missing key takes its default; a key of the wrong type is an error;
+// unknown keys are ignored; for duplicate keys the last one wins.
+// ---------------------------------------------------------------------------
+
+fn pla_serde_string(v : json::JsonValue, key : String) -> Result[Option[String], String] {
+  match pla_get(v, key) {
+    None => Ok(None)
+    Some(json::JStr(s)) => Ok(Some(s))
+    Some(_) => Err("invalid type for field `" + key + "`: expected a string")
+  }
+}
+
+pub fn draft_reply_output_from_json(v : json::JsonValue) -> Result[DraftReplyOutput, String] {
+  match v {
+    json::JObj(_) => ()
+    _ => return Err("invalid type: expected struct DraftReplyOutput")
+  }
+  let out = draft_reply_output_default()
+  match pla_get(v, "need_reply") {
+    None => ()
+    Some(json::JBool(b)) => out.need_reply = b
+    Some(_) => return Err("invalid type for field `need_reply`: expected a boolean")
+  }
+  if pla_serde_string(v, "reason")? is Some(s) {
+    out.reason = s
+  }
+  if pla_serde_string(v, "draft")? is Some(s) {
+    out.draft = s
+  }
+  Ok(out)
+}
+
+pub fn synthesis_candidate_rule_from_json(v : json::JsonValue) -> Result[SynthesisCandidateRule, String] {
+  match v {
+    json::JObj(_) => ()
+    _ => return Err("invalid type: expected struct SynthesisCandidateRule")
+  }
+  let out = synthesis_candidate_rule_default()
+  if pla_serde_string(v, "category")? is Some(s) {
+    out.category = s
+  }
+  if pla_serde_string(v, "rule_text")? is Some(s) {
+    out.rule_text = s
+  }
+  if pla_serde_string(v, "source_note")? is Some(s) {
+    out.source_note = s
+  }
+  Ok(out)
+}
+
+pub fn synthesis_output_from_json(v : json::JsonValue) -> Result[SynthesisOutput, String] {
+  match v {
+    json::JObj(_) => ()
+    _ => return Err("invalid type: expected struct SynthesisOutput")
+  }
+  let out = synthesis_output_default()
+  match pla_get(v, "rules") {
+    None => ()
+    Some(json::JArr(items)) => {
+      for it in items {
+        out.rules.push(synthesis_candidate_rule_from_json(it)?)
+      }
+    }
+    Some(_) => return Err("invalid type for field `rules`: expected a sequence")
+  }
+  Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// UTF-8 / Unicode helpers
+// ---------------------------------------------------------------------------
+
+/// Rust `str::chars()` as Unicode scalar values.
+pub fn pla_codepoints(s : String) -> Array[Int] {
+  let out : Array[Int] = []
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    let b = s[i]
+    if b < 128 {
+      out.push(b)
+      i += 1
+    } else if b >= 240 && i + 3 < n {
+      out.push(((b & 7) << 18) | ((s[i + 1] & 63) << 12) | ((s[i + 2] & 63) << 6) | (s[i + 3] & 63))
+      i += 4
+    } else if b >= 224 && b < 240 && i + 2 < n {
+      out.push(((b & 15) << 12) | ((s[i + 1] & 63) << 6) | (s[i + 2] & 63))
+      i += 3
+    } else if b >= 192 && b < 224 && i + 1 < n {
+      out.push(((b & 31) << 6) | (s[i + 1] & 63))
+      i += 2
+    } else {
+      out.push(b)
+      i += 1
+    }
+  }
+  out
+}
+
+pub fn pla_cps_to_string(cps : Array[Int], start : Int, end : Int) -> String {
+  let sb = StringBuilder()
+  for i in start..end {
+    let c = cps[i]
+    if c < 128 {
+      sb.write_byte(c.to_byte())
+    } else if c < 2048 {
+      sb.write_byte((192 | (c >> 6)).to_byte())
+      sb.write_byte((128 | (c & 63)).to_byte())
+    } else if c < 65536 {
+      sb.write_byte((224 | (c >> 12)).to_byte())
+      sb.write_byte((128 | ((c >> 6) & 63)).to_byte())
+      sb.write_byte((128 | (c & 63)).to_byte())
+    } else {
+      sb.write_byte((240 | (c >> 18)).to_byte())
+      sb.write_byte((128 | ((c >> 12) & 63)).to_byte())
+      sb.write_byte((128 | ((c >> 6) & 63)).to_byte())
+      sb.write_byte((128 | (c & 63)).to_byte())
+    }
+  }
+  sb.to_string()
+}
+
+/// Rust `s.chars().count()`.
+pub fn pla_char_count(s : String) -> Int {
+  let n = s.length()
+  let mut cnt = 0
+  for i in 0..n {
+    if (s[i] & 192) != 128 {
+      cnt += 1
+    }
+  }
+  cnt
+}
+
+/// Byte length (0 when none) of the Unicode White_Space char starting at byte `i`.
+pub fn pla_ws_len_at(s : String, i : Int) -> Int {
+  let n = s.length()
+  if i < 0 || i >= n {
+    return 0
+  }
+  let b = s[i]
+  if b == 32 || (b >= 9 && b <= 13) {
+    return 1
+  }
+  if b == 194 && i + 1 < n {
+    let b1 = s[i + 1]
+    if b1 == 133 || b1 == 160 {
+      return 2
+    }
+    return 0
+  }
+  if b == 225 && i + 2 < n {
+    if s[i + 1] == 154 && s[i + 2] == 128 {
+      return 3
+    }
+    return 0
+  }
+  if b == 226 && i + 2 < n {
+    let b1 = s[i + 1]
+    let b2 = s[i + 2]
+    if b1 == 128 && ((b2 >= 128 && b2 <= 138) || b2 == 168 || b2 == 169 || b2 == 175) {
+      return 3
+    }
+    if b1 == 129 && b2 == 159 {
+      return 3
+    }
+    return 0
+  }
+  if b == 227 && i + 2 < n && s[i + 1] == 128 && s[i + 2] == 128 {
+    return 3
+  }
+  0
+}
+
+fn pla_ws_len_before(s : String, end : Int) -> Int {
+  for l in 1..4 {
+    if end - l >= 0 && pla_ws_len_at(s, end - l) == l {
+      return l
+    }
+  }
+  0
+}
+
+pub fn pla_trim_start(s : String) -> String {
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    let l = pla_ws_len_at(s, i)
+    if l == 0 {
+      break
+    }
+    i += l
+  }
+  if i == 0 {
+    s
+  } else {
+    s.slice(i, n)
+  }
+}
+
+pub fn pla_trim_end(s : String) -> String {
+  let mut end = s.length()
+  while end > 0 {
+    let l = pla_ws_len_before(s, end)
+    if l == 0 {
+      break
+    }
+    end -= l
+  }
+  if end == s.length() {
+    s
+  } else {
+    s.slice(0, end)
+  }
+}
+
+/// Rust `str::trim` (Unicode White_Space).
+pub fn pla_trim(s : String) -> String {
+  pla_trim_end(pla_trim_start(s))
+}
+
+pub fn pla_is_whitespace_cp(c : Int) -> Bool {
+  (c >= 9 && c <= 13) || c == 32 || c == 133 || c == 160 || c == 5760 || (c >= 8192 && c <= 8202) ||
+  c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288
+}
+
+pub fn pla_contains_whitespace(s : String) -> Bool {
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    let l = pla_ws_len_at(s, i)
+    if l > 0 {
+      return true
+    }
+    i += 1
+  }
+  false
+}
+
+/// Rust `str::split_whitespace`.
+pub fn pla_split_whitespace(s : String) -> Array[String] {
+  let out : Array[String] = []
+  let n = s.length()
+  let mut i = 0
+  let mut start = -1
+  while i < n {
+    let l = pla_ws_len_at(s, i)
+    if l > 0 {
+      if start >= 0 {
+        out.push(s.slice(start, i))
+        start = -1
+      }
+      i += l
+    } else {
+      if start < 0 {
+        start = i
+      }
+      i += 1
+    }
+  }
+  if start >= 0 {
+    out.push(s.slice(start, n))
+  }
+  out
+}
+
+/// Rust `str::lines`: split on `\n`, strip one trailing `\r`, no final empty line.
+pub fn pla_lines(s : String) -> Array[String] {
+  let parts = s.split("\n")
+  let out : Array[String] = []
+  let n = parts.length()
+  for i in 0..n {
+    let p = parts[i]
+    if i == n - 1 && p.length() == 0 {
+      continue
+    }
+    if p.length() > 0 && p[p.length() - 1] == 13 {
+      out.push(p.slice(0, p.length() - 1))
+    } else {
+      out.push(p)
+    }
+  }
+  out
+}
+
+/// Byte index of the first `needle` at or after byte `from`, or -1.
+pub fn pla_find_from(s : String, needle : String, from : Int) -> Int {
+  let n = s.length()
+  if from > n {
+    return -1
+  }
+  let idx = if from == 0 { s.index_of(needle) } else { s.slice(from, n).index_of(needle) }
+  if idx < 0 {
+    -1
+  } else {
+    idx + from
+  }
+}
+
+/// Byte index of the last `needle`, or -1 (Rust `str::rfind`).
+pub fn pla_rfind(s : String, needle : String) -> Int {
+  let n = s.length()
+  let m = needle.length()
+  if m == 0 {
+    return n
+  }
+  let mut i = n - m
+  while i >= 0 {
+    if s.slice(i, i + m) == needle {
+      return i
+    }
+    i -= 1
+  }
+  -1
+}
+
+pub fn pla_is_ascii(s : String) -> Bool {
+  let n = s.length()
+  for i in 0..n {
+    if s[i] >= 128 {
+      return false
+    }
+  }
+  true
+}
+
+pub fn pla_is_ascii_alnum_byte(b : Int) -> Bool {
+  (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+pub fn pla_is_cjk_cp(c : Int) -> Bool {
+  c >= 19968 && c <= 40959
+}
+
+/// Approximation of `char::is_alphabetic` (see file header).
+pub fn pla_is_alphabetic_cp(c : Int) -> Bool {
+  if c < 128 {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+  }
+  if c == 170 || c == 181 || c == 186 {
+    return true
+  }
+  if c >= 192 && c <= 696 {
+    return c != 215 && c != 247
+  }
+  (c >= 880 && c <= 1327) || (c >= 1329 && c <= 1366) || (c >= 1488 && c <= 1514) ||
+  (c >= 1568 && c <= 1610) || (c >= 3585 && c <= 3630) || (c >= 4256 && c <= 4351) ||
+  (c >= 7680 && c <= 8191 && c != 8125) || (c >= 12353 && c <= 12438) || (c >= 12449 && c <= 12538) ||
+  (c >= 13312 && c <= 19903) || (c >= 19968 && c <= 40959) || (c >= 44032 && c <= 55203) ||
+  (c >= 63744 && c <= 64255) || (c >= 131072 && c <= 195103)
+}
+
+pub fn contains_cjk(s : String) -> Bool {
+  for c in pla_codepoints(s) {
+    if pla_is_cjk_cp(c) {
+      return true
+    }
+  }
+  false
+}
+
+// ---------------------------------------------------------------------------
+// serde_json::Value helpers (serde_json::Map is a BTreeMap: sorted keys, last duplicate wins)
+// ---------------------------------------------------------------------------
+
+/// `Value::get(key)` on an object: the last field named `key`; `None` for non-objects.
+pub fn pla_get(v : json::JsonValue, key : String) -> Option[json::JsonValue] {
+  match v {
+    json::JObj(fields) => {
+      let mut i = fields.length() - 1
+      while i >= 0 {
+        if fields[i].key == key {
+          return Some(fields[i].value)
+        }
+        i -= 1
+      }
+      None
+    }
+    _ => None
+  }
+}
+
+pub fn pla_as_str(v : Option[json::JsonValue]) -> Option[String] {
+  match v {
+    Some(json::JStr(s)) => Some(s)
+    _ => None
+  }
+}
+
+pub fn pla_as_bool(v : Option[json::JsonValue]) -> Option[Bool] {
+  match v {
+    Some(json::JBool(b)) => Some(b)
+    _ => None
+  }
+}
+
+pub fn pla_is_object(v : json::JsonValue) -> Bool {
+  match v {
+    json::JObj(_) => true
+    _ => false
+  }
+}
+
+/// `Value::as_object()` iterated like a `BTreeMap`: ascending key order, duplicates collapsed to the
+/// last value. `None` when `v` is not an object.
+pub fn pla_obj_entries(v : json::JsonValue) -> Option[Array[json::JsonField]] {
+  match v {
+    json::JObj(fields) => {
+      let last : Map[String, json::JsonValue] = Map::new()
+      for f in fields {
+        last.set(f.key, f.value)
+      }
+      let keys : Array[String] = []
+      for k in last.keys() {
+        keys.push(k)
+      }
+      keys.sort()
+      let out : Array[json::JsonField] = []
+      for k in keys {
+        match last.get(k) {
+          Some(entry) => out.push(json::JsonField::{ key: k, value: entry })
+          None => ()
+        }
+      }
+      Some(out)
+    }
+    _ => None
+  }
+}
+
+/// Rust `push_json_strings`: a string or an array of strings, trimmed, empty ones dropped.
+pub fn push_json_strings(jv : Option[json::JsonValue], out : Array[String]) -> Unit {
+  match jv {
+    Some(json::JStr(s)) => {
+      let trimmed = pla_trim(s)
+      if trimmed.length() > 0 {
+        out.push(trimmed)
+      }
+    }
+    Some(json::JArr(arr)) => {
+      for elem in arr {
+        match elem {
+          json::JStr(s) => {
+            let trimmed = pla_trim(s)
+            if trimmed.length() > 0 {
+              out.push(trimmed)
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Small string / bucket helpers
+// ---------------------------------------------------------------------------
+
+pub fn canonical_bucket(raw : String) -> Option[String] {
+  let trimmed = pla_trim(raw)
+  for b in wb_core::AUDIENCE_BUCKETS {
+    if b == trimmed {
+      return Some(b)
+    }
+  }
+  None
+}
+
+pub fn contains_private_keyword(raw : String) -> Bool {
+  let lower = wb_core::ascii_lower(pla_trim(raw))
+  if lower.length() == 0 {
+    return false
+  }
+  for kw in PRIVATE_KEYWORDS {
+    if lower.contains(wb_core::ascii_lower(kw)) {
+      return true
+    }
+  }
+  false
+}
+
+pub fn truncate_chars(s : String, max_chars : Int) -> String {
+  if pla_char_count(s) <= max_chars {
+    return s
+  }
+  let cps = pla_codepoints(s)
+  pla_cps_to_string(cps, 0, max_chars) + "…"
+}
+
+// ---------------------------------------------------------------------------
+// Time helpers (chrono `DateTime<Utc>` equivalents over `time::Timestamp`)
+// ---------------------------------------------------------------------------
+
+/// Rust `parse_ts`: RFC3339 with offset -> UTC instant; `None` on any parse failure.
+pub fn parse_ts(raw : String) -> Option[time::Timestamp] {
+  match time::Timestamp::parse_rfc3339(pla_trim(raw)) {
+    Ok(ts) => Some(ts)
+    Err(_) => None
+  }
+}
+
+pub fn pla_ts_cmp(a : time::Timestamp, b : time::Timestamp) -> Int {
+  a.cmp(b)
+}
+
+/// `ts - Duration::hours(hours)` (saturates to `ts` when out of range, which cannot happen for the
+/// timestamps the store accepts).
+pub fn pla_ts_minus_hours(ts : time::Timestamp, hours : Int64) -> time::Timestamp {
+  match time::Timestamp::new(ts.secs - hours * 3600L, ts.nanos) {
+    Ok(t) => t
+    Err(_) => ts
+  }
+}
+
+/// chrono `(later - earlier).num_seconds()`: whole seconds, truncated toward zero.
+pub fn pla_gap_secs(earlier : time::Timestamp, later : time::Timestamp) -> Int64 {
+  let ds = later.secs - earlier.secs
+  let dn = later.nanos - earlier.nanos
+  if ds > 0L && dn < 0 {
+    ds - 1L
+  } else if ds < 0L && dn > 0 {
+    ds + 1L
+  } else {
+    ds
+  }
+}
+
+/// chrono `DateTime<Utc>::to_rfc3339()` (`+00:00` suffix).
+pub fn pla_ts_to_rfc3339_utc(ts : time::Timestamp) -> String {
+  ts.to_rfc3339_with_offset(time::Offset::utc())
+}

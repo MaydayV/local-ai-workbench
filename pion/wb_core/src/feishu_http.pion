@@ -1,0 +1,770 @@
+///| Dedicated SSRF-safe, DNS-pinned HTTPS client for Feishu Direct OpenAPI (F2, F6, F12).
+///|
+///| Reuses `net.pion` / `llm_client_transport.pion` DNS vetting and TLS SNI verification while
+///| supporting:
+///| - fixed Feishu host allowlist (open.feishu.cn, accounts.feishu.cn, www.feishu.cn, larksuite);
+///| - explicit test-only 127.0.0.1 loopback override (never read from config/IPC);
+///| - GET / POST / PATCH / DELETE, percent-encoded query params, JSON / form / binary bodies;
+///| - preserving non-2xx response bodies (capped at `max_body_bytes`) for OAuth & Feishu error codes;
+///| - explicit `request_sent : Bool` three-state transport tracking (F6).
+
+import "http"
+import "json"
+import "net"
+import "tls"
+
+pub let FEISHU_DEFAULT_MAX_BODY_BYTES : Int = 4194304 // 4 MiB
+pub let FEISHU_DEFAULT_TIMEOUT_MS : Int = 20000
+
+let FEISHU_ALLOWED_HOSTS : ImmArray[String] = [
+  "open.feishu.cn",
+  "accounts.feishu.cn",
+  "www.feishu.cn",
+  "open.larksuite.com",
+  "accounts.larksuite.com",
+  "www.larksuite.com",
+].to_imm()
+
+pub struct FeishuEndpoints {
+  pub open_base : String
+  pub accounts_base : String
+  pub www_base : String
+  /// Strictly for loopback mock tests; production code ALWAYS uses `feishu_endpoints_default()`.
+  pub allow_loopback_test : Bool
+}
+
+pub fn feishu_endpoints_default() -> FeishuEndpoints {
+  FeishuEndpoints::{
+    open_base: "https://open.feishu.cn",
+    accounts_base: "https://accounts.feishu.cn",
+    www_base: "https://www.feishu.cn",
+    allow_loopback_test: false,
+  }
+}
+
+pub fn feishu_endpoints_loopback(base_url : String) -> FeishuEndpoints {
+  FeishuEndpoints::{
+    open_base: base_url,
+    accounts_base: base_url,
+    www_base: base_url,
+    allow_loopback_test: true,
+  }
+}
+
+pub struct FeishuHttpRequest {
+  pub method : String
+  pub base_url : String
+  pub path : String
+  pub query : Array[(String, String)]
+  pub headers : Array[(String, String)]
+  pub body : Bytes
+  pub timeout_ms : Int
+  pub max_body_bytes : Int
+  pub allow_loopback_test : Bool
+}
+
+pub struct FeishuHttpResponse {
+  pub status : Int
+  pub header_names : Array[String]
+  pub header_values : Array[String]
+  pub body : Bytes
+  pub body_text : String
+}
+
+pub struct FeishuHttpError {
+  pub message : String
+  pub request_sent : Bool
+  pub timed_out : Bool
+  pub truncated : Bool
+}
+
+pub fn feishu_http_resp_header(r : FeishuHttpResponse, name_lower : String) -> Option[String] {
+  for i in 0..r.header_names.length() {
+    if r.header_names[i] == name_lower {
+      return Some(r.header_values[i])
+    }
+  }
+  None
+}
+
+/// Parses numeric seconds OR RFC 9110 HTTP-date `Retry-After` / `x-ogw-ratelimit-reset` header (F14).
+pub fn feishu_http_retry_after_secs(w : World, r : FeishuHttpResponse) -> Int64 {
+  for h in ["retry-after", "x-ogw-ratelimit-reset"] {
+    match feishu_http_resp_header(r, h) {
+      Some(raw) => {
+        let t = raw.trim()
+        match t.to_int64() {
+          Some(n) => if n > 0L { return n }
+          None => match parse_http_date_epoch(t) {
+            Some(target_sec) => {
+              let now_sec = clock_now_ms(w) / 1000L
+              if target_sec > now_sec {
+                return target_sec - now_sec
+              }
+            }
+            None => ()
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  0L
+}
+
+#derive(Eq)
+pub enum FeishuApiErrKind {
+  UserTokenExpired
+  TenantTokenInvalid
+  MissingAppScope
+  RefreshTokenExpired
+  AppPublishRequired
+  RateLimited
+  ApiTransient
+  ClientRejected
+}
+
+/// Classifies Feishu HTTP status + business error code (F1, F5).
+pub fn feishu_classify_api_error(status : Int, code : Int64, err_str : String) -> FeishuApiErrKind {
+  let e = ascii_lower(err_str.trim())
+  if code == 99991677L || e == "invalid_token" {
+    return UserTokenExpired
+  }
+  if code == 99991663L || code == 99991664L {
+    return TenantTokenInvalid
+  }
+  if code == 99991672L || code == 99991679L {
+    return MissingAppScope
+  }
+  if code == 20037L || code == 20073L || code == 20026L || code == 20003L || code == 20004L || e == "invalid_grant" || e == "expired_token" {
+    return RefreshTokenExpired
+  }
+  if code == 20074L {
+    return AppPublishRequired
+  }
+  if status == 429 || code == 99991400L || e == "slow_down" {
+    return RateLimited
+  }
+  if status >= 500 || code == 20050L || code == 20072L {
+    return ApiTransient
+  }
+  ClientRejected
+}
+
+fn feishu_hex_upper(n : Int) -> Byte {
+  if n < 10 { (48 + n).to_byte() } else { (65 + n - 10).to_byte() }
+}
+
+/// RFC 3986 percent-encoding for URL query & form-urlencoded fields.
+pub fn feishu_url_encode(s : String) -> String {
+  let b = s.to_bytes()
+  let sb = StringBuilder::with_capacity(b.length() + 16)
+  for i in 0..b.length() {
+    let c = b[i].to_int()
+    let unreserved =
+      (c >= 65 && c <= 90) ||
+      (c >= 97 && c <= 122) ||
+      (c >= 48 && c <= 57) ||
+      c == 45 || c == 95 || c == 46 || c == 126
+    if unreserved {
+      sb.write_byte(b[i])
+    } else {
+      sb.write_byte((37).to_byte()) // '%'
+      sb.write_byte(feishu_hex_upper((c >> 4) & 15))
+      sb.write_byte(feishu_hex_upper(c & 15))
+    }
+  }
+  sb.to_string()
+}
+
+pub fn feishu_form_encode(pairs : Array[(String, String)]) -> String {
+  let parts : Array[String] = []
+  for kv in pairs {
+    parts.push(feishu_url_encode(kv.0) + "=" + feishu_url_encode(kv.1))
+  }
+  parts.join("&")
+}
+
+let FEISHU_B64_TABLE : String = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+pub fn feishu_base64_encode(data : Bytes) -> String {
+  let n = data.length()
+  let sb = StringBuilder::with_capacity(((n + 2) / 3) * 4)
+  let mut i = 0
+  while i < n {
+    let b0 = data[i].to_int()
+    let has1 = i + 1 < n
+    let has2 = i + 2 < n
+    let b1 = if has1 { data[i + 1].to_int() } else { 0 }
+    let b2 = if has2 { data[i + 2].to_int() } else { 0 }
+    let triple = (b0 << 16) | (b1 << 8) | b2
+    sb.write_byte(FEISHU_B64_TABLE[(triple >> 18) & 63].to_byte())
+    sb.write_byte(FEISHU_B64_TABLE[(triple >> 12) & 63].to_byte())
+    if has1 {
+      sb.write_byte(FEISHU_B64_TABLE[(triple >> 6) & 63].to_byte())
+    } else {
+      sb.write_byte((61).to_byte())
+    }
+    if has2 {
+      sb.write_byte(FEISHU_B64_TABLE[triple & 63].to_byte())
+    } else {
+      sb.write_byte((61).to_byte())
+    }
+    i += 3
+  }
+  sb.to_string()
+}
+
+fn feishu_b64_val(c : Int) -> Int {
+  if c >= 65 && c <= 90 { c - 65 }
+  else if c >= 97 && c <= 122 { c - 97 + 26 }
+  else if c >= 48 && c <= 57 { c - 48 + 52 }
+  else if c == 43 || c == 45 { 62 } // '+' or '-' (URL-safe)
+  else if c == 47 || c == 95 { 63 } // '/' or '_' (URL-safe)
+  else { -1 }
+}
+
+/// Decodes standard Base64 or URL-safe Base64url (with or without `=` padding, ignoring whitespace)
+/// as used by Feishu Mail v1 `body_plain_text` / `body_html` (F8).
+pub fn feishu_base64url_decode(raw : String) -> Result[Bytes, String] {
+  let clean : Array[Int] = []
+  for i in 0..raw.length() {
+    let c = raw[i]
+    if c == 32 || c == 9 || c == 10 || c == 13 || c == 61 {
+      continue
+    }
+    let v = feishu_b64_val(c)
+    if v < 0 {
+      return Err("invalid base64url character")
+    }
+    clean.push(v)
+  }
+  let n = clean.length()
+  if n % 4 == 1 {
+    return Err("invalid base64url length")
+  }
+  let out_len = (n / 4) * 3 + (if n % 4 == 2 { 1 } else if n % 4 == 3 { 2 } else { 0 })
+  let out = Bytes::new(out_len)
+  let mut i = 0
+  let mut o = 0
+  while i + 4 <= n {
+    let t = (clean[i] << 18) | (clean[i + 1] << 12) | (clean[i + 2] << 6) | clean[i + 3]
+    out[o] = ((t >> 16) & 255).to_byte()
+    out[o + 1] = ((t >> 8) & 255).to_byte()
+    out[o + 2] = (t & 255).to_byte()
+    i += 4
+    o += 3
+  }
+  let rem = n - i
+  if rem == 2 {
+    let t = (clean[i] << 18) | (clean[i + 1] << 12)
+    out[o] = ((t >> 16) & 255).to_byte()
+  } else if rem == 3 {
+    let t = (clean[i] << 18) | (clean[i + 1] << 12) | (clean[i + 2] << 6)
+    out[o] = ((t >> 16) & 255).to_byte()
+    out[o + 1] = ((t >> 8) & 255).to_byte()
+  }
+  Ok(out)
+}
+
+fn feishu_host_allowed(host : String, allow_loopback_test : Bool) -> Bool {
+  let h = ascii_lower(host.trim())
+  for allowed in FEISHU_ALLOWED_HOSTS {
+    if h == allowed {
+      return true
+    }
+  }
+  allow_loopback_test && (h == "127.0.0.1" || h == "localhost")
+}
+
+struct FeishuTarget {
+  scheme : String
+  host : String
+  port : Int
+  base_path : String
+}
+
+fn feishu_parse_base_url(raw : String, allow_loopback_test : Bool) -> Result[FeishuTarget, String] {
+  let s = raw.trim()
+  let (scheme, rest) = if s.starts_with("https://") {
+    ("https", s.slice(8, s.length()))
+  } else if allow_loopback_test && s.starts_with("http://") {
+    ("http", s.slice(7, s.length()))
+  } else {
+    return Err("Feishu endpoint must use https:// (got " + redact(s).text + ")")
+  }
+  if rest.contains("@") || rest.contains("?") || rest.contains("#") || llm_has_ctl_bytes(rest) {
+    return Err("Feishu base URL must not contain userinfo, query, fragment, or control chars")
+  }
+  let slash = rest.index_of("/")
+  let (authority, base_path) = if slash >= 0 {
+    (rest.slice(0, slash), rest.slice(slash, rest.length()))
+  } else {
+    (rest, "")
+  }
+  let colon = authority.index_of(":")
+  let (host, port) = if colon >= 0 {
+    let h = authority.slice(0, colon)
+    let p_str = authority.slice(colon + 1, authority.length())
+    let p = match p_str.to_int() {
+      Some(v) => if v >= 1 && v <= 65535 { v } else { return Err("invalid port in Feishu base URL") }
+      None => return Err("invalid port in Feishu base URL")
+    }
+    (h, p)
+  } else {
+    (authority, if scheme == "https" { 443 } else { 80 })
+  }
+  if !feishu_host_allowed(host, allow_loopback_test) {
+    return Err("Feishu host not in allowlist: " + host)
+  }
+  if !allow_loopback_test && (scheme != "https" || port != 443) {
+    return Err("Feishu production endpoints require https on port 443")
+  }
+  let clean_bp = if base_path.ends_with("/") && base_path.length() > 1 {
+    base_path.slice(0, base_path.length() - 1)
+  } else if base_path == "/" {
+    ""
+  } else {
+    base_path
+  }
+  Ok(FeishuTarget::{ scheme: scheme, host: ascii_lower(host), port: port, base_path: clean_bp })
+}
+
+fn feishu_host_header(t : FeishuTarget) -> String {
+  let def_port = if t.scheme == "https" { 443 } else { 80 }
+  if t.port == def_port { t.host } else { t.host + ":" + t.port.to_string() }
+}
+
+fn feishu_bytes_from_parts(head : String, body : Bytes) -> Bytes {
+  let hb = head.to_bytes()
+  let total = hb.length() + body.length()
+  let out = Bytes::new(total)
+  for i in 0..hb.length() {
+    out[i] = hb[i]
+  }
+  for j in 0..body.length() {
+    out[hb.length() + j] = body[j]
+  }
+  out
+}
+
+fn feishu_write_all_bytes(w : World, c : LlmNetConn, data : Bytes, deadline : Int64) -> Result[Unit, String] {
+  match c.conn_tls {
+    Some(t) => {
+      match tls::tls_write_bytes(w, t, data) {
+        Ok(_) => Ok(())
+        Err(e) => Err("TLS write failed: " + e)
+      }
+    }
+    None => {
+      let s = data.to_string()
+      match c.poller {
+        Some(p) => llm_plain_write_all(w, c.fd, p, s, deadline)
+        None => Err("internal: plain socket without poller")
+      }
+    }
+  }
+}
+
+fn feishu_read_response(
+  w : World,
+  c : LlmNetConn,
+  deadline : Int64,
+  max_body : Int,
+) -> Result[FeishuHttpResponse, FeishuHttpError] {
+  let head_acc = StringBuilder::with_capacity(4096)
+  let mut head = ""
+  let mut leftover_bytes = Bytes::new(0)
+  let mut got_head = false
+  while !got_head {
+    match llm_conn_read(w, c, deadline) {
+      LlmReadStep::Data(b) => head_acc.write_bytes(b)
+      LlmReadStep::Eof => {
+        return Err(FeishuHttpError::{ message: "EOF before HTTP response head", request_sent: true, timed_out: false, truncated: false })
+      }
+      LlmReadStep::Timeout => {
+        return Err(FeishuHttpError::{ message: "timed out waiting for HTTP response head", request_sent: true, timed_out: true, truncated: false })
+      }
+      LlmReadStep::Failed(e) => {
+        return Err(FeishuHttpError::{ message: e, request_sent: true, timed_out: false, truncated: false })
+      }
+    }
+    let raw = head_acc.to_bytes()
+    let mut sep = -1
+    let mut i = 0
+    while i + 3 < raw.length() {
+      if raw[i].to_int() == 13 && raw[i + 1].to_int() == 10 && raw[i + 2].to_int() == 13 && raw[i + 3].to_int() == 10 {
+        sep = i
+        break
+      }
+      i += 1
+    }
+    if sep >= 0 {
+      let hb = Bytes::new(sep)
+      for k in 0..sep { hb[k] = raw[k] }
+      head = hb.to_string()
+      let rem_len = raw.length() - (sep + 4)
+      leftover_bytes = Bytes::new(rem_len)
+      for k in 0..rem_len { leftover_bytes[k] = raw[sep + 4 + k] }
+      got_head = true
+    } else if raw.length() > LLM_HTTP_HEAD_MAX_BYTES {
+      return Err(FeishuHttpError::{ message: "HTTP response head too large", request_sent: true, timed_out: false, truncated: true })
+    }
+  }
+
+  let parsed = match http::parse_response_head(head) {
+    Ok(h) => h
+    Err(e) => {
+      return Err(FeishuHttpError::{ message: "malformed HTTP response: " + e, request_sent: true, timed_out: false, truncated: false })
+    }
+  }
+  let status = parsed.status
+  let names : Array[String] = []
+  for n in parsed.names {
+    names.push(ascii_lower(n))
+  }
+  let values = parsed.values
+  if status == 204 || status == 304 {
+    return Ok(FeishuHttpResponse::{ status: status, header_names: names, header_values: values, body: Bytes::new(0), body_text: "" })
+  }
+
+  let mut content_length : Option[Int] = None
+  let mut chunked = false
+  for i in 0..names.length() {
+    let nm = names[i]
+    if nm == "content-length" {
+      let n = match llm_parse_content_length(values[i]) {
+        Some(v) => v
+        None => return Err(FeishuHttpError::{ message: "invalid Content-Length", request_sent: true, timed_out: false, truncated: false })
+      }
+      match content_length {
+        Some(prev) => if prev != n {
+          return Err(FeishuHttpError::{ message: "conflicting Content-Length", request_sent: true, timed_out: false, truncated: false })
+        }
+        None => ()
+      }
+      content_length = Some(n)
+    } else if nm == "transfer-encoding" {
+      if ascii_lower(values[i].trim()) == "chunked" {
+        chunked = true
+      } else {
+        return Err(FeishuHttpError::{ message: "unsupported Transfer-Encoding", request_sent: true, timed_out: false, truncated: false })
+      }
+    } else if nm == "content-encoding" {
+      let enc = ascii_lower(values[i].trim())
+      if enc.length() > 0 && enc != "identity" {
+        return Err(FeishuHttpError::{ message: "unsupported Content-Encoding: " + enc, request_sent: true, timed_out: false, truncated: false })
+      }
+    }
+  }
+  if chunked && content_length is Some(_) {
+    return Err(FeishuHttpError::{ message: "both Content-Length and chunked present", request_sent: true, timed_out: false, truncated: false })
+  }
+
+  let out = StringBuilder::with_capacity(4096)
+  if chunked {
+    let dec = http::chunked_decoder_new()
+    let mut pending = leftover_bytes.to_string()
+    let mut done = false
+    while !done {
+      if pending.length() > 0 {
+        let (st, _) = http::chunked_decoder_feed(dec, pending, 0, out)
+        if out.length() > max_body {
+          return Err(FeishuHttpError::{ message: "Feishu response body exceeded max_body_bytes", request_sent: true, timed_out: false, truncated: true })
+        }
+        if st < 0 {
+          return Err(FeishuHttpError::{ message: "malformed chunked response body", request_sent: true, timed_out: false, truncated: false })
+        }
+        if st == 1 { done = true }
+        pending = ""
+      }
+      if !done {
+        match llm_conn_read(w, c, deadline) {
+          LlmReadStep::Data(b) => pending = b.to_string()
+          LlmReadStep::Eof => {
+            return Err(FeishuHttpError::{ message: "EOF inside chunked response", request_sent: true, timed_out: false, truncated: true })
+          }
+          LlmReadStep::Timeout => {
+            return Err(FeishuHttpError::{ message: "timed out reading chunked response", request_sent: true, timed_out: true, truncated: false })
+          }
+          LlmReadStep::Failed(e) => {
+            return Err(FeishuHttpError::{ message: e, request_sent: true, timed_out: false, truncated: false })
+          }
+        }
+      }
+    }
+  } else {
+    match content_length {
+      Some(cl) => {
+        if cl > max_body {
+          return Err(FeishuHttpError::{ message: "Content-Length exceeds max_body_bytes", request_sent: true, timed_out: false, truncated: true })
+        }
+        if leftover_bytes.length() > 0 {
+          let take = if leftover_bytes.length() > cl { cl } else { leftover_bytes.length() }
+          let slice_b = Bytes::new(take)
+          for k in 0..take { slice_b[k] = leftover_bytes[k] }
+          out.write_bytes(slice_b)
+        }
+        while out.length() < cl {
+          match llm_conn_read(w, c, deadline) {
+            LlmReadStep::Data(b) => {
+              let need = cl - out.length()
+              let take = if b.length() > need { need } else { b.length() }
+              if take == b.length() {
+                out.write_bytes(b)
+              } else {
+                let sb2 = Bytes::new(take)
+                for k in 0..take { sb2[k] = b[k] }
+                out.write_bytes(sb2)
+              }
+            }
+            LlmReadStep::Eof => {
+              return Err(FeishuHttpError::{ message: "EOF before Content-Length complete", request_sent: true, timed_out: false, truncated: true })
+            }
+            LlmReadStep::Timeout => {
+              return Err(FeishuHttpError::{ message: "timed out reading response body", request_sent: true, timed_out: true, truncated: false })
+            }
+            LlmReadStep::Failed(e) => {
+              return Err(FeishuHttpError::{ message: e, request_sent: true, timed_out: false, truncated: false })
+            }
+          }
+        }
+      }
+      None => {
+        if leftover_bytes.length() > 0 {
+          out.write_bytes(leftover_bytes)
+        }
+        if out.length() > max_body {
+          return Err(FeishuHttpError::{ message: "response body exceeds max_body_bytes", request_sent: true, timed_out: false, truncated: true })
+        }
+        while true {
+          match llm_conn_read(w, c, deadline) {
+            LlmReadStep::Data(b) => {
+              if out.length() + b.length() > max_body {
+                return Err(FeishuHttpError::{ message: "response body exceeds max_body_bytes", request_sent: true, timed_out: false, truncated: true })
+              }
+              out.write_bytes(b)
+            }
+            LlmReadStep::Eof => break
+            LlmReadStep::Timeout => {
+              return Err(FeishuHttpError::{ message: "timed out reading response body", request_sent: true, timed_out: true, truncated: false })
+            }
+            LlmReadStep::Failed(e) => {
+              return Err(FeishuHttpError::{ message: e, request_sent: true, timed_out: false, truncated: false })
+            }
+          }
+        }
+      }
+    }
+  }
+
+  let body_bytes = out.to_bytes()
+  let body_text = body_bytes.to_string()
+  Ok(FeishuHttpResponse::{
+    status: status,
+    header_names: names,
+    header_values: values,
+    body: body_bytes,
+    body_text: body_text,
+  })
+}
+
+/// Executes one restricted Feishu HTTPS/HTTP request. Never follows redirects, never uses proxies.
+pub fn feishu_http_exchange(w : World, req : FeishuHttpRequest) -> Result[FeishuHttpResponse, FeishuHttpError] {
+  let m = req.method
+  if m != "GET" && m != "POST" && m != "PATCH" && m != "DELETE" {
+    return Err(FeishuHttpError::{ message: "unsupported HTTP method: " + m, request_sent: false, timed_out: false, truncated: false })
+  }
+  let target = match feishu_parse_base_url(req.base_url, req.allow_loopback_test) {
+    Ok(t) => t
+    Err(e) => return Err(FeishuHttpError::{ message: e, request_sent: false, timed_out: false, truncated: false })
+  }
+  if !req.path.starts_with("/") || llm_has_ctl_bytes(req.path) || req.path.contains(" ") || req.path.contains("?") || req.path.contains("#") {
+    return Err(FeishuHttpError::{ message: "invalid Feishu request path", request_sent: false, timed_out: false, truncated: false })
+  }
+  let full_path = if req.query.length() == 0 {
+    target.base_path + req.path
+  } else {
+    target.base_path + req.path + "?" + feishu_form_encode(req.query)
+  }
+
+  let sb = StringBuilder::with_capacity(512)
+  sb.write_string(m + " " + full_path + " HTTP/1.1\r\n")
+  sb.write_string("Host: " + feishu_host_header(target) + "\r\n")
+  sb.write_string("User-Agent: " + LLM_USER_AGENT + "\r\n")
+  sb.write_string("Accept: application/json\r\n")
+  sb.write_string("Connection: close\r\n")
+  for h in req.headers {
+    let (k, v) = h
+    if !http::is_token(k) || llm_has_ctl_bytes(v) {
+      return Err(FeishuHttpError::{ message: "invalid HTTP header", request_sent: false, timed_out: false, truncated: false })
+    }
+    sb.write_string(k + ": " + v + "\r\n")
+  }
+  if m == "POST" || m == "PATCH" || req.body.length() > 0 {
+    sb.write_string("Content-Length: " + req.body.length().to_string() + "\r\n")
+  }
+  sb.write_string("\r\n")
+  let wire = feishu_bytes_from_parts(sb.to_string(), req.body)
+
+  let timeout_ms = if req.timeout_ms > 0 { req.timeout_ms } else { FEISHU_DEFAULT_TIMEOUT_MS }
+  let max_body = if req.max_body_bytes > 0 { req.max_body_bytes } else { FEISHU_DEFAULT_MAX_BODY_BYTES }
+  let deadline = clock_now_ms(w) + timeout_ms.to_int64()
+  let strict_loopback = req.allow_loopback_test && llm_is_loopback_host(target.host)
+
+  // 1. Resolve DNS once & vet every IP against SSRF policy.
+  let resolved : Array[String] = if llm_is_ip_literal_host(target.host) {
+    [target.host]
+  } else {
+    match llm_default_resolver(w, target.host) {
+      Ok(a) => a
+      Err(e) => return Err(FeishuHttpError::{ message: "DNS resolution failed: " + e, request_sent: false, timed_out: false, truncated: false })
+    }
+  }
+  let addrs = match vet_resolved_addrs(target.host, resolved, strict_loopback) {
+    Ok(a) => a
+    Err(e) => return Err(FeishuHttpError::{ message: e, request_sent: false, timed_out: false, truncated: false })
+  }
+
+  // 2. Dial vetted numeric IP directly.
+  let fd = match llm_dial_vetted(w, addrs, target.port, deadline) {
+    Ok(f) => f
+    Err(e) => return Err(FeishuHttpError::{ message: e.message, request_sent: false, timed_out: e.message.contains("timed out"), truncated: false })
+  }
+
+  // 3. Wrap TLS (with original hostname SNI + cert check) or non-blocking plain socket (loopback test only).
+  let conn = if target.scheme == "https" {
+    let rem = llm_remaining_ms(w, deadline)
+    if rem <= 0 {
+      tcp_close(w, fd)
+      return Err(FeishuHttpError::{ message: "timed out before TLS handshake", request_sent: false, timed_out: true, truncated: false })
+    }
+    let tcfg = tls::TlsConfig::{
+      verify_cert: true,
+      connect_timeout_ms: rem,
+      read_timeout_ms: 0,
+      write_timeout_ms: rem,
+      alpn: ["http/1.1"],
+    }
+    match tls::tls_wrap_fd_with(w, fd, target.host, target.port, tcfg) {
+      Ok(t) => LlmNetConn::{ fd: fd, conn_tls: Some(t), poller: None }
+      Err(e) => {
+        tcp_close(w, fd)
+        return Err(FeishuHttpError::{ message: "TLS handshake failed: " + e, request_sent: false, timed_out: false, truncated: false })
+      }
+    }
+  } else {
+    let p = match net::poller_new(w) {
+      Ok(p) => p
+      Err(e) => {
+        tcp_close(w, fd)
+        return Err(FeishuHttpError::{ message: "poller: " + e, request_sent: false, timed_out: false, truncated: false })
+      }
+    }
+    let nb = net::tcp_set_nonblock_result(w, fd, true)
+    if nb.is_err() || !net::poller_add(w, p, fd, net::interest(true, false)) {
+      net::poller_close(w, p)
+      tcp_close(w, fd)
+      return Err(FeishuHttpError::{ message: "failed to prepare plain socket", request_sent: false, timed_out: false, truncated: false })
+    }
+    LlmNetConn::{ fd: fd, conn_tls: None, poller: Some(p) }
+  }
+
+  // 4. Send request & read response (preserving non-2xx error bodies!).
+  match feishu_write_all_bytes(w, conn, wire, deadline) {
+    Ok(_) => ()
+    Err(e) => {
+      llm_conn_close(w, conn)
+      return Err(FeishuHttpError::{ message: e, request_sent: true, timed_out: e.contains("timed out"), truncated: false })
+    }
+  }
+  let res = feishu_read_response(w, conn, deadline, max_body)
+  llm_conn_close(w, conn)
+  res
+}
+
+/// Parses Feishu JSON envelope (OAuth endpoints that may omit `code` when returning `access_token`).
+pub fn feishu_parse_json_envelope(resp : FeishuHttpResponse) -> Result[json::JsonValue, (FeishuApiErrKind, Int64, String)] {
+  let parsed = match json::parse(resp.body_text) {
+    Ok(v) => v
+    Err(e) => {
+      let kind = feishu_classify_api_error(resp.status, -1L, "")
+      return Err((kind, -1L, "invalid JSON (HTTP " + resp.status.to_string() + "): " + e))
+    }
+  }
+  let code = match json::obj_get(parsed, "code") {
+    Some(json::JInt(c)) => c
+    _ => 0L
+  }
+  let err_str = match json::obj_get(parsed, "error") {
+    Some(json::JStr(s)) => s
+    _ => ""
+  }
+  let msg = match json::obj_get(parsed, "msg") {
+    Some(json::JStr(s)) => s
+    _ => match json::obj_get(parsed, "error_description") {
+      Some(json::JStr(s)) => s
+      _ => err_str
+    }
+  }
+  if resp.status >= 200 && resp.status < 300 && code == 0L && err_str.length() == 0 {
+    Ok(parsed)
+  } else {
+    let kind = feishu_classify_api_error(resp.status, code, err_str)
+    let clean_msg = redact(if msg.length() > 0 { msg } else { "HTTP " + resp.status.to_string() }).text
+    Err((kind, code, clean_msg))
+  }
+}
+
+/// Strictly parses Feishu OpenAPI envelope requiring JSON object + explicit integer `code == 0` (F8).
+pub fn feishu_parse_openapi_envelope(resp : FeishuHttpResponse) -> Result[json::JsonValue, (FeishuApiErrKind, Int64, String)] {
+  let parsed = match json::parse(resp.body_text) {
+    Ok(v) => match v {
+      json::JObj(_) => v
+      _ => {
+        let kind = feishu_classify_api_error(resp.status, -1L, "")
+        return Err((kind, -1L, "OpenAPI response is not a JSON object (HTTP " + resp.status.to_string() + ")"))
+      }
+    }
+    Err(e) => {
+      let kind = feishu_classify_api_error(resp.status, -1L, "")
+      return Err((kind, -1L, "invalid JSON (HTTP " + resp.status.to_string() + "): " + e))
+    }
+  }
+  let code_opt : Option[Int64] = match json::obj_get(parsed, "code") {
+    Some(json::JInt(c)) => Some(c)
+    _ => None
+  }
+  let err_str = match json::obj_get(parsed, "error") {
+    Some(json::JStr(s)) => s
+    _ => ""
+  }
+  let msg = match json::obj_get(parsed, "msg") {
+    Some(json::JStr(s)) => s
+    _ => match json::obj_get(parsed, "error_description") {
+      Some(json::JStr(s)) => s
+      _ => err_str
+    }
+  }
+  match code_opt {
+    Some(0L) => {
+      if resp.status >= 200 && resp.status < 300 && err_str.length() == 0 {
+        Ok(parsed)
+      } else {
+        let kind = feishu_classify_api_error(resp.status, 0L, err_str)
+        let clean_msg = redact(if msg.length() > 0 { msg } else { "HTTP " + resp.status.to_string() }).text
+        Err((kind, 0L, clean_msg))
+      }
+    }
+    Some(c) => {
+      let kind = feishu_classify_api_error(resp.status, c, err_str)
+      let clean_msg = redact(if msg.length() > 0 { msg } else { "HTTP " + resp.status.to_string() }).text
+      Err((kind, c, clean_msg))
+    }
+    None => {
+      let kind = feishu_classify_api_error(resp.status, -1L, err_str)
+      let clean_msg = redact(if msg.length() > 0 { msg } else { "OpenAPI response missing integer code (HTTP " + resp.status.to_string() + ")" }).text
+      Err((kind, -1L, clean_msg))
+    }
+  }
+}

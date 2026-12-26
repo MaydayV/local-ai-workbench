@@ -1,0 +1,154 @@
+///| Shared helpers for the collect_wechat integration tests: temp dirs, config / context / store
+///| builders, run helpers and small assertion utilities.
+
+import "fetch"
+import "fs"
+import "json"
+import "os"
+import "wb_core"
+
+pub fn cw_t_tmpdir(w : World, tag : String) -> String {
+  let dir = "/tmp/wb-cw-" + tag + "-" + os::pid(w).to_string() + "-" + clock_now_ms(w).to_string()
+  match fs::create_dir_all(w, dir) {
+    Ok(_) => dir
+    Err(e) => panic(e.message)
+  }
+}
+
+pub fn cw_t_cleanup(w : World, dir : String) -> Unit {
+  let _ = fs::remove_all(w, dir)
+}
+
+pub fn cw_t_store(w : World, home : String) -> wb_core::Store {
+  cw_t_must(wb_core::store_open(w, home + "/assistant.db"))
+}
+
+/// A config equivalent to the Rust `make_config(...)`: collect_wechat enabled, dry-run flags set.
+pub fn cw_t_config(url : String, dry : Bool) -> wb_core::Config {
+  let cfg = wb_core::config_fallback_default()
+  cfg.global.dry_run = dry
+  cfg.tasks.set("collect_wechat", wb_core::TaskConfig::{ enabled: true, interval_sec: 900, timeout_sec: 60, dry_run: dry })
+  cfg.channels.wechat.mcp_url = url
+  cfg
+}
+
+pub fn cw_t_ctx(home : String, cfg : wb_core::Config, store : wb_core::Store, dry : Bool, now_rfc3339 : String) -> TaskContext {
+  TaskContext::{
+    assistant_home: home,
+    config: cfg,
+    store: store,
+    llm: None,
+    notifier: wb_core::notify_dispatcher_new(),
+    dry_run: dry,
+    force_digest: false,
+    daemon_managed: false,
+    now_rfc3339: now_rfc3339,
+    now_epoch_secs: wb_core::parse_rfc3339_epoch_secs(now_rfc3339).unwrap_or(0L),
+  }
+}
+
+pub fn cw_t_run_ok(w : World, ctx : TaskContext) -> TaskOutcome {
+  match run_collect_wechat(w, ctx) {
+    Ok(o) => o
+    Err(e) => panic("run_collect_wechat failed: " + wb_core::core_error_message(e))
+  }
+}
+
+pub fn cw_t_run_err(w : World, ctx : TaskContext) -> wb_core::CoreError {
+  match run_collect_wechat(w, ctx) {
+    Ok(o) => panic("expected failure, got status " + o.status + " / " + o.summary)
+    Err(e) => e
+  }
+}
+
+pub fn cw_t_is_proc(e : wb_core::CoreError) -> Bool {
+  match e {
+    wb_core::Proc(_) => true
+    _ => false
+  }
+}
+
+pub fn cw_t_cursor(store : wb_core::Store) -> wb_core::CursorRow {
+  match cw_t_must(wb_core::get_cursor(store, "collect_wechat")) {
+    Some(c) => c
+    None => panic("no collect_wechat cursor")
+  }
+}
+
+pub fn cw_t_search(store : wb_core::Store, q : String) -> Array[wb_core::EventRow] {
+  cw_t_must(wb_core::search_events(store, q, 10))
+}
+
+pub fn cw_t_meta(store : wb_core::Store) -> json::JsonValue {
+  match json::parse(cw_t_cursor(store).meta_json) {
+    Ok(v) => v
+    Err(e) => panic("bad meta_json: " + e)
+  }
+}
+
+pub fn cw_t_seed_cursor(store : wb_core::Store, c : wb_core::CursorRow) -> Unit {
+  let _ = cw_t_must(wb_core::insert_events_with_cursor(store, [], Some(c)))
+}
+
+pub fn cw_t_cursor_row(
+  fetched : String,
+  ok_cursor : String,
+  status : String,
+  last_err : String,
+  fails : Int64,
+  meta_json : String,
+) -> wb_core::CursorRow {
+  wb_core::CursorRow::{
+    source_key: "collect_wechat",
+    latest_event_at: fetched,
+    source_updated_at: fetched,
+    last_ok_fetched_at: fetched,
+    last_ok_cursor: ok_cursor,
+    processed_cursor: "",
+    writeback_status: status,
+    last_err: last_err,
+    consecutive_fails: fails,
+    meta_json: meta_json,
+  }
+}
+
+pub fn cw_t_read_bytes(w : World, path : String) -> Bytes {
+  match fs::read_file(w, path) {
+    Ok(b) => b
+    Err(e) => panic("read " + path + ": " + e.message)
+  }
+}
+
+/// Raw JSON-RPC POST used to poke the mock directly: `(status, body, Mcp-Session-Id header)`.
+pub fn cw_t_post(w : World, url : String, session : Option[String], body : String) -> (Int, String, String) {
+  let req = fetch::request("POST", url)
+  fetch::allow_http(req)
+  fetch::no_proxy(req)
+  fetch::no_redirects(req)
+  req.timeout_ms = 10000
+  for h in [
+    ("Accept", "application/json, text/event-stream"),
+    ("Mcp-Protocol-Version", "2025-11-25"),
+    ("Content-Type", "application/json"),
+  ] {
+    let (k, v) = h
+    match fetch::set_header(req, k, v) {
+      Ok(_) => ()
+      Err(e) => panic(e.to_string())
+    }
+  }
+  match session {
+    Some(s) => {
+      match fetch::set_header(req, "Mcp-Session-Id", s) {
+        Ok(_) => ()
+        Err(e) => panic(e.to_string())
+      }
+    }
+    None => ()
+  }
+  fetch::set_body_string(req, body)
+  match fetch::send(w, req) {
+    Ok(resp) => (resp.status, fetch::text(resp), fetch::header(resp, "mcp-session-id").unwrap_or(""))
+    Err(e) => panic("post failed: " + e.to_string())
+  }
+}

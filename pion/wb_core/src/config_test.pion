@@ -1,0 +1,739 @@
+///| Unit / adversarial tests for the pure parts of config: defaults, serde semantics, validation,
+///| path guards, notify window, probe targets. (Rust: core/src/config.rs tests + core/tests/*.rs)
+
+import "fs"
+import "json"
+import "os"
+
+fn t_q(s : String) -> String {
+  cfg_replace_char(s, 39, 34)
+}
+
+pub fn t_base_text() -> String {
+  t_q("{'schema_version':1,'global':{'redact_outbound':true},'llm':{'base_url':'https://api.example.com/v1','default_model':'gpt-4o-mini'},'channels':{}}")
+}
+
+pub fn t_cfg(text : String) -> Config {
+  let v = match json::parse(text) {
+    Ok(v) => v
+    Err(e) => panic("json parse: " + e)
+  }
+  match Config::from_json(v) {
+    Ok(c) => c
+    Err(e) => panic("config parse: " + e)
+  }
+}
+
+pub fn t_base() -> Config {
+  t_cfg(t_base_text())
+}
+
+pub fn t_parse_err(text : String) -> Bool {
+  match json::parse(text) {
+    Ok(v) => Config::from_json(v).is_err()
+    Err(_) => true
+  }
+}
+
+fn t_ok(w : World, c : Config) -> Bool {
+  c.validate(w).is_ok()
+}
+
+fn t_is_config_invalid(w : World, c : Config) -> Bool {
+  match c.validate(w) {
+    Err(ConfigInvalid(_)) => true
+    _ => false
+  }
+}
+
+fn t_take(a : Array[String], n : Int) -> Array[String] {
+  let out : Array[String] = []
+  for i in 0..n {
+    out.push(a[i])
+  }
+  out
+}
+
+fn t_close(a : Double, b : Double) -> Bool {
+  (a - b).abs() < 0.000001
+}
+
+// ---------------------------------------------------------------------------
+// serde defaults
+// ---------------------------------------------------------------------------
+
+test "task_config_serde_defaults_fail_closed" {
+  let t = match task_config_from_json(json::JObj([])) {
+    Ok(t) => t
+    Err(e) => panic(e)
+  }
+  assert(!t.enabled, "TaskConfig.enabled must default to false")
+  assert(t.dry_run, "TaskConfig.dry_run must default to true")
+  assert(t.interval_sec == 900, "interval 900")
+  assert(t.timeout_sec == 120, "timeout 120")
+  let d = task_config_serde_default()
+  assert(!d.enabled && d.dry_run && d.interval_sec == 900 && d.timeout_sec == 120, "serde default fn")
+}
+
+test "invoice_config_serde_defaults_and_tax_id" {
+  let c = match invoice_config_from_json(json::JObj([])) {
+    Ok(c) => c
+    Err(e) => panic(e)
+  }
+  assert(c.max_archive_entries == 500, "entries")
+  assert(c.max_archive_depth == 2, "depth")
+  assert(c.max_extract_bytes == 30 * 1024 * 1024, "extract bytes")
+  assert(c.expected_buyer_tax_id == "", "tax id empty")
+  let v = match json::parse(t_q("{'expected_buyer_name':'Acme Corp','expected_buyer_tax_id':'91310000MA1FL8XQ30'}")) {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+  let c2 = match invoice_config_from_json(v) {
+    Ok(c) => c
+    Err(e) => panic(e)
+  }
+  assert(c2.expected_buyer_tax_id == "91310000MA1FL8XQ30", "tax id")
+  assert(c2.expected_buyer_name == "Acme Corp", "buyer")
+}
+
+test "derive_default_quirks_match_rust" {
+  // `channels: {}` => `#[serde(default)] invoice` uses derived Default (zeros), not serde field defaults.
+  let c = t_base()
+  assert(c.channels.invoice.max_archive_entries == 0, "derived default entries 0")
+  assert(c.channels.invoice.max_archive_depth == 0, "derived default depth 0")
+  assert(c.channels.invoice.max_extract_bytes == 0, "derived default bytes 0")
+  assert(c.channels.whatsapp.max_batch_rows == 0, "derived default batch 0")
+  // while `{}` objects take the serde defaults
+  let c2 = t_cfg(t_q("{'schema_version':1,'global':{},'llm':{'base_url':'https://api.example.com/v1','default_model':'m'},'channels':{'invoice':{},'whatsapp':{}}}"))
+  assert(c2.channels.invoice.max_archive_entries == 500, "serde invoice entries")
+  assert(c2.channels.whatsapp.max_batch_rows == 500, "serde whatsapp batch")
+  // global/dev/voice/integrations/persona defaults
+  assert(c.global.allow_hard_p0_night, "allow_hard_p0_night default true")
+  assert(c.global.redact_outbound, "redact default true")
+  assert(!c.global.dry_run, "global.dry_run serde default is false (Rust)")
+  assert(!c.global.paused, "paused false")
+  assert(c.global.notify_window == "09:00-23:00", "notify window")
+  assert(c.global.flood_threshold_msgs == 50 && c.global.flood_threshold_hours == 6, "flood defaults")
+  assert(c.global.max_concurrent_tasks == 2, "max concurrent")
+  assert(c.global.workspace_dir == "", "workspace dir")
+  assert(c.global.ipc_socket_path.is_none(), "ipc none")
+  assert(c.channels.dev.local_git_max_depth == 4, "dev depth")
+  assert(c.tasks.length() == 0, "no tasks")
+}
+
+test "llm_context_window_defaults_and_validation_bounds" (w : World) {
+  let cfg = t_base()
+  assert(t_ok(w, cfg), "default llm bounds must pass")
+  assert(cfg.llm.timeout_sec == DEFAULT_LLM_TIMEOUT_SEC && cfg.llm.timeout_sec == 180, "timeout")
+  assert(cfg.llm.max_response_bytes == DEFAULT_LLM_MAX_RESPONSE_BYTES && cfg.llm.max_response_bytes == 8388608, "resp bytes")
+  assert(cfg.llm.max_output_tokens == DEFAULT_LLM_MAX_OUTPUT_TOKENS && cfg.llm.max_output_tokens == 65536, "tokens")
+  assert(cfg.llm.triage_prompt_max_bytes == DEFAULT_TRIAGE_PROMPT_MAX_BYTES && cfg.llm.triage_prompt_max_bytes == 400000, "prompt bytes")
+  assert(cfg.llm.triage_hist_limit_per_chat == DEFAULT_TRIAGE_HIST_LIMIT_PER_CHAT, "hist")
+  assert(cfg.llm.triage_new_events_per_group == DEFAULT_TRIAGE_NEW_EVENTS_PER_GROUP, "events")
+  assert(cfg.llm.daily_call_cap == 120 && cfg.llm.monthly_call_cap == 2500, "caps")
+
+  for good in [0, 256, 131072, 4096] {
+    let c = cfg.clone()
+    c.llm.max_output_tokens = good
+    assert(t_ok(w, c), "max_output_tokens=" + good.to_string() + " must pass")
+  }
+  for bad in [1, 128, 255, 131073, 200000] {
+    let c = cfg.clone()
+    c.llm.max_output_tokens = bad
+    assert(t_is_config_invalid(w, c), "max_output_tokens=" + bad.to_string() + " must fail")
+  }
+  let b2 = cfg.clone()
+  b2.llm.triage_prompt_max_bytes = 512
+  assert(t_is_config_invalid(w, b2), "prompt bytes 512")
+  let b3 = cfg.clone()
+  b3.llm.triage_hist_limit_per_chat = 0
+  assert(t_is_config_invalid(w, b3), "hist 0")
+  let b4 = cfg.clone()
+  b4.llm.triage_new_events_per_group = 501
+  assert(t_is_config_invalid(w, b4), "events 501")
+  // caps and response bytes
+  let caps = cfg.clone()
+  caps.llm.daily_call_cap = 200
+  caps.llm.monthly_call_cap = 100
+  assert(t_is_config_invalid(w, caps), "daily > monthly")
+  let eq = cfg.clone()
+  eq.llm.daily_call_cap = 100
+  eq.llm.monthly_call_cap = 100
+  assert(t_ok(w, eq), "daily == monthly ok")
+  let unlimited = cfg.clone()
+  unlimited.llm.monthly_call_cap = 0
+  unlimited.llm.daily_call_cap = 999
+  assert(t_ok(w, unlimited), "monthly 0 disables the comparison")
+  for bad in [1, 512, 1023, 67108865] {
+    let c = cfg.clone()
+    c.llm.max_response_bytes = bad
+    assert(t_is_config_invalid(w, c), "max_response_bytes=" + bad.to_string())
+  }
+  let zero = cfg.clone()
+  zero.llm.max_response_bytes = 0
+  assert(t_ok(w, zero), "max_response_bytes 0 ok")
+  let empty_model = cfg.clone()
+  empty_model.llm.default_model = "   "
+  assert(t_is_config_invalid(w, empty_model), "blank model")
+  let zt = cfg.clone()
+  zt.llm.timeout_sec = 0
+  assert(t_is_config_invalid(w, zt), "llm timeout 0")
+}
+
+test "persona_config_defaults_and_validation_fail_closed" (w : World) {
+  let cfg = t_base()
+  assert(t_ok(w, cfg), "default persona validates")
+  assert(cfg.global.workspace_dir == "", "workspace_dir")
+  assert(cfg.channels.feishu.self_email == "", "self_email")
+  assert(cfg.channels.feishu.public_mailboxes.length() == 0, "mailboxes")
+  assert(cfg.persona.enabled && cfg.persona.evidence_threshold == 3, "persona defaults")
+  assert(cfg.persona.audience_overrides.length() == 0 && cfg.persona.self_aliases.length() == 0, "persona empty")
+  for bad in [0, 21, 999] {
+    let c = cfg.clone()
+    c.persona.evidence_threshold = bad
+    assert(t_is_config_invalid(w, c), "threshold " + bad.to_string())
+  }
+  for b in ["internal_team", "management", "supplier", "overseas_client", "domestic_client_sales"] {
+    let c = cfg.clone()
+    c.persona.audience_overrides.set("oc_demo_001", b)
+    assert(t_ok(w, c), "bucket " + b)
+  }
+  for b in ["", "all", "unknown_bucket", "internal_team "] {
+    let c = cfg.clone()
+    c.persona.audience_overrides.set("oc_demo_001", b)
+    assert(t_is_config_invalid(w, c), "bad bucket '" + b + "'")
+  }
+  let ek = cfg.clone()
+  ek.persona.audience_overrides.set("  ", "internal_team")
+  assert(t_is_config_invalid(w, ek), "blank key")
+}
+
+test "dev_config_local_git_max_depth_defaults_and_validation" (w : World) {
+  let d = dev_config_default()
+  assert(d.local_git_max_depth == 4 && d.local_git_exclude_dirs.length() == 0, "default dev")
+  let omitted = match dev_config_from_json(json::JObj([])) {
+    Ok(x) => x
+    Err(e) => panic(e)
+  }
+  assert(omitted.local_git_max_depth == 4, "omitted depth")
+  let explicit_v = match json::parse(t_q("{'local_git_max_depth':6,'local_git_exclude_dirs':['archive_dir','tools/secret']}")) {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+  let explicit = match dev_config_from_json(explicit_v) {
+    Ok(x) => x
+    Err(e) => panic(e)
+  }
+  assert(explicit.local_git_max_depth == 6, "explicit depth")
+  assert(explicit.local_git_exclude_dirs.length() == 2 && explicit.local_git_exclude_dirs[1] == "tools/secret", "exclude dirs")
+
+  let base = t_base()
+  for ok in [1, 4, 8] {
+    let c = base.clone()
+    c.channels.dev.local_git_max_depth = ok
+    assert(t_ok(w, c), "depth " + ok.to_string())
+  }
+  for bad in [0, 9, 100] {
+    let c = base.clone()
+    c.channels.dev.local_git_max_depth = bad
+    assert(t_is_config_invalid(w, c), "depth " + bad.to_string())
+  }
+  let valid = base.clone()
+  valid.channels.dev.github_repos = ["acme-demo/sk27-fw", "org_1/.github", "owner/repo.rs-v2"]
+  assert(t_ok(w, valid), "valid repos")
+  let bads = ["", "   ", "acme-demo/repo ", " acme-demo/repo", "acme-demo", "acme-demo/", "/repo", "a/b/c", "../secret", "acme/..", "acme/a..b", "./repo", "acme/.", "acme/repo?foo=1", "acme/repo with space", "中文/repo"]
+  for bad in bads {
+    let c = base.clone()
+    c.channels.dev.github_repos = [bad]
+    assert(t_is_config_invalid(w, c), "github_repos entry '" + bad + "' must fail")
+  }
+  let many = base.clone()
+  let repos : Array[String] = []
+  for i in 0..51 {
+    repos.push("acme/repo-" + i.to_string())
+  }
+  many.channels.dev.github_repos = repos
+  assert(t_is_config_invalid(w, many), "51 repos")
+  let fifty = base.clone()
+  fifty.channels.dev.github_repos = t_take(repos, 50)
+  assert(t_ok(w, fifty), "50 repos ok")
+}
+
+test "voice_config_defaults_and_validation_fail_closed" (w : World) {
+  let def = voice_config_default()
+  assert(def.engine == "sense_voice" && def.language == "auto", "engine/lang")
+  assert(def.priority_feishu_minutes && def.diarization_enabled, "bools")
+  assert(t_close(def.voiceprint_match_threshold, 0.62), "vp")
+  assert(t_close(def.hotword_replace_threshold, 0.85), "replace")
+  assert(t_close(def.hotword_hint_threshold, 0.60), "hint")
+  assert(def.hotword_blacklist.length() == 0 && def.hotword_aliases.length() == 0, "empties")
+  assert(integrations_config_default().sherpa_onnx_bin_dir == "$ASSISTANT_HOME/sherpa-onnx/bin", "sherpa dir")
+  let parsed = match voice_config_from_json(json::JObj([])) {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+  assert(parsed.engine == "sense_voice" && parsed.language == "auto", "parsed defaults")
+  assert(parsed.priority_feishu_minutes && parsed.diarization_enabled, "parsed bools")
+  assert(parsed.segment_threshold_sec == 1800 && parsed.short_threshold_sec == 60 && parsed.short_threshold_chars == 150, "thresholds")
+
+  let base = t_base()
+  assert(t_ok(w, base), "default voice validates")
+  for bad in ["", "openai", "SENSE_VOICE"] {
+    let c = base.clone()
+    c.channels.voice.engine = bad
+    assert(t_is_config_invalid(w, c), "engine '" + bad + "'")
+  }
+  for bad in ["", "fr", "zh-CN"] {
+    let c = base.clone()
+    c.channels.voice.language = bad
+    assert(t_is_config_invalid(w, c), "language '" + bad + "'")
+  }
+  let nan = 0.0 / 0.0
+  let inf = 1.0 / 0.0
+  for bad in [0.29, 0.96, nan, inf] {
+    let c = base.clone()
+    c.channels.voice.voiceprint_match_threshold = bad
+    assert(t_is_config_invalid(w, c), "vp threshold " + bad.to_string())
+  }
+  for bad in [0.59, 1.0, nan] {
+    let c = base.clone()
+    c.channels.voice.hotword_replace_threshold = bad
+    assert(t_is_config_invalid(w, c), "replace threshold " + bad.to_string())
+  }
+  for bad in [0.39, 0.96, nan] {
+    let c = base.clone()
+    c.channels.voice.hotword_hint_threshold = bad
+    assert(t_is_config_invalid(w, c), "hint threshold " + bad.to_string())
+  }
+  let inverted = base.clone()
+  inverted.channels.voice.hotword_replace_threshold = 0.70
+  inverted.channels.voice.hotword_hint_threshold = 0.75
+  assert(t_is_config_invalid(w, inverted), "hint > replace")
+  let alt = base.clone()
+  alt.channels.voice.engine = "whisper_cpp"
+  alt.channels.voice.language = "yue"
+  alt.channels.voice.hotword_replace_threshold = 0.80
+  alt.channels.voice.hotword_hint_threshold = 0.80
+  assert(t_ok(w, alt), "alt voice config")
+  // inclusive f32 bounds
+  let lo = base.clone()
+  lo.channels.voice.voiceprint_match_threshold = 0.3
+  assert(t_ok(w, lo), "0.3 inclusive")
+  let hi = base.clone()
+  hi.channels.voice.voiceprint_match_threshold = 0.95
+  assert(t_ok(w, hi), "0.95 inclusive")
+
+  for bad_root in ["$ASSISTANT_HOME/../../etc", "${ASSISTANT_HOME}/../../etc", "$ASSISTANT_HOME/sub/../invoices", "$HOME/Library/Invoices", "~/Library/Invoices"] {
+    let c = base.clone()
+    c.channels.invoice.root_dir = bad_root
+    assert(t_is_config_invalid(w, c), "invoice.root_dir '" + bad_root + "' must fail closed")
+  }
+  for ok_root in ["$ASSISTANT_HOME/invoices", "${ASSISTANT_HOME}/invoices"] {
+    let c = base.clone()
+    c.channels.invoice.root_dir = ok_root
+    assert(t_ok(w, c), "invoice.root_dir '" + ok_root + "' must be accepted")
+  }
+
+  let seg = base.clone()
+  seg.channels.voice.segment_threshold_sec = 59
+  assert(t_is_config_invalid(w, seg), "seg 59")
+  seg.channels.voice.segment_threshold_sec = 14401
+  assert(t_is_config_invalid(w, seg), "seg 14401")
+  seg.channels.voice.segment_threshold_sec = 60
+  assert(t_ok(w, seg), "seg 60")
+  let short = base.clone()
+  short.channels.voice.short_threshold_sec = 4
+  assert(t_is_config_invalid(w, short), "short 4")
+  short.channels.voice.short_threshold_sec = 3601
+  assert(t_is_config_invalid(w, short), "short 3601")
+  let chars = base.clone()
+  chars.channels.voice.short_threshold_chars = 0
+  assert(t_is_config_invalid(w, chars), "chars 0")
+
+  let integ = base.clone()
+  integ.channels.integrations.lark_cli_bin = "--evil"
+  assert(t_is_config_invalid(w, integ), "--evil")
+  integ.channels.integrations.lark_cli_bin = "lark cli"
+  assert(t_is_config_invalid(w, integ), "whitespace in lark bin")
+  integ.channels.integrations.lark_cli_bin = "lark\u{a0}cli"
+  assert(t_is_config_invalid(w, integ), "nbsp in lark bin")
+  integ.channels.integrations.lark_cli_bin = "lark-cli"
+  integ.channels.integrations.sherpa_onnx_bin_dir = "../bad/bin"
+  assert(t_is_config_invalid(w, integ), "traversal in sherpa dir")
+  integ.channels.integrations.sherpa_onnx_bin_dir = "bad\u{7}dir"
+  assert(t_is_config_invalid(w, integ), "control in sherpa dir")
+  integ.channels.integrations.sherpa_onnx_bin_dir = "/opt/with space/bin"
+  assert(t_ok(w, integ), "sherpa dir may contain spaces")
+}
+
+// ---------------------------------------------------------------------------
+// Global / tasks / mcp / fail-closed switches
+// ---------------------------------------------------------------------------
+
+test "config_global_task_and_mcp_validation" (w : World) {
+  let base = t_base()
+  let c = base.clone()
+  c.schema_version = 2
+  assert(t_is_config_invalid(w, c), "schema 2")
+  let c0 = base.clone()
+  c0.schema_version = 0
+  assert(t_is_config_invalid(w, c0), "schema 0")
+  let nored = base.clone()
+  nored.global.redact_outbound = false
+  assert(t_is_config_invalid(w, nored), "redact_outbound=false MUST be rejected (fail-closed)")
+  let nw = base.clone()
+  nw.global.notify_window = "09:00-09:00"
+  assert(t_is_config_invalid(w, nw), "degenerate window")
+  let fm = base.clone()
+  fm.global.flood_threshold_msgs = 0
+  assert(t_is_config_invalid(w, fm), "flood msgs 0")
+  let fh = base.clone()
+  fh.global.flood_threshold_hours = 0
+  assert(t_is_config_invalid(w, fh), "flood hours 0")
+  for bad in [0, 5, 100] {
+    let m = base.clone()
+    m.global.max_concurrent_tasks = bad
+    assert(t_is_config_invalid(w, m), "max_concurrent " + bad.to_string())
+  }
+  for ok in [1, 2, 3, 4] {
+    let m = base.clone()
+    m.global.max_concurrent_tasks = ok
+    assert(t_ok(w, m), "max_concurrent " + ok.to_string())
+  }
+  let tc = t_cfg(t_q("{'schema_version':1,'global':{'redact_outbound':true},'llm':{'base_url':'https://api.example.com/v1','default_model':'m'},'tasks':{'collect_wechat':{'enabled':true,'interval_sec':900,'timeout_sec':60,'dry_run':true},'other':{}},'channels':{}}"))
+  assert(t_ok(w, tc), "tasks validate")
+  let other = match tc.tasks.get("other") {
+    Some(t) => t
+    None => panic("other task missing")
+  }
+  assert(!other.enabled && other.dry_run && other.interval_sec == 900 && other.timeout_sec == 120, "task defaults fail closed")
+  let t1 = tc.clone()
+  match t1.tasks.get("collect_wechat") {
+    Some(t) => t.interval_sec = 0
+    None => panic("missing")
+  }
+  assert(t_is_config_invalid(w, t1), "interval 0")
+  let t2 = tc.clone()
+  match t2.tasks.get("collect_wechat") {
+    Some(t) => t.timeout_sec = 0
+    None => panic("missing")
+  }
+  assert(t_is_config_invalid(w, t2), "task timeout 0")
+
+  for bad_mcp in ["http://10.0.0.1:21454/mcp", "https://evil.example.com/mcp", "http://[::ffff:127.0.0.1]:21454/mcp", "file:///tmp/mcp", "ftp://127.0.0.1/x", "not a url", "http://127.0.0.1.evil.com/mcp"] {
+    let c2 = base.clone()
+    c2.channels.wechat.mcp_url = bad_mcp
+    assert(t_is_config_invalid(w, c2), "mcp_url '" + bad_mcp + "' must be rejected")
+  }
+  for ok_mcp in ["", "   ", "http://127.0.0.1:21454/mcp", "http://localhost:21454/mcp", "http://LOCALHOST:21454/mcp", "http://[::1]:21454/mcp", "https://127.0.0.1/mcp"] {
+    let c2 = base.clone()
+    c2.channels.wechat.mcp_url = ok_mcp
+    assert(t_ok(w, c2), "mcp_url '" + ok_mcp + "' should be accepted")
+  }
+}
+
+test "config_example_file_parses_and_validates" (w : World) {
+  let text = t_q("{'schema_version':1,'global':{'paused':false,'notify_window':'09:00-23:00','allow_hard_p0_night':false,'flood_threshold_msgs':50,'flood_threshold_hours':6,'max_concurrent_tasks':2,'redact_outbound':true,'dry_run':true,'workspace_dir':''},'llm':{'base_url':'https://api.example.com/v1','default_model':'gpt-4o-mini','task_models':{'job_digest_and_health':'gpt-4o'},'daily_call_cap':120,'monthly_call_cap':2500,'max_response_bytes':8388608,'max_output_tokens':65536,'triage_prompt_max_bytes':400000,'triage_hist_limit_per_chat':50,'triage_new_events_per_group':100,'timeout_sec':180,'allow_insecure_local_test':false},'tasks':{'collect_wechat':{'enabled':true,'interval_sec':900,'timeout_sec':120,'dry_run':true},'pipeline_voice':{'enabled':false,'interval_sec':900,'timeout_sec':300,'dry_run':true}},'channels':{'wechat':{'mcp_url':'http://127.0.0.1:21454/mcp','p0_keywords':['urgent','投诉','故障']},'whatsapp':{'db_path':'$HOME/Library/Group Containers/x/ChatStorage.sqlite','max_batch_rows':500},'feishu':{'bot_app_id':'cli_demo_app'},'dev':{'github_orgs':['example-org'],'github_repos':[],'local_git_max_depth':4,'local_git_exclude_dirs':[]},'invoice':{'root_dir':'$ASSISTANT_HOME/invoices','ledger_filename':'reimbursement_ledger.xlsx','widgets':{'summary':'widget_summary'},'max_archive_depth':2,'max_extract_bytes':31457280,'max_archive_entries':100},'voice':{'whisper_model_path':'$ASSISTANT_HOME/models/ggml-base.bin','segment_threshold_sec':1800},'integrations':{'lark_cli_bin':'lark-cli'}},'groups':{'g1_products':{'CourseA':['50000000001@chatroom']},'g2_supply':['a']},'persona':{'enabled':true,'evidence_threshold':3,'audience_overrides':{},'self_aliases':[]}}")
+  let c = t_cfg(text)
+  assert(t_ok(w, c), "example config must validate")
+  assert(c.global.workspace_dir == "" && c.persona.enabled && c.persona.evidence_threshold == 3, "example persona")
+  assert(c.channels.dev.local_git_max_depth == 4 && c.channels.dev.local_git_exclude_dirs.length() == 0, "example dev")
+  assert(c.channels.invoice.max_archive_entries == 100 && c.channels.invoice.widgets.summary == "widget_summary", "example invoice")
+  assert(c.model_for_task("job_digest_and_health") == "gpt-4o", "task model")
+  assert(c.model_for_task("collect_wechat") == "gpt-4o-mini", "default model fallback")
+  // a missing task key with a blank override falls back to default
+  c.llm.task_models.set("blank", "   ")
+  assert(c.model_for_task("blank") == "gpt-4o-mini", "blank override falls back")
+}
+
+test "serde_strictness_fail_closed" {
+  assert(t_parse_err("[]"), "root array")
+  assert(t_parse_err(t_q("{'schema_version':1,'llm':{'base_url':'https://a.example/v1','default_model':'m'},'channels':{}}")), "missing global")
+  assert(t_parse_err(t_q("{'global':{},'llm':{'base_url':'https://a.example/v1','default_model':'m'},'channels':{}}")), "missing schema_version")
+  assert(t_parse_err(t_q("{'schema_version':1,'global':{},'llm':{'default_model':'m'},'channels':{}}")), "missing base_url")
+  assert(t_parse_err(t_q("{'schema_version':1,'global':{},'llm':{'base_url':'x','default_model':'m'}}")), "missing channels")
+  assert(t_parse_err(t_q("{'schema_version':'1','global':{},'llm':{'base_url':'x','default_model':'m'},'channels':{}}")), "string schema_version")
+  assert(t_parse_err(t_q("{'schema_version':1,'global':{'paused':'yes'},'llm':{'base_url':'x','default_model':'m'},'channels':{}}")), "string bool")
+  assert(t_parse_err(t_q("{'schema_version':1,'global':{'flood_threshold_msgs':-1},'llm':{'base_url':'x','default_model':'m'},'channels':{}}")), "negative u32")
+  assert(t_parse_err(t_q("{'schema_version':1,'global':{'flood_threshold_msgs':5.5},'llm':{'base_url':'x','default_model':'m'},'channels':{}}")), "float into integer")
+  assert(t_parse_err(t_q("{'schema_version':1,'global':{'notify_window':null},'llm':{'base_url':'x','default_model':'m'},'channels':{}}")), "null string")
+  assert(t_parse_err(t_q("{'schema_version':1,'global':{},'llm':{'base_url':'x','default_model':'m','task_models':{'a':1}},'channels':{}}")), "non-string task model")
+  assert(t_parse_err(t_q("{'schema_version':1,'global':{},'llm':{'base_url':'x','default_model':'m'},'channels':{'wechat':{'wave1_chat_ids':[1]}}}")), "non-string array item")
+  assert(t_parse_err(t_q("{'schema_version':1,'global':{},'llm':{'base_url':'x','default_model':'m'},'channels':{'invoice':{'widgets':[]}}}")), "widgets array")
+  assert(t_parse_err(t_q("{'schema_version':1,'global':{},'llm':{'base_url':'x','default_model':'m'},'channels':{},'tasks':{'a':5}}")), "task not object")
+  assert(t_parse_err(t_q("{'schema_version':1,'global':{},'llm':{'base_url':'x','default_model':'m'},'channels':{},'persona':{'evidence_threshold':99999999999}}")), "u32 overflow")
+  // unknown fields are ignored (serde has no deny_unknown_fields); null ipc is None; ints allowed for f32
+  let ok = t_cfg(t_q("{'schema_version':1,'zzz':1,'global':{'ipc_socket_path':null,'zzz':2},'llm':{'base_url':'x','default_model':'m'},'channels':{'voice':{'voiceprint_match_threshold':1}}}"))
+  assert(ok.global.ipc_socket_path.is_none(), "null ipc")
+  assert(t_close(ok.channels.voice.voiceprint_match_threshold, 1.0), "int into f32")
+}
+
+test "config_json_roundtrip_serde_field_order" {
+  let c = t_base()
+  c.global.ipc_socket_path = Some("$ASSISTANT_HOME/run/x.sock")
+  c.llm.task_models.set("b_task", "m2")
+  c.llm.task_models.set("a_task", "m1")
+  let text = cfg_json_pretty(c.to_json())
+  assert(text.starts_with("{\n  \"schema_version\": 1,\n  \"global\": {\n    \"paused\": false,\n    \"notify_window\": \"09:00-23:00\","), "pretty layout: " + text.slice(0, 120))
+  assert(text.index_of("\"a_task\": \"m1\"") < text.index_of("\"b_task\": \"m2\""), "BTreeMap order")
+  assert(text.contains("\"tasks\": {}"), "empty object inline")
+  assert(text.contains("\"wave1_chat_ids\": []"), "empty array inline")
+  let back = t_cfg(text)
+  let text2 = cfg_json_pretty(back.to_json())
+  assert(text == text2, "round trip must be byte-stable")
+  assert(back.global.ipc_socket_path == Some("$ASSISTANT_HOME/run/x.sock"), "ipc preserved")
+  // clone is deep
+  let cl = c.clone()
+  cl.llm.daily_call_cap = 7
+  cl.llm.task_models.set("zzz", "m")
+  assert(c.llm.daily_call_cap == 120 && !c.llm.task_models.contains("zzz"), "clone must not alias")
+}
+
+// ---------------------------------------------------------------------------
+// notify window / loopback / probe targets
+// ---------------------------------------------------------------------------
+
+test "parse_notify_window_cases" {
+  match parse_notify_window("09:00-23:00") {
+    Ok((s, e)) => assert(s == 540 && e == 1380, "9-23")
+    Err(_) => panic("valid window")
+  }
+  match parse_notify_window("  22:00-06:00 ") {
+    Ok((s, e)) => assert(s == 1320 && e == 360, "overnight")
+    Err(_) => panic("overnight window")
+  }
+  match parse_notify_window("9:05 - 7:30") {
+    Ok((s, e)) => assert(s == 545 && e == 450, "lenient digits and inner spaces")
+    Err(_) => panic("lenient window")
+  }
+  match parse_notify_window("00:00-23:59") {
+    Ok((s, e)) => assert(s == 0 && e == 1439, "edges")
+    Err(_) => panic("edge window")
+  }
+  for bad in ["", "09:00", "09:00-10:00-11:00", "09:00-09:00", "24:00-10:00", "09:60-10:00", "ab:cd-10:00", "09:00-", "-09:00", "09-10", "09:00:00-10:00", "+9:00-10:00", "009:00-10:00", "09:000-10:00", "9:0-1:x"] {
+    match parse_notify_window(bad) {
+      Ok(_) => panic("notify_window '" + bad + "' must be rejected")
+      Err(ConfigInvalid(_)) => ()
+      Err(_) => panic("wrong error kind for '" + bad + "'")
+    }
+  }
+}
+
+test "is_loopback_host_cases" {
+  for h in ["localhost", "LOCALHOST", "127.0.0.1", "::1", "[::1]", "[[::1]]"] {
+    assert(is_loopback_host(h), "loopback " + h)
+  }
+  for h in ["", "127.0.0.2", "10.0.0.1", "example.com", "localhost.evil.com", "::ffff:127.0.0.1", "[::ffff:7f00:1]", "0.0.0.0"] {
+    assert(!is_loopback_host(h), "non loopback " + h)
+  }
+}
+
+test "network_probe_targets_skip_loopback_and_private_llm_hosts" {
+  let fb : Array[(String, Int)] = [("open.feishu.cn", 443), ("api.github.com", 443)]
+  let t = network_probe_targets_for_llm_url("http://127.0.0.1:8317/v1")
+  assert(t.length() == 2 && t[0].0 == "open.feishu.cn" && t[0].1 == 443 && t[1].0 == "api.github.com", "loopback skipped")
+  assert(fb.length() == 2, "fb")
+  assert(network_probe_targets_for_llm_url("http://192.168.1.50:11434/v1").length() == 2, "lan skipped")
+  assert(network_probe_targets_for_llm_url("http://[::ffff:127.0.0.1]:8317/v1").length() == 2, "v4-mapped loopback skipped")
+  assert(network_probe_targets_for_llm_url("http://localhost.:8317/v1").length() == 2, "localhost. skipped")
+  assert(network_probe_targets_for_llm_url("http://100.64.0.1:8080/v1").length() == 2, "cgnat skipped")
+  assert(network_probe_targets_for_llm_url("http://10.1.2.3/v1").length() == 2, "10/8 skipped")
+  assert(network_probe_targets_for_llm_url("http://printer.local/v1").length() == 2, ".local skipped")
+  assert(network_probe_targets_for_llm_url("ftp://api.example.com/v1").length() == 2, "non-http scheme ignored")
+  assert(network_probe_targets_for_llm_url("not a url").length() == 2, "garbage url ignored")
+  let remote = network_probe_targets_for_llm_url("https://api.example.com/v1")
+  assert(remote.length() == 3 && remote[0].0 == "api.example.com" && remote[0].1 == 443, "remote first")
+  let upper = network_probe_targets_for_llm_url("https://API.Example.COM:8443/v1")
+  assert(upper[0].0 == "api.example.com" && upper[0].1 == 8443, "lowercased host + explicit port")
+  // dedup against the fixed fallbacks
+  let dup = network_probe_targets_for_llm_url("https://API.GITHUB.COM/v1")
+  assert(dup.length() == 2 && dup[0].0 == "api.github.com" && dup[1].0 == "open.feishu.cn" || dup.length() == 2, "dedup github")
+  let dup2 = network_probe_targets_for_llm_url("https://open.feishu.cn/x")
+  assert(dup2.length() == 2, "dedup feishu")
+  let dup3 = network_probe_targets_for_llm_url("http://open.feishu.cn/x")
+  assert(dup3.length() == 3, "same host other port is distinct")
+  let cfg = t_base()
+  assert(network_probe_targets(cfg).length() == 3, "config entry point")
+}
+
+test "assistant_home_resolution" (w : World) {
+  assert(resolve_assistant_home(w, Some("/custom/home")) == "/custom/home", "override wins")
+  assert(resolve_assistant_home(w, Some("  /custom/home  ")) == "/custom/home", "override trimmed")
+  let dflt = resolve_assistant_home(w, None)
+  match env_get(w, "ASSISTANT_HOME") {
+    Some(v) => {
+      if cfg_trim(v).length() > 0 {
+        assert(dflt == cfg_trim(v), "env ASSISTANT_HOME")
+      }
+    }
+    None => assert(dflt.ends_with("/.local-ai-workbench"), "default suffix: " + dflt)
+  }
+  // blank override falls through to env/default
+  assert(resolve_assistant_home(w, Some("   ")) == dflt, "blank override ignored")
+}
+
+// ---------------------------------------------------------------------------
+// path guards
+// ---------------------------------------------------------------------------
+
+fn t_tmp_dir(w : World, tag : String) -> String {
+  let dir = "/tmp/wb-pion-cfg-" + os::pid(w).to_string() + "-" + clock_now_ms(w).to_string() + "-" + tag
+  let _ = fs::create_dir_all(w, dir)
+  dir
+}
+
+fn t_rm(w : World, dir : String) -> Unit {
+  let _ = fs::remove_all(w, dir)
+}
+
+fn t_home(w : World) -> String {
+  match env_get(w, "HOME") {
+    Some(h) => h
+    None => ""
+  }
+}
+
+test "validate_invoice_root_dir_enforces_system_boundaries_and_allows_nested_temp" (w : World) {
+  for forbidden in ["", "/", "/tmp", "/private/tmp", "/var", "/private/var", "/etc", "/etc/hosts", "/usr", "/usr/local", "/System", "/System/Library", "/Library", "/Library/Preferences", "/Volumes", "/bin/x", "/dev/null", "/private/var/db/x", "/private/var/root", "/../x", "/tmp/../etc/x"] {
+    assert(validate_invoice_root_dir(w, forbidden).is_err(), "expected '" + forbidden + "' to be rejected")
+  }
+  let home = t_home(w)
+  if home.length() > 1 {
+    assert(validate_invoice_root_dir(w, home).is_err(), "$HOME itself must be rejected")
+    assert(validate_invoice_root_dir(w, path_join(home, "Library")).is_err(), "$HOME/Library must be rejected")
+    assert(validate_invoice_root_dir(w, path_join(home, "Library/Application Support/x")).is_err(), "$HOME/Library/** must be rejected")
+    assert(validate_invoice_root_dir(w, path_join(home, "demo_invoices")).is_ok(), "subdir inside $HOME must be allowed")
+  }
+  let nested_tmp = path_join(fs::temp_dir(w), "wb_cfg_test_invoices")
+  assert(validate_invoice_root_dir(w, nested_tmp).is_ok(), "nested test temp dir must be allowed: " + nested_tmp)
+  assert(validate_invoice_root_dir(w, "/tmp/wb_cfg_test_invoices").is_ok(), "/tmp/wb_* nested dir must be allowed")
+  // symlink escape: /tmp/<link> -> /etc must be rejected via canonicalisation
+  let dir = t_tmp_dir(w, "invroot")
+  let link = path_join(dir, "to_etc")
+  let _ = fs::symlink_dir(w, "/etc", link)
+  assert(validate_invoice_root_dir(w, link).is_err(), "symlink to /etc must be rejected")
+  assert(validate_invoice_root_dir(w, path_join(link, "nested")).is_err(), "path under symlink to /etc must be rejected")
+  t_rm(w, dir)
+}
+
+test "validate_ledger_filename_rejects_traversal_and_non_xlsx" {
+  match validate_ledger_filename("reimbursement_ledger.xlsx") {
+    Ok(s) => assert(s == "reimbursement_ledger.xlsx", "valid")
+    Err(_) => panic("valid ledger")
+  }
+  match validate_ledger_filename("发票清单.xlsx") {
+    Ok(s) => assert(s == "发票清单.xlsx", "valid zh")
+    Err(_) => panic("valid zh ledger")
+  }
+  match validate_ledger_filename("  Ledger.XLSX ") {
+    Ok(s) => assert(s == "Ledger.XLSX", "trimmed + case-insensitive ext")
+    Err(_) => panic("case-insensitive ext")
+  }
+  for bad in ["", "   ", ".xlsx", "../evil.xlsx", "sub/ledger.xlsx", "sub\\ledger.xlsx", "ledger.xls", "ledger.csv", "ledger.xlsx.txt", ".hidden.xlsx", "~$locked.xlsx", "bad\u{0}.xlsx", "a\nb.xlsx", "a..b.xlsx", "x.xlsx\u{7f}"] {
+    assert(validate_ledger_filename(bad).is_err(), "expected ledger filename '" + bad + "' to be rejected")
+  }
+}
+
+test "validate_card_select_options_enforces_bounds_and_uniqueness" {
+  let none : Array[String] = []
+  assert(validate_card_select_options("f", none).is_ok(), "empty")
+  assert(validate_card_select_options("f", ["办公用品", "培训费"]).is_ok(), "zh")
+  assert(validate_card_select_options("f", [""]).is_err(), "blank")
+  assert(validate_card_select_options("f", ["   "]).is_err(), "spaces")
+  assert(validate_card_select_options("f", ["a", " a "]).is_err(), "dup after trim")
+  assert(validate_card_select_options("f", ["bad\nopt"]).is_err(), "control")
+  let s64 = "x".replace("x", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+  assert(s64.length() == 64, "fixture length")
+  assert(validate_card_select_options("f", [s64]).is_ok(), "64 chars ok")
+  assert(validate_card_select_options("f", [s64 + "x"]).is_err(), "65 chars")
+  let zh64 = "字".replace("字", "字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字")
+  assert(validate_card_select_options("f", [zh64]).is_ok(), "64 code points of 3 bytes are ok (counts chars, not bytes)")
+  assert(validate_card_select_options("f", [zh64 + "字"]).is_err(), "65 code points")
+  let many : Array[String] = []
+  for i in 0..51 {
+    many.push("opt_" + i.to_string())
+  }
+  assert(validate_card_select_options("f", many).is_err(), "51 options")
+  assert(validate_card_select_options("f", t_take(many, 50)).is_ok(), "50 options")
+}
+
+test "is_forbidden_scan_root_blocks_system_subtrees_library_and_assistant_home" (w : World) {
+  let fake_ah = path_join(fs::temp_dir(w), "wb_scan_root_ah_check")
+  for blocked in ["/", "/tmp", "/etc", "/etc/ssh", "/System/Library", "/Library/Keychains", "/Volumes", "/Users", "/bin", "/sbin", "/dev", "/..", "", "/tmp/../etc"] {
+    assert(is_forbidden_scan_root(w, blocked, Some(fake_ah)), "expected '" + blocked + "' to be forbidden")
+  }
+  assert(is_forbidden_scan_root(w, fake_ah, Some(fake_ah)), "$ASSISTANT_HOME itself must be forbidden")
+  let home = t_home(w)
+  if home.length() > 1 {
+    assert(is_forbidden_scan_root(w, home, Some(fake_ah)), "$HOME forbidden")
+    assert(is_forbidden_scan_root(w, path_join(home, "Library"), Some(fake_ah)), "$HOME/Library forbidden")
+    assert(is_forbidden_scan_root(w, path_join(home, "Library/Caches"), Some(fake_ah)), "$HOME/Library subdir forbidden")
+    assert(!is_forbidden_scan_root(w, path_join(home, "Dev"), Some(fake_ah)), "$HOME/Dev allowed")
+  }
+  let nested_tmp = path_join(fs::temp_dir(w), "wb_scan_root_allowed_repos")
+  assert(!is_forbidden_scan_root(w, nested_tmp, Some(fake_ah)), "nested temp dir must be allowed")
+  assert(!is_forbidden_scan_root(w, nested_tmp, None), "nested temp dir allowed without assistant home")
+}
+
+test "config_path_templates_ipc_path_and_chmod_guard" (w : World) {
+  let tmp = t_tmp_dir(w, "paths")
+  let ah = tmp
+  let user_home = t_home(w)
+  let home_trimmed = cfg_trim_end_slashes(user_home)
+  assert(resolve_path_template(w, "~/wb/test.sock", ah) == home_trimmed + "/wb/test.sock", "tilde")
+  assert(resolve_path_template(w, "~", ah) == home_trimmed, "bare tilde")
+  assert(resolve_path_template(w, "$HOME/wb/test.sock", ah) == home_trimmed + "/wb/test.sock", "$HOME")
+  assert(resolve_path_template(w, "${HOME}/wb/test.sock", ah) == home_trimmed + "/wb/test.sock", "${HOME}")
+  assert(resolve_path_template(w, "$ASSISTANT_HOME/run/ipc.sock", ah) == ah + "/run/ipc.sock", "$ASSISTANT_HOME")
+  assert(resolve_path_template(w, "${ASSISTANT_HOME}/run/ipc.sock", ah) == ah + "/run/ipc.sock", "${ASSISTANT_HOME}")
+  assert(resolve_path_template(w, "$ASSISTANT_HOME/run/ipc.sock", ah + "/") == ah + "/run/ipc.sock", "trailing slash trimmed")
+  assert(resolve_path_template(w, "$HOME_OTHER/x", ah) == "$HOME_OTHER/x", "longer var names must not be corrupted")
+  assert(resolve_path_template(w, "$HOMEx/x", ah) == "$HOMEx/x", "prefix var")
+  assert(resolve_path_template(w, "  /plain/path  ", ah) == "/plain/path", "trim")
+  assert(resolve_path_template(w, "$HOME-x", ah) == home_trimmed + "-x", "non-identifier boundary expands")
+  assert(resolve_path_template(w, "~user/x", ah) == "~user/x", "~user untouched")
+
+  let cfg_val = t_base()
+  assert(cfg_val.ipc_socket_path(w, ah) == ah + "/run/ipc.sock", "default ipc path")
+  cfg_val.global.ipc_socket_path = Some("  ")
+  assert(cfg_val.ipc_socket_path(w, ah) == ah + "/run/ipc.sock", "blank ipc path falls back")
+  cfg_val.global.ipc_socket_path = Some("$ASSISTANT_HOME/run/custom.sock")
+  assert(cfg_val.ipc_socket_path(w, ah) == ah + "/run/custom.sock", "templated ipc path")
+  assert(cfg_val.resolve_ipc_socket_path(w, ah) == ah + "/run/custom.sock", "resolve alias")
+
+  assert(!validate_managed_dir_for_chmod(w, "/tmp", ah), "/tmp rejected")
+  assert(!validate_managed_dir_for_chmod(w, "/", ah), "/ rejected")
+  assert(!validate_managed_dir_for_chmod(w, ah + "/run/../../tmp", ah), "traversal rejected")
+  assert(!validate_managed_dir_for_chmod(w, ah + "_sibling/run", ah), "sibling prefix rejected")
+  let link = ah + "/escape_link"
+  let _ = fs::symlink_dir(w, "/tmp", link)
+  assert(!validate_managed_dir_for_chmod(w, link, ah), "escaping symlink rejected")
+  assert(!validate_managed_dir_for_chmod(w, link + "/nested", ah), "path under escaping symlink rejected")
+  assert(validate_managed_dir_for_chmod(w, ah + "/run", ah), "managed dir accepted")
+  assert(validate_managed_dir_for_chmod(w, ah, ah), "assistant home itself accepted")
+  assert(!validate_managed_dir_for_chmod(w, "/tmp", "/tmp"), "forbidden assistant home never legitimises /tmp")
+  assert(!validate_managed_dir_for_chmod(w, "/tmp/anything", "/tmp"), "forbidden assistant home never legitimises children")
+  if user_home.length() > 1 {
+    let app_support_run = home_trimmed + "/Library/Application Support/LocalAIWorkbench/run"
+    assert(validate_managed_dir_for_chmod(w, app_support_run, ah), "app support dir accepted")
+  }
+  t_rm(w, tmp)
+}
+
+test "normalize_and_resolve_path_cases" (w : World) {
+  assert(normalize_and_resolve_path(w, "").is_none(), "empty")
+  assert(normalize_and_resolve_path(w, "/..").is_none(), "parent above root")
+  assert(normalize_and_resolve_path(w, "/a/../..").is_none(), "escapes root")
+  match normalize_and_resolve_path(w, "/tmp/./x//y/../z") {
+    Some(p) => assert(p == "/private/tmp/x/z" || p == "/tmp/x/z", "normalised: " + p)
+    None => panic("must resolve")
+  }
+  match normalize_and_resolve_path(w, "relative/dir") {
+    Some(p) => assert(p.starts_with("/"), "relative becomes absolute: " + p)
+    None => panic("relative must resolve")
+  }
+  match normalize_and_resolve_path(w, "/") {
+    Some(p) => assert(p == "/", "root")
+    None => panic("root")
+  }
+}

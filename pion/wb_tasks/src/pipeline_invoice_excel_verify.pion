@@ -1,0 +1,154 @@
+/// R23. The append helper only reports an aggregate count. A zero may be an
+/// idempotent retry, and multiple hits can belong to a single backfill key.
+import "wb_core"
+import "json"
+import "zip"
+import "xml"
+
+fn inv_xlsx_xml(z : zip::ZipReader, path : String) -> Result[xml::Document,wb_core::CoreError] {
+  let raw = match z.open_by_name(path) {
+    Ok(b) => b.to_string()
+    Err(e) => return Err(wb_core::Proc("cannot read ledger part " + path + ": " + e.to_string()))
+  }
+  match xml::Document::parse(raw) {
+    Ok(doc) => Ok(doc)
+    Err(e) => Err(wb_core::Proc("invalid ledger XML: " + e.to_string()))
+  }
+}
+
+// Match excel_append.py's choice of 发票清单, falling back to the active sheet.
+fn inv_xlsx_sheet(z : zip::ZipReader) -> Result[xml::Document,wb_core::CoreError] {
+  let book = inv_xlsx_xml(z,"xl/workbook.xml")?
+  let mut active = 0
+  let sheets : Array[String] = []
+  let mut selected = ""
+  for node in book.descendants() {
+    if node.has_tag_name("workbookView") {
+      active = node.attribute("activeTab").unwrap_or("0").to_int().unwrap_or(-1)
+    }
+    if !node.has_tag_name("sheet") { continue }
+    let rid = node.attribute_ns("http://schemas.openxmlformats.org/officeDocument/2006/relationships","id").unwrap_or("")
+    sheets.push(rid)
+    if node.attribute("name").unwrap_or("") == "发票清单" { selected = rid }
+  }
+  if selected.is_empty() && active >= 0 && active < sheets.length() { selected = sheets[active] }
+  if selected.is_empty() { return Err(wb_core::Proc("ledger has no active worksheet")) }
+  let rels = inv_xlsx_xml(z,"xl/_rels/workbook.xml.rels")?
+  for rel in rels.root_element().children() {
+    if !rel.has_tag_name("Relationship") || rel.attribute("Id").unwrap_or("") != selected { continue }
+    let t = rel.attribute("Target").unwrap_or("")
+    if t.contains("..") || t.contains(":") || rel.attribute("TargetMode").unwrap_or("") == "External" { break }
+    let path = if t.starts_with("/") { t.slice(1,t.length()) } else { "xl/" + t }
+    if !path.starts_with("xl/worksheets/") { break }
+    return inv_xlsx_xml(z,path)
+  }
+  Err(wb_core::Proc("missing worksheet relationship in ledger"))
+}
+
+fn inv_xlsx_text(node : xml::Node) -> String {
+  let sb = StringBuilder()
+  for part in node.descendants() {
+    if part.has_tag_name("t") { sb.write_string(part.text().unwrap_or("")) }
+  }
+  sb.to_string()
+}
+
+fn inv_xlsx_cell(c : xml::Node, shared : Array[String]) -> Result[String,wb_core::CoreError] {
+  let typ = c.attribute("t").unwrap_or("")
+  let mut value = ""
+  for part in c.children() {
+    if part.has_tag_name("f") { return Ok("") }
+    if part.has_tag_name("v") { value = part.text().unwrap_or("") }
+  }
+  if typ == "inlineStr" { return Ok(inv_xlsx_text(c)) }
+  if typ == "s" {
+    let ix = value.to_int().unwrap_or(-1)
+    if ix < 0 || ix >= shared.length() { return Err(wb_core::Proc("ledger string out of bounds")) }
+    return Ok(shared[ix])
+  }
+  Ok(value)
+}
+
+fn inv_xlsx_equal(raw : String, target : String) -> Bool {
+  let t = target.trim()
+  if raw == t { return true }
+  if t.is_empty() { return false }
+  // The helper escapes spreadsheet formula prefixes before writing.
+  (t[0] == 61 || t[0] == 43 || t[0] == 45 || t[0] == 64 || target.starts_with("\t") || target.starts_with("\r")) &&
+    (raw == "'" + t || raw == ("'" + target).trim())
+}
+
+fn inv_xlsx_matches(row : Map[String,String], request : json::JsonValue, backfill : Bool) -> Bool {
+  let kind = col_str(request,"doc_kind").trim()
+  let etc = kind == "etc_trans"
+  if (row.get("凭证类型").unwrap_or("") == "etc_trans") != etc { return false }
+  let number = col_str(request,"invoice_number")
+  let code = col_str(request,"invoice_code")
+  let msg = col_str(request,"source_msg_id")
+  let file = col_str(request,"filename")
+  let row_number = row.get("发票号码").unwrap_or("")
+  if !etc && !number.trim().is_empty() {
+    let row_code = row.get("发票代码").unwrap_or("")
+    if !inv_xlsx_equal(row_number,number) || (!inv_xlsx_equal(row_code,code) &&
+      !(backfill && (row_code.is_empty() || code.trim().is_empty()))) { return false }
+  } else {
+    if !etc && !row_number.is_empty() { return false }
+    if file.trim().is_empty() && msg.trim().is_empty() { return false }
+    if !inv_xlsx_equal(row.get("原消息ID").unwrap_or(""),msg) ||
+      !inv_xlsx_equal(row.get("文件名").unwrap_or(""),file) { return false }
+  }
+  let status = col_str(request,"status")
+  let approval = col_str(request,"approval_instance_code")
+  if backfill && status.trim().is_empty() && approval.trim().is_empty() { return false }
+  if !status.trim().is_empty() && !inv_xlsx_equal(row.get("报销状态").unwrap_or(""),status) { return false }
+  if !approval.trim().is_empty() && !inv_xlsx_equal(row.get("飞书审批单号").unwrap_or(""),approval) { return false }
+  true
+}
+
+fn inv_xlsx_verify(w : World, path : String, requests : Array[json::JsonValue], backfill : Bool) -> Result[Array[Bool],wb_core::CoreError] {
+  let data = inv_read_bytes(w,path,134217728)?
+  let limits = zip::Limits::{ ..zip::Limits::default(),max_entries:8192,max_entry_size:67108864L,max_total_size:268435456L }
+  let z = match zip::ZipReader::open_with_limits(data,limits) {
+    Ok(r) => r
+    Err(e) => return Err(wb_core::Proc("cannot verify ledger: " + e.to_string()))
+  }
+  let sheet = inv_xlsx_sheet(z)?
+  let shared : Array[String] = []
+  if z.find_index("xl/sharedStrings.xml") is Some(_) {
+    let strings = inv_xlsx_xml(z,"xl/sharedStrings.xml")?
+    for s in strings.root_element().children() { if s.has_tag_name("si") { shared.push(inv_xlsx_text(s)) } }
+  }
+  let matched : Array[Bool] = []
+  for _ in requests { matched.push(false) }
+  let headers : Map[String,String] = Map::new()
+  for body in sheet.root_element().children() {
+    if !body.has_tag_name("sheetData") { continue }
+    for r in body.children() {
+      if !r.has_tag_name("row") { continue }
+      let header = r.attribute("r").unwrap_or("") == "1"
+      let row : Map[String,String] = Map::new()
+      for c in r.children() {
+        if !c.has_tag_name("c") { continue }
+        let ref = c.attribute("r").unwrap_or("")
+        let mut pos = 0
+        while pos < ref.length() && ref[pos] >= 65 && ref[pos] <= 90 { pos += 1 }
+        if pos == 0 { continue }
+        let col = ref.slice(0,pos)
+        if header { headers.set(col,inv_xlsx_cell(c,shared)?.trim()) }
+        else if headers.get(col) is Some(h) {
+          if ["发票号码","发票代码","文件名","原消息ID","凭证类型","报销状态","飞书审批单号"].contains(h) {
+            row.set(h,inv_xlsx_cell(c,shared)?.trim())
+          }
+        }
+      }
+      if header { continue }
+      for i in 0..requests.length() {
+        if !matched[i] && inv_xlsx_matches(row,requests[i],backfill) {
+          matched[i] = true
+          break
+        }
+      }
+    }
+  }
+  Ok(matched)
+}

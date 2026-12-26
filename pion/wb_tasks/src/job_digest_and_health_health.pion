@@ -1,0 +1,829 @@
+///| Wave 3C (`tasks/src/job_digest_and_health.rs`): hourly health check, fail-closed `lark-cli`
+///| auth JSON validator, loopback-only WeChat MCP probe (`validate_loopback_mcp_url`), TCC WhatsApp
+///| probe, Whisper model probe, `gh` probe, resource/DB/quota checks, and hot SQLite backup.
+
+import "fetch"
+import "fs"
+import "json"
+import "os"
+import "wb_core"
+
+enum JdhHelperBinState {
+  HelperExecutable(String)
+  HelperMissing
+  HelperInvalid
+}
+
+struct JdhMcpProbeAcc {
+  mut status : Int
+  mut content_type : String
+  sb : StringBuilder
+  mut total : Int
+  mut rejected : Bool
+}
+
+fn jdh_fmt_1dp(dval : Double) -> String {
+  let neg = dval < 0.0
+  let abs_v = if neg { 0.0 - dval } else { dval }
+  let tenths = (abs_v * 10.0 + 0.5).to_int64()
+  let whole = tenths / 10L
+  let frac = tenths % 10L
+  (if neg { "-" } else { "" }) + whole.to_string() + "." + frac.to_string()
+}
+
+fn jdh_resolve_probe_bin(w : World, raw : String, assistant_home : String) -> Option[String] {
+  let trimmed = ctx_trim(raw)
+  if trimmed.length() == 0 {
+    return None
+  }
+  if trimmed.starts_with("~/") ||
+    trimmed == "~" ||
+    trimmed.contains("$HOME") ||
+    trimmed.contains("${HOME}") ||
+    trimmed.contains("$ASSISTANT_HOME") ||
+    trimmed.contains("${ASSISTANT_HOME}") {
+    Some(wb_core::resolve_path_template(w, trimmed, assistant_home))
+  } else {
+    Some(trimmed)
+  }
+}
+
+fn jdh_is_executable_regular_file(w : World, path : String) -> Bool {
+  match fs::try_stat(w, path) {
+    Ok(Some(meta)) => {
+      match meta.kind {
+        fs::FileKind::File => meta.is_exec || (meta.mode & 73) != 0
+        _ => false
+      }
+    }
+    _ => false
+  }
+}
+
+fn jdh_resolve_helper_bin_state(w : World, raw_bin : String, assistant_home : String) -> JdhHelperBinState {
+  let bin = match jdh_resolve_probe_bin(w, raw_bin, assistant_home) {
+    Some(b) => b
+    None => return HelperMissing
+  }
+  if bin.contains("/") {
+    return match fs::try_stat(w, bin) {
+      Ok(Some(meta)) => {
+        match meta.kind {
+          fs::FileKind::File => {
+            if meta.is_exec || (meta.mode & 73) != 0 {
+              HelperExecutable(bin)
+            } else {
+              HelperInvalid
+            }
+          }
+          _ => HelperInvalid
+        }
+      }
+      Ok(None) => HelperMissing
+      Err(_) => HelperInvalid
+    }
+  }
+  let path_env = env_get(w, "PATH").unwrap_or("")
+  if path_env.length() > 0 {
+    for dir in path_env.split(":") {
+      if dir.length() == 0 {
+        continue
+      }
+      let cand = wb_core::path_join(dir, bin)
+      if jdh_is_executable_regular_file(w, cand) {
+        return HelperExecutable(cand)
+      }
+    }
+  }
+  HelperMissing
+}
+
+fn jdh_is_sqlite_magic_16(buf : Bytes) -> Bool {
+  if buf.length() < 16 {
+    return false
+  }
+  let magic = "SQLite format 3"
+  for i in 0..15 {
+    if buf[i].to_int() != magic[i] {
+      return false
+    }
+  }
+  buf[15].to_int() == 0
+}
+
+/// Read-only direct SQLite header check using `try_lstat` + `open_read_nofollow` (refuses symlinks,
+/// never opens via SQLite so mtime/size/WAL are never touched).
+fn jdh_probe_tcc_whatsapp_direct(w : World, path : String) -> Bool {
+  match fs::try_lstat(w, path) {
+    Ok(Some(meta)) => {
+      match meta.kind {
+        fs::FileKind::File => {
+          if meta.size < 16L {
+            return false
+          }
+        }
+        _ => return false
+      }
+    }
+    _ => return false
+  }
+  let file = match fs::open_read_nofollow(w, path) {
+    Ok(f) => f
+    Err(_) => return false
+  }
+  match fs::file_metadata(w, file) {
+    Ok(meta) => {
+      match meta.kind {
+        fs::FileKind::File => {
+          if meta.size < 16L {
+            let _ = fs::close(w, file)
+            return false
+          }
+        }
+        _ => {
+          let _ = fs::close(w, file)
+          return false
+        }
+      }
+    }
+    Err(_) => {
+      let _ = fs::close(w, file)
+      return false
+    }
+  }
+  let buf = Bytes::new(16)
+  let mut got = 0
+  while got < 16 {
+    match fs::read_into(w, file, buf, got, 16 - got) {
+      Ok(0) => break
+      Ok(n) => got += n
+      Err(_) => {
+        let _ = fs::close(w, file)
+        return false
+      }
+    }
+  }
+  let _ = fs::close(w, file)
+  got == 16 && jdh_is_sqlite_magic_16(buf)
+}
+
+fn jdh_probe_tcc_whatsapp_ok(
+  w : World,
+  raw_db_path : String,
+  raw_helper_bin : String,
+  assistant_home : String,
+) -> Bool {
+  let trimmed = ctx_trim(raw_db_path)
+  if trimmed.length() == 0 {
+    return false
+  }
+  let db_path = wb_core::resolve_path_template(w, trimmed, assistant_home)
+  match jdh_resolve_helper_bin_state(w, raw_helper_bin, assistant_home) {
+    HelperExecutable(helper_bin) => {
+      let req = wb_core::ProcRequest::{
+        program: helper_bin,
+        args: ["whatsapp-read", "--db", db_path, "--after-pk", "0", "--sessions-only"],
+        cwd: "",
+        extra_env: [],
+        timeout_ms: 3000,
+        max_output_bytes: 262144,
+      }
+      match wb_core::run_command(w, req) {
+        Ok(out) => {
+          if out.timed_out || out.output_truncated || out.exit_code != 0 {
+            return false
+          }
+          let text = out.stdout.to_string()
+          if !wb_core::llm_is_valid_utf8(text) {
+            return false
+          }
+          match json::parse(text) {
+            Ok(v) => pla_as_bool(pla_get(v, "ok")) == Some(true)
+            Err(_) => false
+          }
+        }
+        Err(wb_core::NotFound(_)) => jdh_probe_tcc_whatsapp_direct(w, db_path)
+        Err(wb_core::Io(msg)) => {
+          let ml = wb_core::ascii_lower(msg)
+          if ml.contains("not found") || ml.contains("no such file") {
+            jdh_probe_tcc_whatsapp_direct(w, db_path)
+          } else {
+            false
+          }
+        }
+        Err(_) => false
+      }
+    }
+    HelperMissing => jdh_probe_tcc_whatsapp_direct(w, db_path)
+    HelperInvalid => false
+  }
+}
+
+fn jdh_probe_whisper_model_ok(w : World, raw_path : String, assistant_home : String) -> Bool {
+  let trimmed = ctx_trim(raw_path)
+  if trimmed.length() == 0 {
+    return false
+  }
+  let path = wb_core::resolve_path_template(w, trimmed, assistant_home)
+  match fs::try_stat(w, path) {
+    Ok(Some(meta)) => {
+      match meta.kind {
+        fs::FileKind::File => meta.size > 0L
+        _ => false
+      }
+    }
+    _ => false
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Loopback-only WeChat MCP Initialize Probe
+// ---------------------------------------------------------------------------
+
+fn jdh_json_is_non_null(v : Option[json::JsonValue]) -> Bool {
+  match v {
+    Some(json::JNull) | None => false
+    Some(_) => true
+  }
+}
+
+fn jdh_mcp_jsonrpc_has_error(jv : json::JsonValue) -> Bool {
+  if !pla_is_object(jv) {
+    return false
+  }
+  jdh_json_is_non_null(pla_get(jv, "error"))
+}
+
+fn jdh_mcp_jsonrpc_init_ok(jv : json::JsonValue) -> Bool {
+  if !pla_is_object(jv) {
+    return false
+  }
+  pla_as_str(pla_get(jv, "jsonrpc")) == Some("2.0") &&
+    !jdh_json_is_non_null(pla_get(jv, "error")) &&
+    jdh_json_is_non_null(pla_get(jv, "result"))
+}
+
+fn jdh_flush_mcp_sse_event(lines : Array[String]) -> (Bool, Bool) {
+  if lines.length() == 0 {
+    return (true, false)
+  }
+  let payload = ctx_trim(lines.join("\n"))
+  let mut failed = false
+  let mut saw_ok = false
+  if payload.length() > 0 && payload != "[DONE]" {
+    match json::parse(payload) {
+      Ok(jv) => {
+        if jdh_mcp_jsonrpc_has_error(jv) {
+          failed = true
+        } else if jdh_mcp_jsonrpc_init_ok(jv) {
+          saw_ok = true
+        }
+      }
+      Err(_) => {
+        for single in lines {
+          let s = ctx_trim(single)
+          if s.length() == 0 || s == "[DONE]" {
+            continue
+          }
+          if json::parse(s) is Ok(jv) {
+            if jdh_mcp_jsonrpc_has_error(jv) {
+              failed = true
+              break
+            }
+            if jdh_mcp_jsonrpc_init_ok(jv) {
+              saw_ok = true
+            }
+          }
+        }
+      }
+    }
+  }
+  lines.clear()
+  (!failed, saw_ok)
+}
+
+fn jdh_wechat_mcp_init_response_ok(content_type : String, body : String) -> Bool {
+  if !wb_core::llm_is_valid_utf8(body) {
+    return false
+  }
+  let trimmed = pla_trim_start(body)
+  if content_type.contains("text/event-stream") || trimmed.starts_with("event:") || trimmed.starts_with("data:") {
+    let mut saw_ok = false
+    let data_lines : Array[String] = []
+    for line in pla_lines(body) {
+      let t = ctx_trim(line)
+      if t.length() == 0 {
+        let (ok_cont, event_ok) = jdh_flush_mcp_sse_event(data_lines)
+        if !ok_cont {
+          return false
+        }
+        if event_ok {
+          saw_ok = true
+        }
+        continue
+      }
+      if t.starts_with("data:") {
+        data_lines.push(ctx_trim(t.slice(5, t.length())))
+      }
+    }
+    let (ok_cont, event_ok) = jdh_flush_mcp_sse_event(data_lines)
+    if !ok_cont {
+      return false
+    }
+    if event_ok {
+      saw_ok = true
+    }
+    return saw_ok
+  }
+  match json::parse(body) {
+    Ok(jv) => jdh_mcp_jsonrpc_init_ok(jv)
+    Err(_) => false
+  }
+}
+
+fn jdh_probe_wechat_mcp_ok(w : World, raw_url : String) -> Bool {
+  let trimmed = ctx_trim(raw_url)
+  if trimmed.length() == 0 {
+    return false
+  }
+  let u = match validate_loopback_mcp_url(trimmed) {
+    Ok(valid) => valid
+    Err(_) => return false
+  }
+  let req = fetch::minimal("POST", u.as_str())
+  fetch::allow_http(req)
+  fetch::no_proxy(req)
+  fetch::no_redirects(req)
+  req.connect_timeout_ms = 2000
+  req.timeout_ms = 2000
+  req.read_timeout_ms = 2000
+  req.max_body_bytes = JDH_MAX_HEALTH_MCP_RESPONSE_BYTES.to_int64()
+  if fetch::set_header(req, "Accept", "application/json, text/event-stream").is_err() {
+    return false
+  }
+  if fetch::set_header(req, "Mcp-Protocol-Version", JDH_HEALTH_MCP_PROTOCOL_VERSION).is_err() {
+    return false
+  }
+  if fetch::set_header(req, "Content-Type", "application/json").is_err() {
+    return false
+  }
+  let init_body = json::stringify(json::JObj([
+    json::field("jsonrpc", json::JStr("2.0")),
+    json::field("id", json::JInt(1L)),
+    json::field("method", json::JStr("initialize")),
+    json::field("params", json::JObj([
+      json::field("protocolVersion", json::JStr(JDH_HEALTH_MCP_PROTOCOL_VERSION)),
+      json::field("capabilities", json::JObj([])),
+      json::field("clientInfo", json::JObj([
+        json::field("name", json::JStr("local-ai-workbench")),
+        json::field("version", json::JStr("0.1.0")),
+      ])),
+    ])),
+  ]))
+  fetch::set_body_string(req, init_body)
+
+  let acc = JdhMcpProbeAcc::{
+    status: 0,
+    content_type: "",
+    sb: StringBuilder::with_capacity(512),
+    total: 0,
+    rejected: false,
+  }
+  let max = JDH_MAX_HEALTH_MCP_RESPONSE_BYTES
+  let res = fetch::send_stream_head(
+    w,
+    req,
+    fn(head : fetch::ResponseHead) -> Result[Unit, String] {
+      acc.status = head.status
+      acc.content_type = wb_core::ascii_lower(fetch::headers_get(head.headers, "content-type").unwrap_or(""))
+      if head.status < 200 || head.status >= 300 {
+        acc.rejected = true
+        return Err("non-2xx")
+      }
+      if head.content_length > max.to_int64() {
+        acc.rejected = true
+        return Err("content-length exceeds 64KiB")
+      }
+      Ok(())
+    },
+    fn(chunk : Bytes) -> Result[Unit, String] {
+      if acc.total + chunk.length() > max {
+        acc.rejected = true
+        return Err("body exceeds 64KiB")
+      }
+      acc.total += chunk.length()
+      acc.sb.write_bytes(chunk)
+      Ok(())
+    },
+  )
+  if res.is_err() || acc.rejected || acc.status < 200 || acc.status >= 300 {
+    return false
+  }
+  jdh_wechat_mcp_init_response_ok(acc.content_type, acc.sb.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// lark-cli & gh Auth Probes
+// ---------------------------------------------------------------------------
+
+fn jdh_requires_lark_user_identity(config : wb_core::Config) -> Bool {
+  wb_core::feishu_config_requires_user_identity(config)
+}
+
+fn jdh_lark_map_reports_failure(obj : json::JsonValue) -> Bool {
+  if pla_as_bool(pla_get(obj, "ok")) == Some(false) ||
+    pla_as_bool(pla_get(obj, "logged_in")) == Some(false) ||
+    pla_as_bool(pla_get(obj, "loggedIn")) == Some(false) ||
+    pla_as_bool(pla_get(obj, "authenticated")) == Some(false) {
+    return true
+  }
+  if pla_get(obj, "code") is Some(json::JInt(code)) {
+    if code != 0L {
+      return true
+    }
+  }
+  if pla_get(obj, "error") is Some(err) {
+    let benign = match err {
+      json::JNull => true
+      json::JBool(false) => true
+      json::JStr(s) => ctx_trim(s).length() == 0
+      _ => false
+    }
+    if !benign {
+      return true
+    }
+  }
+  false
+}
+
+fn jdh_lark_identity_token_bad(id_obj : json::JsonValue) -> Bool {
+  let raw_status = match pla_as_str(pla_get(id_obj, "tokenStatus")) {
+    Some(s) => Some(s)
+    None => pla_as_str(pla_get(id_obj, "token_status"))
+  }
+  match raw_status {
+    Some("expired") | Some("invalid") | Some("revoked") => true
+    _ => false
+  }
+}
+
+fn jdh_lark_map_reports_positive(obj : json::JsonValue) -> Bool {
+  pla_as_bool(pla_get(obj, "logged_in")) == Some(true) ||
+    pla_as_bool(pla_get(obj, "loggedIn")) == Some(true) ||
+    pla_as_bool(pla_get(obj, "authenticated")) == Some(true)
+}
+
+/// Fail-closed `lark-cli auth status --json` validator over UTF-8 text.
+pub fn lark_auth_status_json_str_ok(text : String, require_user_identity : Bool) -> Bool {
+  if !wb_core::llm_is_valid_utf8(text) {
+    return false
+  }
+  let jv = match json::parse(text) {
+    Ok(v) => v
+    Err(_) => return false
+  }
+  if !pla_is_object(jv) {
+    return false
+  }
+  if jdh_lark_map_reports_failure(jv) {
+    return false
+  }
+  let data_obj : Option[json::JsonValue] = match pla_get(jv, "data") {
+    Some(d) => if pla_is_object(d) { Some(d) } else { None }
+    None => None
+  }
+  if data_obj is Some(data) {
+    if jdh_lark_map_reports_failure(data) {
+      return false
+    }
+  }
+
+  let identities_val : Option[json::JsonValue] = match pla_get(jv, "identities") {
+    Some(iv) => Some(iv)
+    None => {
+      match data_obj {
+        Some(d) => pla_get(d, "identities")
+        None => None
+      }
+    }
+  }
+  if identities_val is Some(identities) {
+    if !pla_is_object(identities) {
+      return false
+    }
+    let bot_ok = match pla_get(identities, "bot") {
+      Some(bot) => {
+        pla_is_object(bot) &&
+          pla_as_bool(pla_get(bot, "available")) == Some(true) &&
+          (match pla_as_str(pla_get(bot, "status")) {
+            Some("ready") | Some("ok") | Some("logged_in") => true
+            _ => false
+          }) &&
+          !jdh_lark_identity_token_bad(bot)
+      }
+      None => false
+    }
+    let user_ok = match pla_get(identities, "user") {
+      Some(user) => {
+        pla_is_object(user) &&
+          pla_as_bool(pla_get(user, "available")) == Some(true) &&
+          (match pla_as_str(pla_get(user, "status")) {
+            Some("ready") | Some("needs_refresh") | Some("ok") | Some("logged_in") => true
+            _ => false
+          }) &&
+          !jdh_lark_identity_token_bad(user)
+      }
+      None => false
+    }
+    return bot_ok && (!require_user_identity || user_ok)
+  }
+
+  if jdh_lark_map_reports_positive(jv) {
+    return true
+  }
+  match data_obj {
+    Some(d) => jdh_lark_map_reports_positive(d)
+    None => false
+  }
+}
+
+/// Fail-closed `lark-cli auth status --json` validator over raw stdout bytes.
+pub fn lark_auth_status_json_ok(stdout : Bytes, require_user_identity : Bool) -> Bool {
+  lark_auth_status_json_str_ok(stdout.to_string(), require_user_identity)
+}
+
+fn jdh_probe_lark_cli_ok(
+  w : World,
+  raw_bin : String,
+  assistant_home : String,
+  require_user_identity : Bool,
+) -> Bool {
+  let bin = match jdh_resolve_probe_bin(w, raw_bin, assistant_home) {
+    Some(b) => b
+    None => return false
+  }
+  let req = wb_core::ProcRequest::{
+    program: bin,
+    args: ["auth", "status", "--json"],
+    cwd: "",
+    extra_env: [
+      ("LARKSUITE_CLI_NO_UPDATE_NOTIFIER", "1"),
+      ("LARKSUITE_CLI_NO_SKILLS_NOTIFIER", "1"),
+    ],
+    timeout_ms: 3000,
+    max_output_bytes: 262144,
+  }
+  match wb_core::run_command(w, req) {
+    Ok(out) => {
+      if out.timed_out || out.output_truncated || out.exit_code != 0 {
+        false
+      } else {
+        lark_auth_status_json_ok(out.stdout, require_user_identity)
+      }
+    }
+    Err(_) => false
+  }
+}
+
+fn jdh_probe_gh_ok(w : World, raw_bin : String, assistant_home : String) -> Bool {
+  let bin = match jdh_resolve_probe_bin(w, raw_bin, assistant_home) {
+    Some(b) => b
+    None => return false
+  }
+  let req = wb_core::ProcRequest::{
+    program: bin,
+    args: ["auth", "status"],
+    cwd: "",
+    extra_env: [],
+    timeout_ms: 3000,
+    max_output_bytes: 262144,
+  }
+  match wb_core::run_command(w, req) {
+    Ok(out) => !out.timed_out && !out.output_truncated && out.exit_code == 0
+    Err(_) => false
+  }
+}
+
+fn jdh_total_db_bytes(w : World, db_path : String) -> Int64 {
+  let mut total = 0L
+  if db_path.length() == 0 {
+    return 0L
+  }
+  for suffix in ["", "-wal"] {
+    match fs::try_lstat(w, db_path + suffix) {
+      Ok(Some(meta)) => {
+        if meta.kind == fs::FileKind::File && meta.size > 0L {
+          total += meta.size
+        }
+      }
+      _ => ()
+    }
+  }
+  total
+}
+
+/// Runs the hourly health inspection (DB integrity, DB size, disk free space, open FDs, RSS memory,
+/// channel consecutive failures, LLM daily quota near-cap warning, and the 5 concurrent external/local
+/// read-only probes), writes `health.json` atomically under flock, and performs daily `VACUUM INTO`
+/// hot backup when live and healthy.
+pub fn run_hourly_health_check(
+  w : World,
+  ctx : TaskContext,
+) -> Result[Array[String], wb_core::CoreError] {
+  let warnings : Array[String] = []
+  let clk = jdh_clock_from_ctx(ctx)
+
+  let mut db_integrity_ok = match wb_core::check_integrity(ctx.store) {
+    Ok(integrity) => {
+      let ok = integrity.sqlite_integrity_ok && integrity.fts_integrity_ok && integrity.counts_match
+      if !ok {
+        warnings.push("DB/FTS5 integrity check failed")
+      }
+      ok
+    }
+    Err(err) => {
+      warnings.push("DB/FTS5 integrity check errored: " + wb_core::redact(wb_core::core_error_message(err)).text)
+      false
+    }
+  }
+
+  let cursors : Array[wb_core::CursorRow] = match wb_core::list_cursors(ctx.store) {
+    Ok(rows) => rows
+    Err(err) => {
+      db_integrity_ok = false
+      warnings.push("DB cursor listing errored: " + wb_core::redact(wb_core::core_error_message(err)).text)
+      []
+    }
+  }
+
+  let db_bytes = jdh_total_db_bytes(w, ctx.store.db_path)
+  if db_bytes > JDH_DB_SIZE_WARN_BYTES {
+    warnings.push("Large DB size: " + (db_bytes / 1048576L).to_string() + " MiB")
+  }
+
+  let free_gb = wb_core::disk_free_gb(ctx.assistant_home)
+  if free_gb > 0.0 && free_gb < 10.0 {
+    warnings.push("Low disk space: " + jdh_fmt_1dp(free_gb) + " GB free")
+  }
+
+  for c in cursors {
+    if c.consecutive_fails >= 2L {
+      warnings.push("Source " + c.source_key + " has " + c.consecutive_fails.to_string() + " consecutive failures")
+    }
+  }
+
+  let daily_cap = ctx.config.llm.daily_call_cap.to_int64()
+  if daily_cap > 0L {
+    let day_prefix = clk.date_str
+    let month_prefix = clk.month_str
+    if wb_core::llm_usage_counts(ctx.store, day_prefix, month_prefix) is Ok((daily_used, _)) {
+      if daily_used >= daily_cap || (daily_cap >= 10L && daily_used * 100L >= daily_cap * 85L) {
+        warnings.push("LLM daily quota near cap: " + daily_used.to_string() + "/" + daily_cap.to_string())
+      }
+    }
+  }
+
+  let fd_count = wb_core::count_open_fds()
+  let rss_bytes = wb_core::rusage_maxrss_bytes()
+  if fd_count > 512 {
+    warnings.push("High FD count: " + fd_count.to_string())
+  }
+  if rss_bytes > 536870912L {
+    warnings.push("High RSS memory: " + (rss_bytes / 1048576L).to_string() + " MiB")
+  }
+
+  // Concurrent read-only probes for all 5 external/local health checks (safe in both live and dry-run modes).
+  let home = ctx.assistant_home
+  let wa_db = ctx.config.channels.whatsapp.db_path
+  let helper_bin = ctx.config.channels.integrations.swift_helper_bin
+  let whisper_path = ctx.config.channels.voice.whisper_model_path
+  let mcp_url = ctx.config.channels.wechat.mcp_url
+  let lark_bin = ctx.config.channels.integrations.lark_cli_bin
+  let gh_bin = ctx.config.channels.integrations.gh_bin
+  let require_user_identity = jdh_requires_lark_user_identity(ctx.config)
+  let feishu_direct = wb_core::feishu_is_direct_api(ctx.config.channels.feishu)
+  let feishu_app_id = ctx.config.channels.feishu.bot_app_id
+  let feishu_uid = ctx.config.channels.feishu.user_open_id
+
+  let r_wa = AtomicInt::new(0)
+  let r_wh = AtomicInt::new(0)
+  let r_mcp = AtomicInt::new(0)
+  let r_lark = AtomicInt::new(0)
+  let r_bot = AtomicInt::new(0)
+  let r_gh = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      if jdh_probe_tcc_whatsapp_ok(w, wa_db, helper_bin, home) {
+        r_wa.store(1)
+      }
+    })
+    spawn(s, fn() -> Unit {
+      if jdh_probe_whisper_model_ok(w, whisper_path, home) {
+        r_wh.store(1)
+      }
+    })
+    spawn(s, fn() -> Unit {
+      if jdh_probe_wechat_mcp_ok(w, mcp_url) {
+        r_mcp.store(1)
+      }
+    })
+    spawn(s, fn() -> Unit {
+      if feishu_direct {
+        match wb_core::feishu_get_tenant_access_token_ex(
+          w, wb_core::feishu_endpoints_default(), wb_core::feishu_cred_store_keychain(), feishu_app_id,
+        ) {
+          Ok(_) => r_bot.store(1)
+          Err(_) => ()
+        }
+      } else if jdh_probe_lark_cli_ok(w, lark_bin, home, require_user_identity) {
+        r_lark.store(1)
+      }
+    })
+    spawn(s, fn() -> Unit {
+      if jdh_probe_gh_ok(w, gh_bin, home) {
+        r_gh.store(1)
+      }
+    })
+  })
+
+  let tcc_whatsapp_ok = r_wa.load() != 0
+  let whisper_model_ok = r_wh.load() != 0
+  let wechat_mcp_ok = r_mcp.load() != 0
+  let gh_ok = r_gh.load() != 0
+  let feishu_mode = ctx.config.channels.feishu.transport_mode
+  let mut feishu_bot_ok = false
+  let mut feishu_oauth_status = ""
+  let mut feishu_oauth_exp = ""
+  let mut feishu_oauth_err = ""
+  let lark_cli_ok = if feishu_direct {
+    feishu_bot_ok = r_bot.load() != 0
+    let sum = wb_core::feishu_oauth_status_summary_ex(
+      w, wb_core::feishu_cred_store_keychain(), home, feishu_app_id, feishu_uid,
+    )
+    feishu_oauth_status = sum.status
+    feishu_oauth_exp = sum.refresh_expires_at
+    feishu_oauth_err = sum.error
+    if sum.status == "expiring_soon" || sum.status == "expired" || sum.status == "uncertain_refresh" {
+      warnings.push("Feishu direct_api user OAuth status=" + sum.status + (if sum.error.length() > 0 { " (" + sum.error + ")" } else { "" }))
+      let eff_dry = jdh_is_effective_dry(ctx)
+      if !eff_dry {
+        wb_core::feishu_maybe_send_oauth_renewal_alert(w, ctx.store, ctx.config, home, sum.status, sum.error, eff_dry)
+      }
+    }
+    feishu_bot_ok && (!require_user_identity || sum.authorized)
+  } else {
+    r_lark.load() != 0
+  }
+
+  let now_rfc = clk.now_rfc
+  let paused = ctx.config.global.paused
+  let my_pid = os::pid(w)
+  let external_live_daemon = if !tcc_whatsapp_ok {
+    is_external_cli_with_live_daemon(w, ctx)
+  } else {
+    false
+  }
+  let _ = wb_core::update_health_locked(w, ctx.assistant_home, fn(health : wb_core::HealthState) -> Unit {
+    // F13: Only an unprivileged EXTERNAL (non-daemon-managed) CLI process preserves a live daemon's
+    // verified `tcc_whatsapp_ok = true`, and only while `collect_whatsapp` is enabled and recently ok.
+    // A `--daemon-managed` worker spawned by the daemon itself ALWAYS reports its real TCC probe result.
+    let preserve_daemon_tcc = !ctx.daemon_managed && !tcc_whatsapp_ok && external_live_daemon &&
+      health.daemon.pid > 0 && health.daemon.pid != my_pid &&
+      health.checks.tcc_whatsapp_ok && wa_source_recently_healthy(ctx, health)
+    if !preserve_daemon_tcc {
+      health.checks.tcc_whatsapp_ok = tcc_whatsapp_ok
+    }
+    health.checks.wechat_mcp_ok = wechat_mcp_ok
+    health.checks.lark_cli_ok = lark_cli_ok
+    health.checks.gh_ok = gh_ok
+    health.checks.whisper_model_ok = whisper_model_ok
+    health.checks.db_integrity_ok = db_integrity_ok
+    health.checks.disk_free_gb = free_gb
+    health.checks.feishu_transport_mode = feishu_mode
+    health.checks.feishu_bot_ok = feishu_bot_ok
+    health.checks.feishu_user_oauth_status = feishu_oauth_status
+    health.checks.feishu_user_oauth_expires_at = feishu_oauth_exp
+    health.checks.feishu_user_oauth_error = feishu_oauth_err
+    if health.daemon.pid > 0 {
+      if health.daemon.fd_count > 512 && fd_count <= 512 {
+        warnings.push("Daemon high FD count: " + health.daemon.fd_count.to_string())
+      }
+      if health.daemon.rss_mb > 512.0 && rss_bytes <= 536870912L {
+        warnings.push("Daemon high RSS memory: " + jdh_fmt_1dp(health.daemon.rss_mb) + " MiB")
+      }
+    }
+    health.updated_at = now_rfc
+    health.global_paused = paused
+  })?
+
+  // Daily hot backup via VACUUM INTO (skipped in dry-run or when DB integrity failed).
+  if !jdh_is_effective_dry(ctx) && db_integrity_ok {
+    let backups_dir = wb_core::path_join(ctx.assistant_home, "backups")
+    let backup_path = wb_core::path_join(backups_dir, "assistant_" + clk.date_str + ".db")
+    if !fs_exists(w, backup_path) {
+      wb_core::backup_db(w, ctx.store, backup_path)?
+    }
+  }
+
+  Ok(warnings)
+}

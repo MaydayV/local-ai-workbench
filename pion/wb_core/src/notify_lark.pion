@@ -1,0 +1,482 @@
+///| Feishu delivery through `lark-cli` with three-state result parsing
+///| (core/src/notify.rs: `send_feishu_message`, `check_lark_json_status`, `update_card_via_token`, ...).
+
+import "crypto"
+import "json"
+
+pub let NOTIFY_DEFAULT_SEND_TIMEOUT_MS : Int = 20000
+pub let NOTIFY_LARK_MAX_OUTPUT_BYTES : Int = 1048576
+
+/// Explicit settings the dispatcher needs (the caller maps them from `Config`).
+pub struct NotifySettings {
+  pub lark_cli_bin : String
+  pub transport_mode : String
+  pub bot_app_id : String
+  pub assistant_home : String
+  pub user_open_id : String
+  pub swift_helper_bin : String
+  pub notify_window : String
+  pub paused : Bool
+  pub dry_run : Bool
+  pub allow_hard_p0_night : Bool
+  pub flood_threshold_msgs : Int
+  pub flood_threshold_hours : Int
+}
+
+pub fn notify_settings_default() -> NotifySettings {
+  NotifySettings::{
+    lark_cli_bin: "lark-cli",
+    transport_mode: FEISHU_MODE_LARK_CLI,
+    bot_app_id: "",
+    assistant_home: "",
+    user_open_id: "",
+    swift_helper_bin: "",
+    notify_window: "09:00-23:00",
+    paused: false,
+    dry_run: false,
+    allow_hard_p0_night: false,
+    flood_threshold_msgs: 50,
+    flood_threshold_hours: 6,
+  }
+}
+
+/// Three-state outcome of a `lark-cli` send. `FeishuUncertain` must never release the dedup lock.
+#derive(Eq)
+pub enum FeishuSendResult {
+  FeishuSent(String)
+  FeishuConfirmedFailed(String)
+  FeishuUncertain(String)
+}
+
+#derive(Eq)
+pub enum LarkStatusCheck {
+  LarkStatusOk
+  LarkStatusExplicitError(String)
+  LarkStatusMissing
+}
+
+fn ntf_json_as_i64(v : Option[json::JsonValue]) -> Option[Int64] {
+  match v {
+    Some(json::JInt(n)) => Some(n)
+    _ => None
+  }
+}
+
+fn ntf_json_as_bool(v : Option[json::JsonValue]) -> Option[Bool] {
+  match v {
+    Some(json::JBool(b)) => Some(b)
+    _ => None
+  }
+}
+
+/// Validates `ok`, `code` and `data.code`; `ok=true` or `code=0` is required.
+pub fn check_lark_json_status(parsed : json::JsonValue) -> LarkStatusCheck {
+  let ok_field = json::obj_get(parsed, "ok")
+  let code_field = json::obj_get(parsed, "code")
+  let ok_bool = ntf_json_as_bool(ok_field)
+  let code_int = ntf_json_as_i64(code_field)
+
+  match ok_field {
+    Some(f) => {
+      if ok_bool != Some(true) {
+        return LarkStatusExplicitError("lark-cli returned ok=" + json::stringify(f))
+      }
+    }
+    None => ()
+  }
+  match code_field {
+    Some(f) => {
+      if code_int != Some(0L) {
+        return LarkStatusExplicitError("lark-cli returned non-zero code=" + json::stringify(f))
+      }
+    }
+    None => ()
+  }
+  match json::obj_get(parsed, "data") {
+    Some(data) => {
+      match json::obj_get(data, "code") {
+        Some(nested) => {
+          if ntf_json_as_i64(Some(nested)) != Some(0L) {
+            return LarkStatusExplicitError("lark-cli returned non-zero data.code=" + json::stringify(nested))
+          }
+        }
+        None => ()
+      }
+    }
+    None => ()
+  }
+  if ok_bool == Some(true) || code_int == Some(0L) {
+    LarkStatusOk
+  } else {
+    LarkStatusMissing
+  }
+}
+
+fn ntf_str_field(v : json::JsonValue, key : String) -> Option[String] {
+  match json::obj_get(v, key) {
+    Some(json::JStr(s)) => Some(s)
+    _ => None
+  }
+}
+
+/// `data.message_id`, else top-level `message_id`; trimmed and non-empty.
+pub fn extract_lark_message_id(parsed : json::JsonValue) -> Option[String] {
+  let first = match json::obj_get(parsed, "data") {
+    Some(data) => ntf_str_field(data, "message_id")
+    None => None
+  }
+  let chosen = match first {
+    Some(s) => Some(s)
+    None => ntf_str_field(parsed, "message_id")
+  }
+  match chosen {
+    Some(s) => {
+      let t = notify_trim(s)
+      if t.length() == 0 {
+        None
+      } else {
+        Some(t)
+      }
+    }
+    None => None
+  }
+}
+
+let UNCERTAIN_TRANSPORT_PATTERNS : ImmArray[String] = [
+  "unexpected eof",
+  "early eof",
+  "connection reset",
+  "reset by peer",
+  "broken pipe",
+  "connection closed",
+  "connection aborted",
+  "connection lost",
+  "network disconnect",
+  "remote disconnected",
+  "socket hang up",
+  "context deadline exceeded",
+  "client.timeout",
+  "i/o timeout",
+  "timed out",
+  "timeout awaiting response",
+  "gateway timeout",
+  "use of closed network connection",
+  "server closed idle connection",
+].to_imm()
+
+fn ntf_is_ascii_alnum_byte(b : Int) -> Bool {
+  (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+/// True when stderr hints that the request may have reached Feishu (EOF/reset/504/timeouts).
+pub fn stderr_indicates_uncertain_transport(stderr : String) -> Bool {
+  let text = notify_ascii_lower(stderr)
+  for p in UNCERTAIN_TRANSPORT_PATTERNS {
+    if text.contains(p) {
+      return true
+    }
+  }
+  let n = text.length()
+  let mut start = -1
+  let mut i = 0
+  while i <= n {
+    let alnum = i < n && ntf_is_ascii_alnum_byte(text.code_unit_at(i))
+    if alnum {
+      if start < 0 {
+        start = i
+      }
+    } else if start >= 0 {
+      let tok = text.slice(start, i)
+      if tok == "eof" || tok == "504" {
+        return true
+      }
+      start = -1
+    }
+    i += 1
+  }
+  false
+}
+
+/// Pure three-state classification of a finished `lark-cli im +messages-send` run.
+/// Anything that cannot positively prove delivery OR positively prove failure is `FeishuUncertain`.
+pub fn classify_lark_send_output(out : ProcOutput) -> FeishuSendResult {
+  if out.timed_out || out.output_truncated {
+    return FeishuUncertain(if out.timed_out {
+      "lark-cli send timed out"
+    } else {
+      "lark-cli send output truncated"
+    })
+  }
+  if out.exit_code != 0 {
+    if stderr_indicates_uncertain_transport(proc_stderr_str(out)) {
+      return FeishuUncertain(
+        "lark-cli send exited " + out.exit_code.to_string() + " after uncertain network disconnect/EOF",
+      )
+    }
+    return FeishuConfirmedFailed("lark-cli send failed (exit=" + out.exit_code.to_string() + ")")
+  }
+  let parsed = match json::parse(proc_stdout_str(out)) {
+    Ok(v) => v
+    Err(e) => return FeishuUncertain("lark-cli exited 0 with unparseable json: " + e)
+  }
+  match check_lark_json_status(parsed) {
+    LarkStatusOk => match extract_lark_message_id(parsed) {
+      Some(msg_id) => FeishuSent(msg_id)
+      None => FeishuUncertain("lark-cli exited 0 with success status but missing message_id")
+    }
+    LarkStatusExplicitError(reason) => FeishuConfirmedFailed(reason)
+    LarkStatusMissing => FeishuUncertain("lark-cli exited 0 without ok=true or code=0")
+  }
+}
+
+/// Normalizes an arbitrary `dedup_key` into a deterministic <=50 ASCII character `--idempotency-key`.
+pub fn normalize_idempotency_key(dedup_key : String) -> String {
+  let trimmed = notify_trim(dedup_key)
+  let n = trimmed.length()
+  let mut safe_direct = n > 0 && n <= 50 && trimmed.code_unit_at(0) != 45
+  if safe_direct {
+    for i in 0..n {
+      let b = trimmed.code_unit_at(i)
+      if !(ntf_is_ascii_alnum_byte(b) || b == 45 || b == 95 || b == 46 || b == 58) {
+        safe_direct = false
+        break
+      }
+    }
+  }
+  if safe_direct {
+    return trimmed
+  }
+  let digest = crypto::sha256_hex(dedup_key.to_bytes())
+  let hash32 = digest.slice(0, 32)
+  let psb = StringBuilder()
+  let mut taken = 0
+  let mut j = 0
+  while j < n && taken < 16 {
+    let b = trimmed.code_unit_at(j)
+    if ntf_is_ascii_alnum_byte(b) || b == 45 || b == 95 || b == 46 {
+      psb.write_byte(b.to_byte())
+      taken += 1
+    }
+    j += 1
+  }
+  let prefix = psb.to_string()
+  let mut k = 0
+  while k < prefix.length() && prefix.code_unit_at(k) == 45 {
+    k += 1
+  }
+  let clean_prefix = prefix.slice(k, prefix.length())
+  if clean_prefix.length() == 0 {
+    "wb-" + hash32
+  } else {
+    clean_prefix + "-" + hash32
+  }
+}
+
+fn ntf_lark_request(settings : NotifySettings, args : Array[String], timeout_ms : Int) -> ProcRequest {
+  ProcRequest::{
+    ..proc_request(settings.lark_cli_bin, args),
+    timeout_ms: timeout_ms,
+    max_output_bytes: NOTIFY_LARK_MAX_OUTPUT_BYTES,
+  }
+}
+
+pub fn send_feishu_message(
+  w : World,
+  settings : NotifySettings,
+  dedup_key : String,
+  msg_type : String,
+  content_json : String,
+  timeout_ms : Int,
+) -> FeishuSendResult {
+  let user_open_id = notify_trim(settings.user_open_id)
+  if user_open_id.length() == 0 {
+    return FeishuConfirmedFailed("feishu.user_open_id is empty")
+  }
+  if settings.transport_mode.trim() == FEISHU_MODE_DIRECT_API {
+    return feishu_direct_send_message_ex(
+      w,
+      feishu_endpoints_default(),
+      feishu_cred_store_keychain(),
+      settings.bot_app_id,
+      user_open_id,
+      dedup_key,
+      msg_type,
+      content_json,
+      timeout_ms,
+    )
+  }
+  let idem_key = normalize_idempotency_key(dedup_key)
+  let args = [
+    "im",
+    "+messages-send",
+    "--as",
+    "bot",
+    "--user-id",
+    user_open_id,
+    "--msg-type",
+    msg_type,
+    "--content",
+    content_json,
+    "--idempotency-key",
+    idem_key,
+    "--json",
+  ]
+  let out = match run_command(w, ntf_lark_request(settings, args, timeout_ms)) {
+    Ok(o) => o
+    Err(e) => return FeishuConfirmedFailed("failed to execute lark-cli: " + core_error_message(e))
+  }
+  classify_lark_send_output(out)
+}
+
+pub fn send_feishu_dm(
+  w : World,
+  settings : NotifySettings,
+  dedup_key : String,
+  title : String,
+  body : String,
+  timeout_ms : Int,
+) -> FeishuSendResult {
+  let msg_text = title + "\n" + body
+  let content_json = json::stringify(json::JObj([json::field("text", json::JStr(msg_text))]))
+  send_feishu_message(w, settings, dedup_key, "text", content_json, timeout_ms)
+}
+
+pub fn send_feishu_card_3state(
+  w : World,
+  settings : NotifySettings,
+  dedup_key : String,
+  redacted_card_json : json::JsonValue,
+  timeout_ms : Int,
+) -> FeishuSendResult {
+  if !notify_is_json_object(redacted_card_json) {
+    return FeishuConfirmedFailed("card_json must be a JSON object")
+  }
+  send_feishu_message(w, settings, dedup_key, "interactive", json::stringify(redacted_card_json), timeout_ms)
+}
+
+/// Redacts and sends an interactive card; any non-`Sent` state is an error.
+pub fn send_feishu_card(
+  w : World,
+  settings : NotifySettings,
+  card_json : json::JsonValue,
+  dedup_key : String,
+) -> Result[String, CoreError] {
+  if !notify_is_json_object(card_json) {
+    return Err(Notify("card_json must be a JSON object"))
+  }
+  let red_card = redact_card_json(card_json)
+  match send_feishu_card_3state(w, settings, dedup_key, red_card, NOTIFY_DEFAULT_SEND_TIMEOUT_MS) {
+    FeishuSent(msg_id) => Ok(msg_id)
+    FeishuConfirmedFailed(reason) => Err(Notify(reason))
+    FeishuUncertain(reason) => Err(Notify(reason))
+  }
+}
+
+/// Shared tail of `update_card_via_token` / `patch_feishu_card`: transport and status checks.
+fn ntf_check_simple_lark_output(out : ProcOutput, what : String, short : String) -> Result[Unit, CoreError] {
+  if out.timed_out {
+    return Err(Notify("lark-cli " + what + " timed out"))
+  }
+  if out.output_truncated {
+    return Err(Notify("lark-cli " + what + " output truncated"))
+  }
+  if out.exit_code != 0 {
+    return Err(Notify("lark-cli " + what + " failed (exit=" + out.exit_code.to_string() + ")"))
+  }
+  let parsed = match json::parse(proc_stdout_str(out)) {
+    Ok(v) => v
+    Err(e) => return Err(Notify("invalid lark-cli " + short + " json: " + e))
+  }
+  match check_lark_json_status(parsed) {
+    LarkStatusOk => Ok(())
+    LarkStatusExplicitError(reason) => Err(Notify(reason))
+    LarkStatusMissing => Err(Notify("lark-cli " + short + " response missing ok=true or code=0"))
+  }
+}
+
+/// Updates a delayed-update card through its interaction token.
+pub fn update_card_via_token(
+  w : World,
+  settings : NotifySettings,
+  token : String,
+  card_json : json::JsonValue,
+) -> Result[Unit, CoreError] {
+  let tok = notify_trim(token)
+  if tok.length() == 0 {
+    return Err(Notify("card update token is empty"))
+  }
+  if !notify_is_json_object(card_json) {
+    return Err(Notify("card_json must be a JSON object"))
+  }
+  let red_card = redact_card_json(card_json)
+  if settings.transport_mode.trim() == FEISHU_MODE_DIRECT_API {
+    return feishu_direct_update_card_via_token_ex(
+      w,
+      feishu_endpoints_default(),
+      feishu_cred_store_keychain(),
+      settings.bot_app_id,
+      tok,
+      red_card,
+      NOTIFY_DEFAULT_SEND_TIMEOUT_MS,
+    )
+  }
+  let data_json = json::stringify(
+    json::JObj([json::field("token", json::JStr(tok)), json::field("card", red_card)]),
+  )
+  let args = [
+    "api",
+    "POST",
+    "/open-apis/interactive/v1/card/update",
+    "--as",
+    "bot",
+    "--data",
+    data_json,
+    "--json",
+  ]
+  let out = run_command(w, ntf_lark_request(settings, args, NOTIFY_DEFAULT_SEND_TIMEOUT_MS))?
+  ntf_check_simple_lark_output(out, "card update via token", "card update")
+}
+
+/// Patches an already-sent card message in place.
+pub fn patch_feishu_card(
+  w : World,
+  settings : NotifySettings,
+  open_message_id : String,
+  card_json : json::JsonValue,
+) -> Result[Unit, CoreError] {
+  let msg_id = notify_trim(open_message_id)
+  if msg_id.length() == 0 {
+    return Err(Notify("open_message_id is empty"))
+  }
+  if !notify_is_json_object(card_json) {
+    return Err(Notify("card_json must be a JSON object"))
+  }
+  let red_card = redact_card_json(card_json)
+  if settings.transport_mode.trim() == FEISHU_MODE_DIRECT_API {
+    return feishu_direct_patch_card_ex(
+      w,
+      feishu_endpoints_default(),
+      feishu_cred_store_keychain(),
+      settings.bot_app_id,
+      msg_id,
+      red_card,
+      NOTIFY_DEFAULT_SEND_TIMEOUT_MS,
+    )
+  }
+  let card_str = json::stringify(red_card)
+  let patch_data = json::stringify(json::JObj([json::field("content", json::JStr(card_str))]))
+  let args = [
+    "im",
+    "messages",
+    "patch",
+    "--as",
+    "bot",
+    "--message-id",
+    msg_id,
+    "--data",
+    patch_data,
+    "--json",
+  ]
+  let out = run_command(w, ntf_lark_request(settings, args, NOTIFY_DEFAULT_SEND_TIMEOUT_MS))?
+  ntf_check_simple_lark_output(out, "card patch", "card patch")
+}

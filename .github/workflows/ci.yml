@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  hygiene:
+    name: Hygiene Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run privacy & neutrality hygiene check
+        run: bash scripts/check_hygiene.sh
+
+  pion:
+    name: Pion (check, lint, test, release build)
+    runs-on: macos-15
+    env:
+      PION_TOOLCHAIN_SHA: 3e7dbfa7f74fdb0725a096e04785ca19a68efa01
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache Pion toolchain
+        id: cache-pion
+        uses: actions/cache@v4
+        with:
+          path: ~/.pion
+          key: ${{ runner.os }}-pion-${{ env.PION_TOOLCHAIN_SHA }}
+      - name: Install pinned Pion toolchain
+        if: steps.cache-pion.outputs.cache-hit != 'true'
+        run: |
+          rm -rf /tmp/pion-toolchain
+          mkdir -p /tmp/pion-toolchain
+          git -C /tmp/pion-toolchain init -q
+          git -C /tmp/pion-toolchain remote add origin https://github.com/AFK-surf/pion.git
+          git -C /tmp/pion-toolchain fetch --depth 1 origin "${PION_TOOLCHAIN_SHA}"
+          git -C /tmp/pion-toolchain checkout -q FETCH_HEAD
+          sh /tmp/pion-toolchain/scripts/install.sh
+      - name: Add Pion to PATH
+        run: echo "$HOME/.pion/bin" >> "$GITHUB_PATH"
+      - name: Check and lint Pion packages
+        working-directory: pion
+        run: |
+          pionc check --include-tests --json wb_core
+          pionc check --include-tests --json wb_tasks
+          pionc check --include-tests --json wb_cli
+          pionc lint --json wb_core
+          pionc lint --json wb_tasks
+          pionc lint --json wb_cli
+      - name: Run Pion tests (debug + release)
+        working-directory: pion
+        run: |
+          pionc test --json wb_core
+          pionc test --json wb_tasks
+          pionc test --json wb_cli
+          pionc test --release --json wb_cli
+      - name: Build release assistant-core binary
+        working-directory: pion
+        run: |
+          mkdir -p target/release
+          pionc build --release wb_cli -o target/release/assistant-core
+          ./target/release/assistant-core --version
+      - name: Run Swift Console Bridge Tests against Pion assistant-core
+        env:
+          ASSISTANT_CORE_BIN: ${{ github.workspace }}/pion/target/release/assistant-core
+        run: swift test --package-path macos-console

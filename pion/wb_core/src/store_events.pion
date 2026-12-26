@@ -1,0 +1,213 @@
+import "json"
+import "time"
+
+pub struct InsertBatchResult {
+  pub inserted : Int
+  pub skipped : Int
+  pub redacted_count : Int
+  pub inserted_by_chat : Map[String, Map[String, Int]]
+}
+
+fn put_cursor(db : SqliteDb, c : CursorRow) -> Result[Unit, CoreError] {
+  let changed = execute(db, "INSERT INTO cursors ( source_key, latest_event_at, source_updated_at, last_ok_fetched_at, last_ok_cursor," +
+    " processed_cursor, writeback_status, last_err, consecutive_fails, meta_json ) " +
+    "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT(source_key) DO UPDATE " +
+    "SET latest_event_at = excluded.latest_event_at, source_updated_at = excluded.source_updated_at, " +
+    "last_ok_fetched_at = excluded.last_ok_fetched_at, last_ok_cursor = excluded.last_ok_cursor, " +
+    "processed_cursor = excluded.processed_cursor, writeback_status = excluded.writeback_status, last_err = " +
+    "excluded.last_err, consecutive_fails = excluded.consecutive_fails, meta_json = excluded.meta_json",
+    [Txt(c.source_key), Txt(c.latest_event_at), Txt(c.source_updated_at), Txt(c.last_ok_fetched_at),
+      Txt(c.last_ok_cursor), Txt(c.processed_cursor), Txt(c.writeback_status), Txt(c.last_err),
+      Num(c.consecutive_fails), Txt(c.meta_json)])?
+  if changed != 1 { return Err(Db("cursor write was ignored")) }
+  Ok(())
+}
+
+fn cursor_tx(db : SqliteDb, key : String) -> Result[Option[CursorRow], CoreError] {
+  Ok(first_row(query(db, "SELECT " + CURSORS_COLS + " FROM cursors WHERE source_key=?", [Txt(key)], read_cursors)?))
+}
+
+pub fn get_cursor(store : Store, key : String) -> Result[Option[CursorRow], CoreError] {
+  with_db(store, fn(db : SqliteDb) -> Result[Option[CursorRow], CoreError] { cursor_tx(db, key) })
+}
+
+pub fn list_cursors(store : Store) -> Result[Array[CursorRow], CoreError] {
+  select_store(store, "SELECT " + CURSORS_COLS + " FROM cursors ORDER BY source_key", [], read_cursors)
+}
+
+pub fn insert_events_with_cursor(store : Store, events : Array[NewEvent], cursor : Option[CursorRow]) -> Result[InsertBatchResult, CoreError] {
+  write_store(store, fn(db : SqliteDb) -> Result[InsertBatchResult, CoreError] {
+    let counts : Map[String, Map[String, Int]] = Map::new()
+    let sql = "INSERT INTO events ( channel, chat_id, msg_id, sender, occurred_at, source_updated_at, fetched_at, " +
+    "provenance, body, body_truncated, source_ref, group_id, is_self ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8," +
+    " ?9, ?10, ?11, ?12, ?13) ON CONFLICT(channel,chat_id,msg_id) DO NOTHING"
+    let (inserted, replacements) = statement(db, sql, [], fn(st : SqliteStmt) -> Result[(Int, Int), CoreError] {
+      let mut n = 0
+      let mut r = 0
+      for e in events {
+        let sender = redact(e.sender)
+        let body = redact(e.body)
+        r += sender.total_replacements + body.total_replacements
+        let (clean, truncated) = truncate_utf8_bytes(body.text, MAX_EVENT_BODY_BYTES)
+        bind_args(st, [Txt(e.channel), Txt(e.chat_id), Txt(e.msg_id), Txt(sender.text), Txt(e.occurred_at),
+          Txt(e.source_updated_at), Txt(e.fetched_at), Txt(e.provenance), Txt(clean), Flag(truncated),
+          Txt(e.source_ref), Txt(e.group_id), Flag(e.is_self)])?
+        let _ = stmt_step(st)?
+        if sqlite_changes(db) == 1 {
+          n += 1
+          let chats = counts.get(e.channel).unwrap_or(Map::new())
+          chats.set(e.chat_id, chats.get(e.chat_id).unwrap_or(0) + 1)
+          counts.set(e.channel, chats)
+        } else {
+          // A trigger can silently ignore an insert. Only a real duplicate may advance the cursor.
+          let duplicate = query(db, "SELECT id FROM events WHERE channel=? AND chat_id=? AND msg_id=?",
+            [Txt(e.channel), Txt(e.chat_id), Txt(e.msg_id)],read_id)?
+          if duplicate.is_empty() { return Err(Db("event write was ignored")) }
+        }
+        stmt_reset(st)?
+      }
+      Ok((n,r))
+    })?
+    let mut total = replacements
+    if cursor is Some(c) {
+      let err = redact(c.last_err)
+      let clean = CursorRow::{ ..c, last_err: err.text }
+      let mut changed = true
+      if events.is_empty() {
+        if cursor_tx(db, c.source_key)? is Some(prev) {
+          changed = CursorRow::{ ..prev, last_ok_fetched_at: c.last_ok_fetched_at } != clean
+        }
+      }
+      if changed {
+        put_cursor(db, clean)?
+        total += err.total_replacements
+      }
+    }
+    Ok(InsertBatchResult::{ inserted, skipped: events.length()-inserted, redacted_count: total, inserted_by_chat: counts })
+  })
+}
+
+pub fn max_rfc3339(a : String, b : String) -> String {
+  match (time::Timestamp::parse_rfc3339(a), time::Timestamp::parse_rfc3339(b)) {
+    (Ok(x), Ok(y)) => if y.secs > x.secs || (y.secs == x.secs && y.nanos > x.nanos) { b } else { a }
+    _ => if b > a { b } else { a }
+  }
+}
+
+fn json_put(obj : json::JsonValue, key : String, value : json::JsonValue) -> json::JsonValue {
+  let fields : Array[json::JsonField] = []
+  if obj is json::JObj(xs) {
+    for f in xs { if f.key != key { fields.push(f) } }
+  }
+  fields.push(json::field(key, value))
+  json::JObj(fields)
+}
+
+pub fn advance_cursor_from_now(store : Store, task : String, now : String) -> Result[Unit, CoreError] {
+  let key = task.trim()
+  if key.is_empty() { return Err(InvalidInput("empty task id")) }
+  valid_time(now)?
+  write_store(store, fn(db : SqliteDb) -> Result[Unit, CoreError] {
+    let prev = cursor_tx(db, key)?.unwrap_or(CursorRow::{
+      source_key: key, latest_event_at: "", source_updated_at: "", last_ok_fetched_at: "",
+      last_ok_cursor: "", processed_cursor: "", writeback_status: "", last_err: "", consecutive_fails: 0L, meta_json: "{}",
+    })
+    let mut meta = match json::parse(prev.meta_json) {
+      Ok(json::JObj(fields)) => json::JObj(fields)
+      _ => json::JObj([])
+    }
+    if key == "collect_feishu" {
+      if json::obj_get(meta, "chat_cursors") is Some(json::JObj(chats)) {
+        let next : Array[json::JsonField] = []
+        for chat in chats { next.push(json::field(chat.key, json::JStr(now))) }
+        meta = json_put(meta, "chat_cursors", json::JObj(next))
+      }
+    } else if key == "collect_wechat" {
+      meta = json_put(meta, "from_now_cutoff", json::JStr(now))
+    }
+    let mut latest = max_rfc3339(prev.latest_event_at, now)
+    let mut updated = max_rfc3339(prev.source_updated_at, now)
+    let mut last = now
+    let mut processed = if prev.processed_cursor.trim().is_empty() { now } else { prev.processed_cursor }
+    if key == "collect_whatsapp" {
+      let a = prev.last_ok_cursor.trim()
+      let b = prev.processed_cursor.trim()
+      last = if a.to_int64().is_some() { a } else if b.to_int64().is_some() { b } else { "0" }
+      processed = if b.to_int64().is_some() { b } else { last }
+      if !prev.latest_event_at.trim().is_empty() { latest = prev.latest_event_at }
+      if !prev.source_updated_at.trim().is_empty() { updated = prev.source_updated_at }
+    }
+    put_cursor(db, CursorRow::{
+      source_key: key, latest_event_at: latest, source_updated_at: updated, last_ok_fetched_at: now,
+      last_ok_cursor: last, processed_cursor: processed, writeback_status: "from_now", last_err: "",
+      consecutive_fails: 0L, meta_json: json::stringify(meta),
+    })
+  })
+}
+
+fn like_pattern(q : String) -> String {
+  "%" + q.replace("\\","\\\\").replace("%","\\%").replace("_","\\_") + "%"
+}
+
+fn fts_phrase(q : String) -> String { "\"" + q.replace("\"", "\"\"") + "\"" }
+
+fn char_count(q : String) -> Int { simd_count_chars_bytes(q, 0, q.length()) }
+
+pub fn search_events(store : Store, q : String, limit : Int) -> Result[Array[EventRow], CoreError] {
+  search_events_filtered(store, q, None, None, limit)
+}
+
+let EVENT_LIKE : String = "(body LIKE ?1 ESCAPE '\\' OR sender LIKE ?1 ESCAPE '\\')"
+let EVENT_SINCE : String = " AND (?3 IS NULL OR COALESCE(unixepoch(occurred_at)>=unixepoch(?3),occurred_at>=?3))"
+let EVENT_ORDER : String = " ORDER BY COALESCE(unixepoch(occurred_at),0) DESC,id DESC LIMIT ?4"
+
+pub fn search_events_filtered(store : Store, raw : String, channel : Option[String], since : Option[String], limit : Int) -> Result[Array[EventRow], CoreError] {
+  let q = raw.trim()
+  if q.is_empty() { return Ok([]) }
+  let fts = char_count(q) >= 3
+  let predicate = if fts { "id IN (SELECT rowid FROM events_fts WHERE events_fts MATCH ?1)" } else { EVENT_LIKE }
+  let term = if fts { fts_phrase(q) } else { like_pattern(q) }
+  select_store(store, "SELECT " + EVENTS_COLS + " FROM events WHERE " + predicate + " AND (?2 IS NULL OR channel=?2)" + EVENT_SINCE + EVENT_ORDER,
+    [Txt(term), filter_text(channel), filter_text(since), row_limit(limit)], read_events)
+}
+
+pub fn backfill_chat_events(store : Store, chat : String, keyword : String, since : Option[String], limit : Int) -> Result[Array[EventRow], CoreError] {
+  if chat.trim().is_empty() { return Ok([]) }
+  select_store(store, "SELECT " + EVENTS_COLS + " FROM events WHERE " + EVENT_LIKE + " AND chat_id=?2" + EVENT_SINCE + EVENT_ORDER,
+    [Txt(like_pattern(keyword.trim())), Txt(chat.trim()), filter_text(since), row_limit(limit)], read_events)
+}
+
+pub fn list_recent_events_for_chat(store : Store, channel : String, chat : String, since : String, before : Option[Int64], limit : Int) -> Result[Array[EventRow], CoreError] {
+  if channel.trim().is_empty() || chat.trim().is_empty() { return Ok([]) }
+  let rows = select_store(store, "SELECT " + EVENTS_COLS + " FROM events WHERE channel=?1 AND chat_id=?2 AND (?5 IS NULL OR id<?5)" + EVENT_SINCE + EVENT_ORDER,
+    [Txt(channel.trim()), Txt(chat.trim()), Txt(since), row_limit(limit), OptNum(before)], read_events)?
+  rows.reverse()
+  Ok(rows)
+}
+
+pub fn list_events_since(store : Store, since : String, limit : Int) -> Result[Array[EventRow], CoreError] {
+  select_store(store, "SELECT " + EVENTS_COLS + " FROM events WHERE COALESCE(unixepoch(occurred_at)>=unixepoch(?1),occurred_at>=?1) " +
+    "ORDER BY COALESCE(unixepoch(occurred_at),0) DESC,id DESC LIMIT ?2",
+    [Txt(since), row_limit(limit)], read_events)
+}
+
+pub fn list_self_events_since(store : Store, since : String, limit : Int) -> Result[Array[EventRow], CoreError] {
+  valid_time(since)?
+  select_store(store, "SELECT " + EVENTS_COLS + " FROM events WHERE is_self=1 AND provenance='user_direct' AND unixepoch(occurred_at)>=unixepoch(?) ORDER " +
+    "BY unixepoch(occurred_at),id LIMIT ?",
+    [Txt(since), row_limit(limit)], read_events)
+}
+
+pub fn prune_events(store : Store, days : Int64) -> Result[Int, CoreError] {
+  write_store(store, fn(db : SqliteDb) -> Result[Int, CoreError] {
+    let digest = first_row(query(db, "SELECT finished_at FROM runs WHERE task_id = 'job_digest_and_health' AND status = 'ok' " +
+      "ORDER BY COALESCE(unixepoch(finished_at), 0) DESC, finished_at DESC LIMIT 1", [], read_string)?)
+    let cutoff = required_row(query(db, "SELECT strftime('%Y-%m-%dT%H:%M:%SZ','now','-'||max(?,0)||' days')", [Num(days)], read_string)?)?
+    execute(db, "DELETE FROM events WHERE ( (unixepoch(occurred_at) IS NOT NULL AND unixepoch(?1) IS NOT NULL " +
+      "AND unixepoch(occurred_at) < unixepoch(?1)) OR ((unixepoch(occurred_at) IS NULL " +
+      "OR unixepoch(?1) IS NULL) AND occurred_at < ?1) ) AND ( (archived_at IS NOT NULL " +
+      "AND archived_at != '') OR ( ?2 IS NOT NULL AND ( (unixepoch(?2) IS NOT NULL " +
+      "AND unixepoch(occurred_at) IS NOT NULL AND unixepoch(?2) >= unixepoch(occurred_at)) " +
+      "OR ((unixepoch(?2) IS NULL OR unixepoch(occurred_at) IS NULL) AND ?2 >= occurred_at) ) ) )", [Txt(cutoff), OptTxt(digest)])
+  })
+}

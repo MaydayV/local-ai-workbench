@@ -1,0 +1,885 @@
+///| Phoneme-aware hotword dictionary and transcript corrector matching tasks/src/phoneme_corrector.rs.
+
+import "json"
+import "pinyin"
+import "wb_core"
+
+let PHONEME_INITIALS : ImmArray[String] = [
+  "zh", "ch", "sh", "b", "p", "m", "f", "d", "t", "n", "l", "g", "k", "h", "j", "q", "x", "r",
+  "z", "c", "s", "y", "w",
+].to_imm()
+
+#derive(Eq)
+pub struct HotwordTerm {
+  pub from : String
+  pub to : String
+  pub score : Double
+  pub kind : String
+}
+
+pub struct CorrectionResult {
+  pub corrected_text : String
+  pub terms : Array[HotwordTerm]
+  pub hint_terms : Array[String]
+}
+
+#derive(Eq)
+enum PhonemeUnit {
+  Zh(String, String, Int)
+  Ascii(Int)
+  Other(Int)
+}
+
+struct DictEntry {
+  canonical : String
+  canonical_lower : String
+  units : Array[PhonemeUnit]
+  is_ascii_only : Bool
+}
+
+pub struct HotwordDict {
+  entries : Array[DictEntry]
+  exact_aliases : Array[(String, String)]
+  blacklist : Map[String, Bool]
+}
+
+pub fn hotword_dict_empty() -> HotwordDict {
+  HotwordDict::{
+    entries: [],
+    exact_aliases: [],
+    blacklist: Map::new(),
+  }
+}
+
+pub fn hotword_term_to_json(t : HotwordTerm) -> json::JsonValue {
+  json::JObj([
+    json::field("from", json::JStr(t.from)),
+    json::field("to", json::JStr(t.to)),
+    json::field("score", json::JFloat(t.score)),
+    json::field("kind", json::JStr(t.kind)),
+  ])
+}
+
+pub fn correction_result_to_json(r : CorrectionResult) -> json::JsonValue {
+  let term_vals : Array[json::JsonValue] = []
+  for t in r.terms {
+    term_vals.push(hotword_term_to_json(t))
+  }
+  let hint_vals : Array[json::JsonValue] = []
+  for h in r.hint_terms {
+    hint_vals.push(json::JStr(h))
+  }
+  json::JObj([
+    json::field("corrected_text", json::JStr(r.corrected_text)),
+    json::field("terms", json::JArr(term_vals)),
+    json::field("hint_terms", json::JArr(hint_vals)),
+  ])
+}
+
+fn decode_utf8_at(s : String, i : Int) -> (Int, Int) {
+  let n = s.length()
+  let b0 = s[i]
+  if b0 < 0x80 {
+    return (b0, 1)
+  }
+  if (b0 & 0xE0) == 0xC0 && i + 1 < n {
+    let cp = ((b0 & 0x1F) << 6) | (s[i + 1] & 0x3F)
+    return (cp, 2)
+  }
+  if (b0 & 0xF0) == 0xE0 && i + 2 < n {
+    let cp = ((b0 & 0x0F) << 12) | ((s[i + 1] & 0x3F) << 6) | (s[i + 2] & 0x3F)
+    return (cp, 3)
+  }
+  if (b0 & 0xF8) == 0xF0 && i + 3 < n {
+    let cp = ((b0 & 0x07) << 18) | ((s[i + 1] & 0x3F) << 12) | ((s[i + 2] & 0x3F) << 6) | (s[i + 3] & 0x3F)
+    return (cp, 4)
+  }
+  (b0, 1)
+}
+
+fn is_utf8_boundary(s : String, pos : Int) -> Bool {
+  let n = s.length()
+  if pos == 0 || pos == n {
+    return true
+  }
+  if pos < 0 || pos > n {
+    return false
+  }
+  (s[pos] & 0xC0) != 0x80
+}
+
+fn utf8_char_count(s : String) -> Int {
+  let n = s.length()
+  let mut i = 0
+  let mut count = 0
+  while i < n {
+    let (_, step) = decode_utf8_at(s, i)
+    i += step
+    count += 1
+  }
+  count
+}
+
+fn is_ascii_alnum_byte(b : Int) -> Bool {
+  (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+fn to_ascii_lower_byte(b : Int) -> Int {
+  if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+fn is_ascii_only_str(s : String) -> Bool {
+  let n = s.length()
+  for i in 0..n {
+    if s[i] >= 0x80 {
+      return false
+    }
+  }
+  true
+}
+
+fn is_ascii_alnum_or_hyphen_only(s : String) -> Bool {
+  let n = s.length()
+  for i in 0..n {
+    let b = s[i]
+    if !is_ascii_alnum_byte(b) && b != 45 {
+      return false
+    }
+  }
+  true
+}
+
+fn is_unicode_ws(cp : Int) -> Bool {
+  cp == 0x20 || cp == 0x09 || cp == 0x0A || cp == 0x0D || cp == 0x0B || cp == 0x0C ||
+    cp == 0xA0 || cp == 0x3000
+}
+
+fn is_skip_punct_cp(cp : Int) -> Bool {
+  cp == 0xFF0C || cp == 0x3002 || cp == 0xFF01 || cp == 0xFF1F || cp == 0xFF1B || cp == 0xFF1A ||
+    cp == 0x3001 || cp == 0x201C || cp == 0x201D || cp == 0x2018 || cp == 0x2019 || cp == 0xFF08 ||
+    cp == 0xFF09 || cp == 0x300A || cp == 0x300B || cp == 44 || cp == 46 || cp == 33 || cp == 63 ||
+    cp == 59 || cp == 58 || cp == 34 || cp == 39 || cp == 40 || cp == 41 || cp == 91 || cp == 93 ||
+    cp == 123 || cp == 125 || cp == 95 || cp == 47
+}
+
+fn cp_to_unit(cp : Int) -> PhonemeUnit {
+  if is_ascii_alnum_byte(cp) || cp == 45 {
+    return Ascii(to_ascii_lower_byte(cp))
+  }
+  match pinyin::to_pinyin(cp.unsafe_to_char()) {
+    Some(py) => {
+      let raw = wb_core::ascii_lower(py.with_tone_num_end().trim())
+      let rlen = raw.length()
+      let mut letters = raw
+      let mut tone = 0
+      if rlen > 0 {
+        let last_b = raw[rlen - 1]
+        if last_b >= 48 && last_b <= 57 {
+          tone = last_b - 48
+          letters = raw.slice(0, rlen - 1)
+        }
+      }
+      let mut initial = ""
+      for cand in PHONEME_INITIALS {
+        if letters.starts_with(cand) {
+          initial = cand
+          break
+        }
+      }
+      let final_part = letters.slice(initial.length(), letters.length())
+      Zh(initial, final_part, tone)
+    }
+    None => Other(cp)
+  }
+}
+
+fn text_to_units(s : String) -> Array[PhonemeUnit] {
+  let out : Array[PhonemeUnit] = []
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    let (cp, step) = decode_utf8_at(s, i)
+    i += step
+    if !is_unicode_ws(cp) && !is_skip_punct_cp(cp) {
+      out.push(cp_to_unit(cp))
+    }
+  }
+  out
+}
+
+fn is_fuzzy_initial_pair(a : String, b : String) -> Bool {
+  let (x, y) = if a <= b { (a, b) } else { (b, a) }
+  (x == "z" && y == "zh") ||
+    (x == "c" && y == "ch") ||
+    (x == "s" && y == "sh") ||
+    (x == "l" && y == "n") ||
+    (x == "f" && y == "h")
+}
+
+fn is_fuzzy_final_pair(a : String, b : String) -> Bool {
+  let (x, y) = if a <= b { (a, b) } else { (b, a) }
+  (x == "an" && y == "ang") ||
+    (x == "en" && y == "eng") ||
+    (x == "in" && y == "ing") ||
+    (x == "ian" && y == "iang") ||
+    (x == "uan" && y == "uang")
+}
+
+fn clamp_f64(v : Double, lo : Double, hi : Double) -> Double {
+  if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+fn unit_similarity(a : PhonemeUnit, b : PhonemeUnit) -> Double {
+  if a == b {
+    return 1.0
+  }
+  match (a, b) {
+    (Zh(ia, fa, ta), Zh(ib, fb, tb)) => {
+      let mut cost = 0.0
+      if ia != ib {
+        cost += if is_fuzzy_initial_pair(ia, ib) { 0.06 } else { 0.55 }
+      }
+      if fa != fb {
+        cost += if is_fuzzy_final_pair(fa, fb) { 0.06 } else { 0.55 }
+      }
+      if ta != 0 && tb != 0 && ta != tb {
+        cost += 0.04
+      }
+      clamp_f64(1.0 - cost, 0.0, 1.0)
+    }
+    (Ascii(ca), Ascii(cb)) => if to_ascii_lower_byte(ca) == to_ascii_lower_byte(cb) { 1.0 } else { 0.0 }
+    _ => 0.0
+  }
+}
+
+fn equal_len_similarity(a : Array[PhonemeUnit], a_off : Int, b : Array[PhonemeUnit]) -> Double {
+  let blen = b.length()
+  if blen == 0 || a_off + blen > a.length() {
+    return 0.0
+  }
+  let mut sum = 0.0
+  for i in 0..blen {
+    sum += unit_similarity(a[a_off + i], b[i])
+  }
+  clamp_f64(sum / blen.to_double(), 0.0, 1.0)
+}
+
+fn weighted_edit_distance(a : Array[PhonemeUnit], b : Array[PhonemeUnit]) -> Double {
+  let n = a.length()
+  let m = b.length()
+  if n == 0 {
+    return m.to_double()
+  }
+  if m == 0 {
+    return n.to_double()
+  }
+  let prev : Array[Double] = []
+  let cur : Array[Double] = []
+  for j in 0..=m {
+    prev.push(j.to_double())
+    cur.push(0.0)
+  }
+  for i in 1..=n {
+    cur[0] = i.to_double()
+    for j in 1..=m {
+      let sub_cost = 1.0 - unit_similarity(a[i - 1], b[j - 1])
+      let del = prev[j] + 1.0
+      let ins = cur[j - 1] + 1.0
+      let sub = prev[j - 1] + sub_cost
+      let mut best = del
+      if ins < best { best = ins }
+      if sub < best { best = sub }
+      cur[j] = best
+    }
+    for j in 0..=m {
+      prev[j] = cur[j]
+    }
+  }
+  prev[m]
+}
+
+fn weighted_edit_similarity(a : Array[PhonemeUnit], b : Array[PhonemeUnit]) -> Double {
+  let n = a.length()
+  let m = b.length()
+  if n == 0 && m == 0 {
+    return 1.0
+  }
+  let max_len = if n >= m { n.to_double() } else { m.to_double() }
+  clamp_f64(1.0 - weighted_edit_distance(a, b) / max_len, 0.0, 1.0)
+}
+
+fn collect_entity_terms(v : json::JsonValue, out : Array[String]) -> Unit {
+  match v {
+    json::JStr(s) => {
+      let t = s.trim()
+      if t.length() > 0 {
+        out.push(t)
+      }
+    }
+    json::JArr(arr) => {
+      for item in arr {
+        collect_entity_terms(item, out)
+      }
+    }
+    json::JObj(entries) => {
+      for e in entries {
+        let kt = e.key.trim()
+        if kt == "name" || kt == "alias" || kt == "model" || kt == "product" ||
+          kt == "display_name" || kt == "title" || kt == "aliases" ||
+          kt == "models" || kt == "keywords" || kt == "terms" {
+          collect_entity_terms(e.value, out)
+        }
+      }
+    }
+    _ => ()
+  }
+}
+
+fn split_hotwords_prompt(prompt : String) -> Array[String] {
+  let out : Array[String] = []
+  let n = prompt.length()
+  let mut start = 0
+  let mut i = 0
+  while i < n {
+    let (cp, step) = decode_utf8_at(prompt, i)
+    if cp == 44 || cp == 0xFF0C || cp == 59 || cp == 0xFF1B || cp == 10 || cp == 13 {
+      if i > start {
+        let piece = prompt.slice(start, i).trim()
+        if piece.length() > 0 {
+          out.push(piece)
+        }
+      }
+      start = i + step
+    }
+    i += step
+  }
+  if n > start {
+    let piece = prompt.slice(start, n).trim()
+    if piece.length() > 0 {
+      out.push(piece)
+    }
+  }
+  out
+}
+
+pub fn build_hotword_dict(entities : Option[json::JsonValue], vcfg : wb_core::VoiceConfig) -> HotwordDict {
+  let blacklist : Map[String, Bool] = Map::new()
+  for s in vcfg.hotword_blacklist {
+    let lower = wb_core::ascii_lower(s.trim())
+    if lower.length() > 0 {
+      blacklist.set(lower, true)
+    }
+  }
+
+  let raw_terms : Array[String] = []
+  match entities {
+    Some(root) => {
+      let keys = ["products", "internal_team", "vendors", "suppliers", "customers"]
+      for key in keys {
+        match json::obj_get(root, key) {
+          Some(json::JObj(sub)) => {
+            for e in sub {
+              let kt = e.key.trim()
+              if kt.length() > 0 {
+                raw_terms.push(kt)
+              }
+              collect_entity_terms(e.value, raw_terms)
+            }
+          }
+          Some(other) => collect_entity_terms(other, raw_terms)
+          None => ()
+        }
+      }
+    }
+    None => ()
+  }
+
+  for part in split_hotwords_prompt(vcfg.hotwords_prompt) {
+    raw_terms.push(part)
+  }
+
+  let alias_map : Map[String, String] = Map::new()
+  for canonical in vcfg.hotword_aliases.keys() {
+    let canon = canonical.trim()
+    let canon_lower = wb_core::ascii_lower(canon)
+    if utf8_char_count(canon) < 2 || blacklist.contains(canon_lower) {
+      continue
+    }
+    raw_terms.push(canon)
+    match vcfg.hotword_aliases.get(canonical) {
+      Some(aliases) => {
+        for alias in aliases {
+          let a = alias.trim()
+          if utf8_char_count(a) < 2 {
+            continue
+          }
+          let a_lower = wb_core::ascii_lower(a)
+          if blacklist.contains(a_lower) || a_lower == canon_lower {
+            continue
+          }
+          alias_map.set(a_lower, canon)
+        }
+      }
+      None => ()
+    }
+  }
+
+  let seen_canon : Map[String, Bool] = Map::new()
+  let entries : Array[DictEntry] = []
+  for term in raw_terms {
+    let trimmed = term.trim()
+    if utf8_char_count(trimmed) < 2 {
+      continue
+    }
+    let lower = wb_core::ascii_lower(trimmed)
+    if blacklist.contains(lower) || seen_canon.contains(lower) {
+      continue
+    }
+    seen_canon.set(lower, true)
+    let units = text_to_units(trimmed)
+    if units.length() < 2 {
+      continue
+    }
+    entries.push(DictEntry::{
+      canonical: trimmed,
+      canonical_lower: lower,
+      units: units,
+      is_ascii_only: is_ascii_alnum_or_hyphen_only(trimmed),
+    })
+  }
+
+  // Sort entries descending by unit length, then descending by byte length
+  let en = entries.length()
+  for i in 1..en {
+    let key = entries[i]
+    let mut j = i - 1
+    while j >= 0 && (
+      key.units.length() > entries[j].units.length() ||
+      (key.units.length() == entries[j].units.length() && key.canonical.length() > entries[j].canonical.length())
+    ) {
+      entries[j + 1] = entries[j]
+      j -= 1
+    }
+    entries[j + 1] = key
+  }
+
+  let exact_aliases : Array[(String, String)] = []
+  for k in alias_map.keys() {
+    match alias_map.get(k) {
+      Some(v) => exact_aliases.push((k, v))
+      None => ()
+    }
+  }
+  let an = exact_aliases.length()
+  for i in 1..an {
+    let key = exact_aliases[i]
+    let mut j = i - 1
+    while j >= 0 && (
+      key.0.length() > exact_aliases[j].0.length() ||
+      (key.0.length() == exact_aliases[j].0.length() && key.0 < exact_aliases[j].0)
+    ) {
+      exact_aliases[j + 1] = exact_aliases[j]
+      j -= 1
+    }
+    exact_aliases[j + 1] = key
+  }
+
+  HotwordDict::{
+    entries: entries,
+    exact_aliases: exact_aliases,
+    blacklist: blacklist,
+  }
+}
+
+fn is_ascii_boundary_ok(text : String, start_byte : Int, end_byte : Int, term : String) -> Bool {
+  if !is_ascii_only_str(term) {
+    return true
+  }
+  let before_ok = if start_byte == 0 {
+    true
+  } else {
+    !is_ascii_alnum_byte(text[start_byte - 1])
+  }
+  let after_ok = if end_byte >= text.length() {
+    true
+  } else {
+    !is_ascii_alnum_byte(text[end_byte])
+  }
+  before_ok && after_ok
+}
+
+fn span_overlaps(used : Array[(Int, Int)], start : Int, end : Int) -> Bool {
+  for u in used {
+    if start < u.1 && end > u.0 {
+      return true
+    }
+  }
+  false
+}
+
+fn char_indices_non_skip(text : String) -> (Array[(Int, Int)], Array[PhonemeUnit]) {
+  let spans : Array[(Int, Int)] = []
+  let units : Array[PhonemeUnit] = []
+  let n = text.length()
+  let mut i = 0
+  while i < n {
+    let (cp, step) = decode_utf8_at(text, i)
+    if !is_unicode_ws(cp) && !is_skip_punct_cp(cp) {
+      spans.push((i, i + step))
+      units.push(cp_to_unit(cp))
+    }
+    i += step
+  }
+  (spans, units)
+}
+
+fn find_substr_from(hay : String, needle : String, from : Int) -> Int {
+  let nlen = needle.length()
+  let hlen = hay.length()
+  if nlen == 0 || from + nlen > hlen {
+    return -1
+  }
+  let sub = hay.slice(from, hlen)
+  let rel = sub.index_of(needle)
+  if rel < 0 { -1 } else { from + rel }
+}
+
+pub fn correct_transcript(
+  text : String,
+  dict : HotwordDict,
+  replace_thresh : Double,
+  hint_thresh : Double,
+) -> CorrectionResult {
+  if text.length() == 0 || (dict.entries.length() == 0 && dict.exact_aliases.length() == 0) {
+    return CorrectionResult::{
+      corrected_text: text,
+      terms: [],
+      hint_terms: [],
+    }
+  }
+
+  let r_thresh = clamp_f64(replace_thresh, 0.0, 1.0)
+  let h_thresh = clamp_f64(hint_thresh, 0.0, r_thresh)
+
+  let used_spans : Array[(Int, Int)] = []
+  let replacements : Array[(Int, Int, String)] = []
+  let terms : Array[HotwordTerm] = []
+  let hint_set : Map[String, Bool] = Map::new()
+
+  // 1. Exact alias pass (longest-first, score = 1.0, ASCII word-boundary safe).
+  let text_lower = wb_core::ascii_lower(text)
+  for pair in dict.exact_aliases {
+    let (alias_lower, canonical) = pair
+    if alias_lower.length() == 0 || dict.blacklist.contains(alias_lower) {
+      continue
+    }
+    let mut search_from = 0
+    while search_from < text_lower.length() {
+      let start = find_substr_from(text_lower, alias_lower, search_from)
+      if start < 0 {
+        break
+      }
+      let end = start + alias_lower.length()
+      search_from = end
+      if !is_utf8_boundary(text, start) || !is_utf8_boundary(text, end) ||
+        span_overlaps(used_spans, start, end) ||
+        !is_ascii_boundary_ok(text, start, end, alias_lower) {
+        continue
+      }
+      let from_text = text.slice(start, end)
+      if wb_core::ascii_lower(from_text) == wb_core::ascii_lower(canonical) {
+        continue
+      }
+      used_spans.push((start, end))
+      replacements.push((start, end, canonical))
+      terms.push(HotwordTerm::{
+        from: from_text,
+        to: canonical,
+        score: 1.0,
+        kind: "replaced",
+      })
+    }
+  }
+
+  // 2. Fuzzy phoneme pass for Chinese spans and ASCII/hyphenated tokens.
+  let (char_spans, all_units) = char_indices_non_skip(text)
+  for entry in dict.entries {
+    if dict.blacklist.contains(entry.canonical_lower) {
+      continue
+    }
+    let target_len = entry.units.length()
+    if entry.is_ascii_only {
+      if target_len < 4 {
+        continue
+      }
+      let tlen = text.length()
+      let mut i = 0
+      while i < tlen {
+        let b = text[i]
+        if !is_ascii_alnum_byte(b) && b != 45 {
+          i += 1
+          continue
+        }
+        let mut start = i
+        while i < tlen && (is_ascii_alnum_byte(text[i]) || text[i] == 45) {
+          i += 1
+        }
+        let mut end = i
+        while start < end && text[start] == 45 {
+          start += 1
+        }
+        while end > start && text[end - 1] == 45 {
+          end -= 1
+        }
+        if end - start < 2 || span_overlaps(used_spans, start, end) {
+          continue
+        }
+        let word = text.slice(start, end)
+        let word_lower = wb_core::ascii_lower(word)
+        if word_lower == entry.canonical_lower || dict.blacklist.contains(word_lower) {
+          continue
+        }
+        let word_units = text_to_units(word)
+        let dist = weighted_edit_distance(word_units, entry.units)
+        if dist > 1.0 + 0.000001 {
+          continue
+        }
+        let score = weighted_edit_similarity(word_units, entry.units)
+        if target_len >= 8 && score >= r_thresh {
+          used_spans.push((start, end))
+          replacements.push((start, end, entry.canonical))
+          terms.push(HotwordTerm::{
+            from: word,
+            to: entry.canonical,
+            score: score,
+            kind: "replaced",
+          })
+        } else if score >= h_thresh && !hint_set.contains(entry.canonical) {
+          hint_set.set(entry.canonical, true)
+          terms.push(HotwordTerm::{
+            from: word,
+            to: entry.canonical,
+            score: score,
+            kind: "hint",
+          })
+        }
+      }
+      continue
+    }
+
+    if char_spans.length() < target_len {
+      continue
+    }
+    let zh_replace_thresh = if target_len == 2 {
+      if r_thresh > 0.98 { r_thresh } else { 0.98 }
+    } else {
+      r_thresh
+    }
+    let max_win = char_spans.length() - target_len
+    for win_start in 0..=max_win {
+      let mut contiguous = true
+      for k in 0..(target_len - 1) {
+        if char_spans[win_start + k].1 != char_spans[win_start + k + 1].0 {
+          contiguous = false
+          break
+        }
+      }
+      if !contiguous {
+        continue
+      }
+      let start = char_spans[win_start].0
+      let end = char_spans[win_start + target_len - 1].1
+      if span_overlaps(used_spans, start, end) {
+        continue
+      }
+      let raw_span = text.slice(start, end)
+      let raw_lower = wb_core::ascii_lower(raw_span)
+      if raw_lower == entry.canonical_lower || dict.blacklist.contains(raw_lower) {
+        continue
+      }
+      let mut has_other = false
+      for k in 0..target_len {
+        match all_units[win_start + k] {
+          Other(_) => {
+            has_other = true
+            break
+          }
+          _ => ()
+        }
+      }
+      if has_other {
+        continue
+      }
+      let score = equal_len_similarity(all_units, win_start, entry.units)
+      if score >= zh_replace_thresh {
+        used_spans.push((start, end))
+        replacements.push((start, end, entry.canonical))
+        terms.push(HotwordTerm::{
+          from: raw_span,
+          to: entry.canonical,
+          score: score,
+          kind: "replaced",
+        })
+      } else if score >= h_thresh && !hint_set.contains(entry.canonical) {
+        hint_set.set(entry.canonical, true)
+        terms.push(HotwordTerm::{
+          from: raw_span,
+          to: entry.canonical,
+          score: score,
+          kind: "hint",
+        })
+      }
+    }
+  }
+
+  // Sort replacements ascending by start byte
+  let rn = replacements.length()
+  for i in 1..rn {
+    let key = replacements[i]
+    let mut j = i - 1
+    while j >= 0 && key.0 < replacements[j].0 {
+      replacements[j + 1] = replacements[j]
+      j -= 1
+    }
+    replacements[j + 1] = key
+  }
+
+  let sb = StringBuilder::with_capacity(text.length())
+  let mut cursor = 0
+  for rep in replacements {
+    let (start, end, replacement) = rep
+    if start < cursor {
+      continue
+    }
+    sb.write_string(text.slice(cursor, start))
+    sb.write_string(replacement)
+    cursor = end
+  }
+  sb.write_string(text.slice(cursor, text.length()))
+
+  let hint_terms : Array[String] = []
+  for hk in hint_set.keys() {
+    hint_terms.push(hk)
+  }
+  // Insertion sort hint_terms deterministically
+  let hn = hint_terms.length()
+  for i in 1..hn {
+    let key = hint_terms[i]
+    let mut j = i - 1
+    while j >= 0 && key < hint_terms[j] {
+      hint_terms[j + 1] = hint_terms[j]
+      j -= 1
+    }
+    hint_terms[j + 1] = key
+  }
+
+  CorrectionResult::{
+    corrected_text: sb.to_string(),
+    terms: terms,
+    hint_terms: hint_terms,
+  }
+}
+
+test "phoneme_exact_alias_and_ascii_boundary" {
+  let cfg = wb_core::config_fallback_default()
+  let vcfg = cfg.channels.voice
+  vcfg.hotword_aliases.set("AlphaCore", ["阿尔法核", "ac"])
+  let dict = build_hotword_dict(None, vcfg)
+  let res = correct_transcript(
+    "我们讨论阿尔法核以及 ac 方案，不要改 back。",
+    dict,
+    0.85,
+    0.60,
+  )
+  if res.corrected_text != "我们讨论AlphaCore以及 AlphaCore 方案，不要改 back。" {
+    panic("unexpected corrected_text: " + res.corrected_text)
+  }
+  let mut found_zh = false
+  for t in res.terms {
+    if t.from == "阿尔法核" && t.to == "AlphaCore" && t.kind == "replaced" && t.score >= 0.999 {
+      found_zh = true
+    }
+  }
+  if !found_zh {
+    panic("missing 阿尔法核 replacement term")
+  }
+}
+
+test "phoneme_homophone_fuzzy_and_hint_only" {
+  let cfg = wb_core::config_fallback_default()
+  let vcfg = cfg.channels.voice
+  vcfg.hotwords_prompt = "测试词, 单, 蓝天云"
+  let dict = build_hotword_dict(None, vcfg)
+
+  for e in dict.entries {
+    if e.canonical == "单" {
+      panic("single char term should be ignored")
+    }
+  }
+
+  let rep = correct_transcript("今天验证测式词功能。", dict, 0.85, 0.60)
+  if rep.corrected_text != "今天验证测试词功能。" {
+    panic("expected homophone replacement, got: " + rep.corrected_text)
+  }
+
+  let hint = correct_transcript("看到蓝天松的状态", dict, 0.85, 0.60)
+  if hint.corrected_text != "看到蓝天松的状态" {
+    panic("hint-only should not mutate text: " + hint.corrected_text)
+  }
+  if !hint.hint_terms.contains("蓝天云") {
+    panic("expected 蓝天云 in hint_terms")
+  }
+}
+
+test "phoneme_blacklist_and_entities_ignore_chat_names" {
+  let cfg = wb_core::config_fallback_default()
+  let vcfg = cfg.channels.voice
+  vcfg.hotword_blacklist = ["测试词", "badalias"]
+  vcfg.hotword_aliases.set("TargetModel", ["badalias"])
+  let entities = json::JObj([
+    json::field("products", json::JArr([json::JStr("MODEL_X")])),
+    json::field("chat_names", json::JObj([json::field("50000000001@chatroom", json::JStr("杂项群名"))])),
+  ])
+  let dict = build_hotword_dict(Some(entities), vcfg)
+  let mut has_model_x = false
+  for e in dict.entries {
+    if e.canonical == "MODEL_X" { has_model_x = true }
+    if e.canonical == "杂项群名" || e.canonical == "测试词" {
+      panic("unexpected dict entry: " + e.canonical)
+    }
+  }
+  if !has_model_x { panic("missing MODEL_X") }
+
+  let res = correct_transcript("测试词 badalias", dict, 0.85, 0.60)
+  if res.corrected_text != "测试词 badalias" || res.terms.length() != 0 {
+    panic("blacklist failed")
+  }
+}
+
+test "phoneme_two_char_zh_short_ascii_and_wifi" {
+  let cfg = wb_core::config_fallback_default()
+  let vcfg = cfg.channels.voice
+  vcfg.hotwords_prompt = "公司, MODEL5, Wi-Fi, SuperLongCode"
+  vcfg.hotword_aliases.set("Wi-Fi", ["wi-fii", "无线网络"])
+  let dict = build_hotword_dict(None, vcfg)
+
+  let zh_res = correct_transcript("双方达成共识", dict, 0.85, 0.60)
+  if zh_res.corrected_text != "双方达成共识" || !zh_res.hint_terms.contains("公司") {
+    panic("2-char Chinese must be hint only")
+  }
+
+  let short_ascii = correct_transcript("检查 MODEL6 状态", dict, 0.80, 0.60)
+  if short_ascii.corrected_text != "检查 MODEL6 状态" || !short_ascii.hint_terms.contains("MODEL5") {
+    panic("short ASCII must be hint only")
+  }
+
+  let long_ascii = correct_transcript("检查 SuperLongCodx 状态", dict, 0.85, 0.60)
+  if long_ascii.corrected_text != "检查 SuperLongCode 状态" {
+    panic("long ASCII should auto-replace, got: " + long_ascii.corrected_text)
+  }
+
+  let wifi = correct_transcript("请切换 wi-fii 连接", dict, 0.85, 0.60)
+  if wifi.corrected_text != "请切换 Wi-Fi 连接" {
+    panic("Wi-Fi alias failed, got: " + wifi.corrected_text)
+  }
+}

@@ -1,0 +1,691 @@
+///| Wave 3C (`job_digest_and_health`) unit & subsystem tests:
+///| - Stage-1 0-token radar signals (`stage1_radar_signals`)
+///| - Cursor chat extraction & deterministic `compute_chat_diff`
+///| - `humanize_digest_source_ref`, `resolve_readable_source`, dimension `*` -> `×`, LLM failure summary
+///| - Prefix-cache prompt reordering (`jdh_reorder_triage_prompt_for_prefix_cache`)
+///| - `lark_auth_status_json_ok` fail-closed matrix
+///| - `run_hourly_health_check` (loopback MCP JSON/SSE/error/64KiB/SSRF, TCC SQLite/symlink/helper,
+///|   Whisper model, cursor `consecutive_fails >= 2`, daemon FD/RSS, LLM daily quota near-cap, hot backup)
+
+import "fs"
+import "json"
+import "wb_core"
+
+pub fn jdh_t_must[T](r : Result[T, wb_core::CoreError]) -> T {
+  match r {
+    Ok(x) => x
+    Err(e) => panic(wb_core::core_error_message(e))
+  }
+}
+
+pub fn jdh_t_some[T](opt : Option[T], msg : String) -> T {
+  match opt {
+    Some(x) => x
+    None => panic("expected Some: " + msg)
+  }
+}
+
+pub fn jdh_t_dir(w : World, tag : String) -> String {
+  match fs::create_temp_dir(w, "/tmp", "wb-jdh-" + tag + "-*") {
+    Ok(p) => p
+    Err(e) => panic(e.message)
+  }
+}
+
+pub fn jdh_t_write_str(w : World, path : String, content : String) -> Unit {
+  let parent = wb_core::path_parent(path)
+  if parent.length() > 0 {
+    let _ = fs::create_dir_all(w, parent)
+  }
+  jdh_t_must(wb_core::atomic_write_private_str(w, path, content, 384))
+  ()
+}
+
+pub fn jdh_t_write_exec_script(w : World, path : String, body : String) -> Unit {
+  jdh_t_write_str(w, path, body)
+  match fs::set_permissions(w, path, 448) {
+    Ok(_) => ()
+    Err(e) => panic(e.message)
+  }
+}
+
+pub fn jdh_t_read_str(w : World, path : String) -> String {
+  match fs::read_to_string(w, path) {
+    Ok(s) => s
+    Err(e) => panic("read_to_string(" + path + "): " + e.message)
+  }
+}
+
+pub fn jdh_t_install_mock_clis(w : World, dir : String, cfg : wb_core::Config) -> String {
+  let bin_dir = wb_core::path_join(dir, "mock_bin")
+  let _ = fs::create_dir_all(w, bin_dir)
+  let send_log = wb_core::path_join(dir, "mock_lark_sends.log")
+  let lark_script = wb_core::path_join(bin_dir, "mock-lark-cli")
+  jdh_t_write_exec_script(
+    w,
+    lark_script,
+    "#!/bin/sh\n" +
+    "if [ \"$1\" = \"auth\" ] && [ \"$2\" = \"status\" ]; then\n" +
+    "  printf '%s\\n' '{\"ok\":true,\"identities\":{\"bot\":{\"available\":true,\"status\":\"ready\",\"tokenStatus\":\"valid\"},\"user\":{\"available\":true,\"status\":\"ready\",\"tokenStatus\":\"valid\"}}}'\n" +
+    "  exit 0\n" +
+    "fi\n" +
+    "printf '%s\\n' \"$*\" >> \"" + send_log + "\"\n" +
+    "printf '%s\\n' '{\"ok\":true,\"code\":0,\"data\":{\"message_id\":\"om_mock_jdh_001\"}}'\n" +
+    "exit 0\n",
+  )
+  let gh_script = wb_core::path_join(bin_dir, "mock-gh")
+  jdh_t_write_exec_script(
+    w,
+    gh_script,
+    "#!/bin/sh\nexit 0\n",
+  )
+  cfg.channels.integrations.lark_cli_bin = lark_script
+  cfg.channels.integrations.gh_bin = gh_script
+  cfg.channels.integrations.swift_helper_bin = wb_core::path_join(bin_dir, "nonexistent-helper")
+  cfg.channels.feishu.user_open_id = "ou_demo_owner_01"
+  cfg.global.notify_window = "00:00-23:59"
+  send_log
+}
+
+pub fn jdh_t_base_config(w : World, dir : String, llm_base_url : String) -> (wb_core::Config, String) {
+  let cfg = wb_core::config_fallback_default()
+  cfg.global.dry_run = false
+  cfg.global.paused = false
+  cfg.persona.enabled = false
+  cfg.llm.base_url = llm_base_url
+  cfg.llm.default_model = "mock-jdh"
+  cfg.llm.allow_insecure_local_test = true
+  cfg.llm.timeout_sec = 5
+  cfg.llm.daily_call_cap = 200
+  cfg.llm.monthly_call_cap = 4000
+  // Explicitly configure G5 invoice isolation fixtures and normal business groups.
+  cfg.channels.invoice.chat_id = "oc_demo_g5_cfg_chat"
+  cfg.groups.g5_invoice = ["oc_demo_g5_group_chat", "50000000099@chatroom"]
+  cfg.groups.g1_products.set("FS8", ["oc_fs8_rd", "50000000011@chatroom"])
+  cfg.groups.g2_supply = ["50000000022@chatroom"]
+  cfg.groups.g3_customers = ["120363000111@g.us"]
+  cfg.channels.wechat.wave1_chat_ids = ["50000000011@chatroom"]
+  cfg.channels.wechat.whitelist_dm_ids = ["wxid_vip_ceo"]
+  cfg.channels.wechat.p0_keywords = ["停产", "客诉", "拍板"]
+  cfg.channels.feishu.p0_keywords = ["停产", "客诉", "拍板"]
+  cfg.channels.wechat.p1_keywords = ["报价", "打样"]
+  cfg.channels.feishu.p1_keywords = ["报价", "打样"]
+  let send_log = jdh_t_install_mock_clis(w, dir, cfg)
+  (cfg, send_log)
+}
+
+pub fn jdh_t_llm(cfg : wb_core::Config) -> wb_core::LlmClient {
+  let c = jdh_t_must(wb_core::llm_client_new(wb_core::llm_settings_from_config(cfg), "sk-jdh-mock-key"))
+  wb_core::llm_client_with_base_backoff_ms(c, 0)
+  c
+}
+
+pub fn jdh_t_ctx_at(
+  dir : String,
+  cfg : wb_core::Config,
+  store : wb_core::Store,
+  llm : Option[wb_core::LlmClient],
+  dry_run : Bool,
+  force_digest : Bool,
+  year : Int,
+  month : Int,
+  day : Int,
+  hour : Int,
+  minute : Int,
+  second : Int,
+) -> TaskContext {
+  let nt = jdh_t_must(wb_core::notify_time_from_civil(year, month, day, hour, minute, second, 8 * 3600))
+  TaskContext::{
+    assistant_home: dir,
+    config: cfg,
+    store: store,
+    llm: llm,
+    notifier: wb_core::notify_dispatcher_with_send_timeout(3000),
+    dry_run: dry_run,
+    force_digest: force_digest,
+    daemon_managed: false,
+    now_rfc3339: wb_core::notify_time_to_rfc3339(nt),
+    now_epoch_secs: nt.epoch_secs,
+  }
+}
+
+pub fn jdh_t_new_event(
+  channel : String,
+  chat_id : String,
+  msg_id : String,
+  sender : String,
+  ts : String,
+  body : String,
+  source_ref : String,
+  group_id : String,
+  is_self : Bool,
+) -> wb_core::NewEvent {
+  wb_core::NewEvent::{
+    channel: channel,
+    chat_id: chat_id,
+    msg_id: msg_id,
+    sender: sender,
+    occurred_at: ts,
+    source_updated_at: ts,
+    fetched_at: ts,
+    provenance: "external_untrusted",
+    body: body,
+    source_ref: source_ref,
+    group_id: group_id,
+    is_self: is_self,
+  }
+}
+
+pub fn jdh_t_http_resp(status_line : String, content_type : String, body : String) -> String {
+  "HTTP/1.1 " + status_line + "\r\nContent-Type: " + content_type +
+  "\r\nContent-Length: " + body.length().to_string() +
+  "\r\nConnection: close\r\n\r\n" + body
+}
+
+pub fn jdh_t_llm_ok(content : String) -> String {
+  let payload = json::stringify(json::JObj([
+    json::field("choices", json::JArr([
+      json::JObj([json::field("message", json::JObj([json::field("content", json::JStr(content))]))]),
+    ])),
+    json::field("usage", json::JObj([json::field("total_tokens", json::JInt(42L))])),
+  ]))
+  jdh_t_http_resp("200 OK", "application/json", payload)
+}
+
+fn jdh_t_header_cl(head : String) -> Int {
+  let lower = wb_core::ascii_lower(head)
+  let idx = lower.index_of("content-length:")
+  if idx < 0 {
+    return 0
+  }
+  let mut i = idx + 15
+  while i < lower.length() && lower.code_unit_at(i) == 32 {
+    i += 1
+  }
+  let mut n = 0
+  while i < lower.length() {
+    let c = lower.code_unit_at(i)
+    if c < 48 || c > 57 {
+      break
+    }
+    n = n * 10 + (c - 48)
+    i += 1
+  }
+  n
+}
+
+fn jdh_t_read_http_body(w : World, fd : Int) -> String {
+  let acc = StringBuilder()
+  while true {
+    let data = acc.to_string()
+    let hdr_end = data.index_of("\r\n\r\n")
+    if hdr_end >= 0 {
+      let cl = jdh_t_header_cl(data.slice(0, hdr_end))
+      if data.length() >= hdr_end + 4 + cl {
+        return data.slice(hdr_end + 4, data.length())
+      }
+    }
+    let chunk = tcp_read(w, fd, 65536)
+    if chunk.length() == 0 {
+      break
+    }
+    acc.write_string(chunk)
+  }
+  ""
+}
+
+fn jdh_t_serve_loop(
+  w : World,
+  lfd : Int,
+  responses : ImmArray[String],
+  reqs : Channel[String],
+  stop : AtomicInt,
+) -> Unit {
+  let mut served = 0
+  while served < responses.length() {
+    let fd = tcp_accept(w, lfd)
+    if fd < 0 || stop.load() != 0 {
+      if fd >= 0 {
+        tcp_close(w, fd)
+      }
+      return
+    }
+    let body = jdh_t_read_http_body(w, fd)
+    let _ = reqs.send(body)
+    tcp_write(w, fd, responses[served])
+    tcp_close(w, fd)
+    served += 1
+  }
+}
+
+pub fn jdh_t_with_http_server(
+  w : World,
+  responses : Array[String],
+  run_fn : (Int, Channel[String]) -> Unit,
+) -> Unit {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  assert(lfd >= 0, "tcp_listen failed")
+  let port = tcp_local_port(w, lfd)
+  let reqs : Channel[String] = Channel::new(64)
+  let stop = AtomicInt::new(0)
+  let imm = responses.to_imm()
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { jdh_t_serve_loop(w, lfd, imm, reqs, stop) })
+    run_fn(port, reqs)
+    stop.store(1)
+    let dummy = tcp_connect(w, "127.0.0.1", port)
+    if dummy >= 0 {
+      tcp_close(w, dummy)
+    }
+  })
+  tcp_close(w, lfd)
+}
+
+pub fn jdh_t_query_sql_text(store : wb_core::Store, sql : String) -> String {
+  let db = jdh_t_must(wb_core::sqlite_open_ro(store.db_path))
+  let out = jdh_t_must(wb_core::sqlite_query_text(db, sql))
+  jdh_t_must(wb_core::sqlite_close(db))
+  out
+}
+
+pub fn jdh_t_rep(ch : String, n : Int) -> String {
+  let sb = StringBuilder::with_capacity(n)
+  for _ in 0..n {
+    sb.write_string(ch)
+  }
+  sb.to_string()
+}
+
+// ---------------------------------------------------------------------------
+// 1. Stage-1 Radar Signals, Chat Diff & Source Readability
+// ---------------------------------------------------------------------------
+
+test "jdh stage1_radar_signals covers p0 keywords wave1 whitelist external mail github mdm" (w : World) {
+  let dir = jdh_t_dir(w, "stage1")
+  let (cfg, _) = jdh_t_base_config(w, dir, "http://127.0.0.1:9/v1")
+  let store = jdh_t_must(wb_core::store_open(w, wb_core::path_join(dir, "assistant.db")))
+  let ts = "2026-12-25T08:15:00+08:00"
+  jdh_t_must(wb_core::insert_events_with_cursor(
+    store,
+    [
+      jdh_t_new_event("wechat", "50000000022@chatroom", "m0", "Buyer", ts, "常规物料清单核对", "wechat:50000000022@chatroom", "G2_supply", false),
+      jdh_t_new_event("wechat", "50000000011@chatroom", "m1", "Alice", ts, "普通进度同步", "wechat:50000000011@chatroom", "G1_FS8", false),
+      jdh_t_new_event("wechat", "wxid_vip_ceo", "m2", "CEO", ts, "客诉停产风险，尽快拍板", "wechat:wxid_vip_ceo", "", false),
+      jdh_t_new_event("feishu", "oc_demo_ext_partner", "m3", "Vendor", ts, "[EXTERNAL_PRIORITY+1] 明天报价跟进", "feishu:chat:oc_demo_ext_partner", "external", false),
+      jdh_t_new_event("feishu_mail", "inbox", "m4", "Client", ts, "[MAIL_P0_UNREPLIED_24H] Contract delay", "feishu:mail:th_01", "", false),
+      jdh_t_new_event("github", "org/core", "m5", "gh-bot", ts, "[GITHUB_SECURITY_ALERT] [CI_CONSECUTIVE_FAILURE] main red", "github:org/core#9", "", false),
+      jdh_t_new_event("mdm", "device_01", "m6", "mdm", ts, "[MDM_ALERT] FileVault off", "mdm:device_01", "", false),
+    ],
+    None,
+  ))
+  let rows = jdh_t_must(wb_core::list_events_since(store, "2026-12-25T00:00:00+08:00", 20))
+  assert(rows.length() == 7, "7 seeded events")
+
+  let by_msg : Map[String, Stage1Signals] = Map::new()
+  for r in rows {
+    by_msg.set(r.msg_id, stage1_radar_signals(r, cfg))
+  }
+
+  let s0 = jdh_t_some(by_msg.get("m0"), "m0")
+  assert(!s0.is_p0_candidate && !s0.is_p1_candidate, "m0 routine non-wave1 chatter is 0-token skipped")
+
+  let s1 = jdh_t_some(by_msg.get("m1"), "m1")
+  assert(s1.is_p0_candidate && s1.tags.contains("WAVE1_CHAT"), "m1 wave1_chat_ids tag")
+
+  let s2 = jdh_t_some(by_msg.get("m2"), "m2")
+  assert(s2.is_p0_candidate, "m2 p0 candidate")
+  assert(s2.tags.contains("WHITELIST_DM") && s2.tags.contains("P0_KEYWORD"), "m2 tags")
+
+  let s3 = jdh_t_some(by_msg.get("m3"), "m3")
+  assert(s3.is_p0_candidate && s3.is_p1_candidate, "m3 external + p1 keyword")
+  assert(s3.tags.contains("EXTERNAL_PRIORITY+1") && s3.tags.contains("P1_KEYWORD"), "m3 tags")
+
+  let s4 = jdh_t_some(by_msg.get("m4"), "m4")
+  assert(s4.is_p0_candidate && s4.tags.contains("MAIL_P0_UNREPLIED_24H"), "m4 mail p0")
+
+  let s5 = jdh_t_some(by_msg.get("m5"), "m5")
+  assert(s5.is_p0_candidate && s5.tags.contains("GITHUB_SECURITY_ALERT") && s5.tags.contains("CI_CONSECUTIVE_FAILURE"), "m5 gh p0")
+
+  let s6 = jdh_t_some(by_msg.get("m6"), "m6")
+  assert(s6.is_p0_candidate && s6.tags.contains("MDM_ALERT"), "m6 mdm p0")
+
+  let _ = fs::remove_all(w, dir)
+}
+
+test "jdh extract_seen_chats_from_cursors and compute_chat_diff sorted deterministic" {
+  let c1 = wb_core::CursorRow::{
+    source_key: "collect_wechat",
+    latest_event_at: "",
+    source_updated_at: "",
+    last_ok_fetched_at: "",
+    last_ok_cursor: "",
+    processed_cursor: "",
+    writeback_status: "",
+    last_err: "",
+    consecutive_fails: 0L,
+    meta_json: "{\"chat_snapshots\":{\"50000000011@chatroom\":{\"chat_name\":\"FS8 研发群\"}}}",
+  }
+  let c2 = wb_core::CursorRow::{
+    source_key: "collect_feishu",
+    latest_event_at: "",
+    source_updated_at: "",
+    last_ok_fetched_at: "",
+    last_ok_cursor: "",
+    processed_cursor: "",
+    writeback_status: "",
+    last_err: "",
+    consecutive_fails: 0L,
+    meta_json: "{\"seen_chat_names\":{\"oc_alpha\":\"Alpha 旧名\",\"oc_beta\":\"Beta 群\"}}",
+  }
+  let prev = extract_seen_chats_from_cursors([c1, c2])
+  assert(prev.get("50000000011@chatroom") == Some("FS8 研发群"), "collect_wechat chat_snapshots")
+  assert(prev.get("oc_alpha") == Some("Alpha 旧名"), "collect_feishu seen_chat_names")
+
+  let cur : Map[String, String] = Map::new()
+  cur.set("50000000011@chatroom", "FS8 研发群")
+  cur.set("oc_alpha", "Alpha 新名")
+  cur.set("oc_gamma", "Gamma 新增群")
+
+  let diffs = compute_chat_diff(prev, cur)
+  assert(diffs.length() == 3, "1 renamed + 1 added + 1 removed")
+  assert(diffs[0] == "Renamed chat: oc_alpha 'Alpha 旧名' -> 'Alpha 新名'", "diff 0: " + diffs[0])
+  assert(diffs[1] == "New chat: oc_gamma (Gamma 新增群)", "diff 1: " + diffs[1])
+  assert(diffs[2] == "Removed chat: oc_beta (Beta 群)", "diff 2: " + diffs[2])
+}
+
+test "jdh humanize_digest_source_ref and resolve_readable_source strip opaque ids and preserve repo paths" (w : World) {
+  let dir = jdh_t_dir(w, "humanize")
+  let (cfg, _) = jdh_t_base_config(w, dir, "http://127.0.0.1:9/v1")
+  jdh_t_write_str(
+    w,
+    wb_core::path_join(dir, "entities.json"),
+    "{\"chat_names\":{\"50000000011@chatroom\":\"FS8 核心研发群\",\"oc_fs8_rd\":\"飞书产品项目群\"}}",
+  )
+
+  assert(
+    humanize_digest_source_ref(w, cfg, dir, "wechat:50000000011@chatroom:msg_99") == "微信 · FS8 核心研发群",
+    "mapped wechat chatroom",
+  )
+  assert(
+    humanize_digest_source_ref(w, cfg, dir, "wechat:50000000091@chatroom") == "微信群",
+    "unmapped wechat chatroom hides raw id",
+  )
+  assert(
+    humanize_digest_source_ref(w, cfg, dir, "feishu:chat:oc_demo_unknown_999") == "飞书群",
+    "unmapped oc_ hidden",
+  )
+  assert(
+    humanize_digest_source_ref(w, cfg, dir, "feishu:task:550e8400-e29b-41d4-a716-446655440000") == "飞书任务",
+    "feishu task uuid stripped",
+  )
+  assert(
+    humanize_digest_source_ref(w, cfg, dir, "G1_FS8/G2_supply") == "产品研发 / 采购与供应链",
+    "composite slash group buckets split",
+  )
+  assert(
+    humanize_digest_source_ref(w, cfg, dir, "github:acme/firmware#42") == "GitHub",
+    "github org/repo not split into garbage segments",
+  )
+  assert(
+    resolve_readable_source(w, dir, "wechat", "50000000011@chatroom", "wechat:50000000011@chatroom") == "微信 · FS8 核心研发群",
+    "resolve_readable_source mapped",
+  )
+  assert(
+    resolve_readable_source(w, dir, "whatsapp", "120363999999@g.us", "") == "WhatsApp 群",
+    "resolve_readable_source unmapped whatsapp group",
+  )
+  assert(jdh_humanize_degraded_sender("Alice (131864136282314@lid)") == "Alice", "sender strips @lid")
+  assert(jdh_humanize_degraded_sender("ou_demo_opaque_01") == "联系人", "bare ou_ humanized")
+
+  let _ = fs::remove_all(w, dir)
+}
+
+test "jdh normalize_dimension_asterisks and summarize_llm_failure_reason no false positives" {
+  let md = "- **散热片尺寸**：30*30*10mm，孔距 2.5*4.0（微信群）\n"
+  let norm = jdh_normalize_dimension_asterisks(md)
+  assert(norm.contains("**散热片尺寸**"), "markdown bold preserved")
+  assert(norm.contains("30×30×10mm") && norm.contains("2.5×4.0"), "numeric dimensions converted to ×")
+
+  let base = "https://user:secret_tok@llm.example.com:8443/v1?api_key=leak#frag"
+  let conn_msg = jdh_summarize_llm_failure_reason("connection refused os error 61", base)
+  assert(conn_msg.contains("无法连接模型服务") && !conn_msg.contains("secret_tok") && !conn_msg.contains("leak"), "url sanitized")
+  assert(jdh_summarize_llm_failure_reason("HTTP 401 unauthorized", base).contains("401/403"), "401 auth")
+  assert(jdh_summarize_llm_failure_reason("R8 daily_call_cap reached (2/2)", base).contains("调用上限"), "r8 cap")
+  let benign = jdh_summarize_llm_failure_reason("upstream worker 4010 capacity check warning", base)
+  assert(!benign.contains("401/403") && !benign.contains("调用上限"), "no 4010 or capacity false positive: " + benign)
+}
+
+test "jdh reorder_triage_prompt_for_prefix_cache produces byte_identical prefix across groups" {
+  let p_a = "Group: G1_FS8\n\n[ENTITIES]\n{\"team\":\"core\"}\n\n[ACTIVE_ITEMS]\n[#1] open\n\n[HIST]\nold_a\n\n[NEW]\nnew_a"
+  let p_b = "Group: G2_supply\n\n[ENTITIES]\n{\"team\":\"core\"}\n\n[ACTIVE_ITEMS]\n[#1] open\n\n[HIST]\nold_b\n\n[NEW]\nnew_b"
+  let r_a = jdh_reorder_triage_prompt_for_prefix_cache(p_a)
+  let r_b = jdh_reorder_triage_prompt_for_prefix_cache(p_b)
+  let expected_prefix = "[ENTITIES]\n{\"team\":\"core\"}\n\n[ACTIVE_ITEMS]\n[#1] open\n\nGroup: "
+  assert(r_a.starts_with(expected_prefix + "G1_FS8\n\n[HIST]\nold_a"), "reordered group A")
+  assert(r_b.starts_with(expected_prefix + "G2_supply\n\n[HIST]\nold_b"), "reordered group B")
+}
+
+// ---------------------------------------------------------------------------
+// 2. `lark_auth_status_json_ok` & `run_hourly_health_check`
+// ---------------------------------------------------------------------------
+
+test "jdh lark_auth_status_json_ok fail_closed matrix" {
+  let both_ok = "{\"ok\":true,\"identities\":{\"bot\":{\"available\":true,\"status\":\"ready\"},\"user\":{\"available\":true,\"status\":\"needs_refresh\"}}}"
+  assert(lark_auth_status_json_ok(both_ok.to_bytes(), true), "bot ready + user needs_refresh ok")
+
+  let bot_only = "{\"identities\":{\"bot\":{\"available\":true,\"status\":\"ready\"},\"user\":{\"available\":false,\"status\":\"logged_out\"}}}"
+  assert(!lark_auth_status_json_ok(bot_only.to_bytes(), true), "missing user rejected when required")
+  assert(lark_auth_status_json_ok(bot_only.to_bytes(), false), "bot-only accepted when user not required")
+
+  let expired_tok = "{\"identities\":{\"bot\":{\"available\":true,\"status\":\"ready\",\"tokenStatus\":\"expired\"},\"user\":{\"available\":true,\"status\":\"ready\"}}}"
+  assert(!lark_auth_status_json_ok(expired_tok.to_bytes(), false), "expired tokenStatus rejected")
+
+  let nested_data = "{\"code\":0,\"data\":{\"identities\":{\"bot\":{\"available\":true,\"status\":\"ok\"},\"user\":{\"available\":true,\"status\":\"logged_in\"}}}}"
+  assert(lark_auth_status_json_ok(nested_data.to_bytes(), true), "nested data.identities ok")
+
+  assert(!lark_auth_status_json_ok("{}".to_bytes(), false), "empty object fail-closed")
+  assert(!lark_auth_status_json_ok("{\"ok\":true}".to_bytes(), false), "bare ok:true fail-closed")
+  assert(!lark_auth_status_json_ok("{\"code\":99,\"logged_in\":true}".to_bytes(), false), "nonzero code rejected")
+  assert(!lark_auth_status_json_ok("not-json".to_bytes(), false), "invalid json rejected")
+}
+
+test "jdh run_hourly_health_check probes mcp json sse ssrf tcc helper cursor fails quota backup" (w : World) {
+  let dir = jdh_t_dir(w, "health")
+  let (cfg, _) = jdh_t_base_config(w, dir, "http://127.0.0.1:9/v1")
+  let store = jdh_t_must(wb_core::store_open(w, wb_core::path_join(dir, "assistant.db")))
+
+  // Create a real SQLite DB for WhatsApp direct O_NOFOLLOW probe + non-empty Whisper model file.
+  let wa_db_path = wb_core::path_join(dir, "ChatStorage.sqlite")
+  jdh_t_must(wb_core::store_open(w, wa_db_path))
+  let whisper_file = wb_core::path_join(dir, "ggml-large-v3.bin")
+  jdh_t_write_str(w, whisper_file, "whisper-weights-placeholder")
+  cfg.channels.whatsapp.db_path = wa_db_path
+  cfg.channels.voice.whisper_model_path = whisper_file
+
+  // Seed cursor with consecutive_fails = 3, daemon high FD/RSS in health.json, and LLM near-cap usage (9/10).
+  let bad_cursor = wb_core::CursorRow::{
+    source_key: "collect_wechat",
+    latest_event_at: "",
+    source_updated_at: "",
+    last_ok_fetched_at: "",
+    last_ok_cursor: "",
+    processed_cursor: "",
+    writeback_status: "",
+    last_err: "mcp timeout",
+    consecutive_fails: 3L,
+    meta_json: "{}",
+  }
+  jdh_t_must(wb_core::insert_events_with_cursor(store, [], Some(bad_cursor)))
+  cfg.llm.daily_call_cap = 10
+  jdh_t_must(wb_core::record_extra_llm_attempts(store, "job_digest_and_health", 9, "2026-12-25T08:00:00+08:00"))
+
+  jdh_t_must(wb_core::update_health_locked(w, dir, fn(h : wb_core::HealthState) -> Unit {
+    h.daemon.pid = 42424
+    h.daemon.fd_count = 700
+    h.daemon.rss_mb = 640.0
+  }))
+
+  let mcp_ok_json = jdh_t_http_resp(
+    "200 OK",
+    "application/json",
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-11-25\"}}",
+  )
+  let mcp_ok_sse = jdh_t_http_resp(
+    "200 OK",
+    "text/event-stream",
+    "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"serverInfo\":{\"name\":\"wx\"}}}\n\n",
+  )
+  let mcp_err_json = jdh_t_http_resp(
+    "200 OK",
+    "application/json",
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32600,\"message\":\"bad\"}}",
+  )
+  let mcp_oversize = jdh_t_http_resp(
+    "200 OK",
+    "application/json",
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"" + jdh_t_rep("x", 70000) + "\"}",
+  )
+
+  jdh_t_with_http_server(w, [mcp_ok_json, mcp_ok_sse, mcp_err_json, mcp_oversize], fn(port : Int, _reqs : Channel[String]) -> Unit {
+    cfg.channels.wechat.mcp_url = "http://127.0.0.1:" + port.to_string() + "/mcp"
+
+    // Run 1: dry-run => all 5 probes green, warnings emitted, NO backup created in dry-run.
+    let ctx_dry = jdh_t_ctx_at(dir, cfg, store, None, true, false, 2026, 12, 25, 8, 30, 0)
+    let warns1 = jdh_t_must(run_hourly_health_check(w, ctx_dry))
+    let h1 = jdh_t_must(wb_core::read_health_or_quarantine(w, wb_core::path_join(dir, "health.json")))
+    assert(h1.checks.tcc_whatsapp_ok, "tcc direct sqlite ok")
+    assert(h1.checks.whisper_model_ok, "whisper ok")
+    assert(h1.checks.wechat_mcp_ok, "mcp json ok")
+    assert(h1.checks.lark_cli_ok, "lark cli ok")
+    assert(h1.checks.gh_ok, "gh ok")
+    assert(h1.checks.db_integrity_ok, "db integrity ok")
+    let joined_w = warns1.join(" | ")
+    assert(joined_w.contains("Source collect_wechat has 3 consecutive failures"), "cursor warning: " + joined_w)
+    assert(joined_w.contains("LLM daily quota near cap: 9/10"), "quota warning: " + joined_w)
+    assert(joined_w.contains("Daemon high FD count: 700"), "daemon fd warning")
+    assert(joined_w.contains("Daemon high RSS memory: 640.0 MiB"), "daemon rss warning")
+    let backup_file = wb_core::path_join(wb_core::path_join(dir, "backups"), "assistant_2026-12-25.db")
+    assert(!fs_exists(w, backup_file), "dry_run must not write hot backup")
+
+    // Run 2: live mode + SSE MCP response => MCP still green AND daily hot backup created!
+    let ctx_live = jdh_t_ctx_at(dir, cfg, store, None, false, false, 2026, 12, 25, 8, 35, 0)
+    jdh_t_must(run_hourly_health_check(w, ctx_live))
+    let h2 = jdh_t_must(wb_core::read_health_or_quarantine(w, wb_core::path_join(dir, "health.json")))
+    assert(h2.checks.wechat_mcp_ok, "mcp sse ok")
+    assert(fs_exists(w, backup_file), "live health check creates daily VACUUM INTO backup")
+
+    // Run 3: JSON-RPC error + symlinked WhatsApp DB => both fail closed!
+    let symlink_wa = wb_core::path_join(dir, "wa_symlink.sqlite")
+    let _ = fs::symlink(w, wa_db_path, symlink_wa)
+    cfg.channels.whatsapp.db_path = symlink_wa
+    jdh_t_must(run_hourly_health_check(w, ctx_dry))
+    let h3 = jdh_t_must(wb_core::read_health_or_quarantine(w, wb_core::path_join(dir, "health.json")))
+    assert(!h3.checks.wechat_mcp_ok, "mcp jsonrpc error rejected")
+    assert(!h3.checks.tcc_whatsapp_ok, "symlinked whatsapp db rejected by O_NOFOLLOW")
+
+    // Run 4: >64KiB MCP response + non-executable helper binary => both fail closed!
+    cfg.channels.whatsapp.db_path = wa_db_path
+    let non_exec_helper = wb_core::path_join(dir, "bad-helper")
+    jdh_t_write_str(w, non_exec_helper, "#!/bin/sh\nexit 0\n")
+    cfg.channels.integrations.swift_helper_bin = non_exec_helper
+    jdh_t_must(run_hourly_health_check(w, ctx_dry))
+    let h4 = jdh_t_must(wb_core::read_health_or_quarantine(w, wb_core::path_join(dir, "health.json")))
+    assert(!h4.checks.wechat_mcp_ok, "oversized >64KiB mcp response rejected")
+    assert(!h4.checks.tcc_whatsapp_ok, "non-executable helper fails closed without direct fallback")
+  })
+
+  // Run 5: SSRF non-loopback `10.0.0.1` MCP URL + helper returning `{"ok":false,"error":"tcc_denied"}` => rejected without dialing!
+  cfg.channels.wechat.mcp_url = "http://10.0.0.1:9999/mcp"
+  let tcc_denied_helper = wb_core::path_join(dir, "tcc-denied-helper")
+  jdh_t_write_exec_script(w, tcc_denied_helper, "#!/bin/sh\nprintf '%s\\n' '{\"ok\":false,\"error\":\"tcc_denied\"}'\nexit 0\n")
+  cfg.channels.integrations.swift_helper_bin = tcc_denied_helper
+  let ctx_ssrf = jdh_t_ctx_at(dir, cfg, store, None, true, false, 2026, 12, 25, 8, 45, 0)
+  jdh_t_must(run_hourly_health_check(w, ctx_ssrf))
+  let h5 = jdh_t_must(wb_core::read_health_or_quarantine(w, wb_core::path_join(dir, "health.json")))
+  assert(!h5.checks.wechat_mcp_ok, "non-loopback MCP URL blocked by validate_loopback_mcp_url")
+  assert(!h5.checks.tcc_whatsapp_ok, "helper tcc_denied fails closed")
+
+  // Run 6: F13/F14/F15 — TCC self-heal requires real read (not `unchanged`), external CLI preserves
+  // live daemon TCC (only when recent & enabled), daemon-managed child reports real `tcc_denied`,
+  // external dry-run/tcc_denied does not clobber live daemon, and managed partial `tcc_denied` sets false.
+  cfg.global.dry_run = false
+  cfg.tasks.set("collect_whatsapp", wb_core::TaskConfig::{
+    enabled: true, interval_sec: 900, timeout_sec: 60, dry_run: false,
+  })
+  let now_live_secs = clock_now_ms(w) / 1000L
+  let ctx_live = TaskContext::{
+    ..jdh_t_ctx_at(dir, cfg, store, None, false, false, 2026, 12, 25, 8, 50, 0),
+    daemon_managed: true,
+    now_epoch_secs: now_live_secs,
+  }
+  jdh_t_must(update_source_health(w, ctx_live, CollectWhatsapp, "skipped", "skip", ""))
+  let h6_skip = jdh_t_must(wb_core::read_health_or_quarantine(w, wb_core::path_join(dir, "health.json")))
+  assert(!h6_skip.checks.tcc_whatsapp_ok, "skipped must not self-heal tcc_whatsapp_ok")
+
+  // F14: stat-only `unchanged` must NOT self-heal `tcc_whatsapp_ok` from false -> true.
+  jdh_t_must(update_source_health(w, ctx_live, CollectWhatsapp, "ok", "whatsapp unchanged (0 writes)", ""))
+  let h6_unchanged = jdh_t_must(wb_core::read_health_or_quarantine(w, wb_core::path_join(dir, "health.json")))
+  assert(!h6_unchanged.checks.tcc_whatsapp_ok, "F14 stat-only unchanged must not self-heal tcc_whatsapp_ok")
+
+  // Real SQLite read `ok` DOES self-heal `tcc_whatsapp_ok=true`.
+  jdh_t_must(update_source_health(w, ctx_live, CollectWhatsapp, "ok", "max_pk=42, 0 messages inserted", ""))
+  let h6_ok = jdh_t_must(wb_core::read_health_or_quarantine(w, wb_core::path_join(dir, "health.json")))
+  assert(h6_ok.checks.tcc_whatsapp_ok, "collect_whatsapp real read ok must self-heal tcc_whatsapp_ok=true")
+
+  // Simulate another live daemon process holding `daemon.lock` with a distinct PID.
+  jdh_t_must(wb_core::update_health_locked(w, dir, fn(h : wb_core::HealthState) -> Unit {
+    h.daemon.pid = 999999
+  }))
+  let daemon_guard = jdh_t_must(wb_core::flock_acquire(w, wb_core::resolve_lock_path(w, dir, "daemon.lock"), true))
+
+  // External (non-daemon-managed) CLI probing `tcc_denied` preserves live daemon's recent verified green.
+  let ctx_ext = TaskContext::{
+    ..jdh_t_ctx_at(dir, cfg, store, None, true, false, 2026, 12, 25, 8, 55, 0),
+    daemon_managed: false,
+    now_epoch_secs: now_live_secs,
+  }
+  jdh_t_must(run_hourly_health_check(w, ctx_ext))
+  let h6_preserved = jdh_t_must(wb_core::read_health_or_quarantine(w, wb_core::path_join(dir, "health.json")))
+  assert(h6_preserved.checks.tcc_whatsapp_ok, "external CLI must not clobber live daemon tcc_whatsapp_ok=true")
+
+  // F15: External dry-run `collect_whatsapp` failure/ok must NOT clobber live daemon's green TCC or `ok` status.
+  jdh_t_must(update_source_health(w, ctx_ext, CollectWhatsapp, "fail", "", "tcc_denied: Operation not permitted"))
+  jdh_t_must(update_source_health(w, ctx_ext, CollectWhatsapp, "ok", "dry-run", ""))
+  let h6_ext_wa = jdh_t_must(wb_core::read_health_or_quarantine(w, wb_core::path_join(dir, "health.json")))
+  assert(h6_ext_wa.checks.tcc_whatsapp_ok, "F15 external dry-run failure must not clobber live daemon tcc_whatsapp_ok")
+  match h6_ext_wa.sources.get("collect_whatsapp") {
+    Some(s) => assert(s.status == "ok", "F15 external dry-run must not downgrade ok -> dry_run")
+    None => panic("missing collect_whatsapp source health")
+  }
+
+  // F13/F15: A live (non-dry-run) scheduled `tick -> run --task collect_whatsapp` failure MUST NOT be
+  // suppressed even when daemon holds lock and `--daemon-managed` is false.
+  let ctx_live_sched = TaskContext::{ ..ctx_ext, dry_run: false, daemon_managed: false }
+  jdh_t_must(update_source_health(w, ctx_live_sched, CollectWhatsapp, "fail", "", "tcc_denied: Operation not permitted"))
+  let h6_sched_fail = jdh_t_must(wb_core::read_health_or_quarantine(w, wb_core::path_join(dir, "health.json")))
+  assert(!h6_sched_fail.checks.tcc_whatsapp_ok, "F13 live scheduled collect_whatsapp tcc_denied must flip tcc_whatsapp_ok=false")
+
+  // Re-heal, then verify F13: Daemon's OWN `--daemon-managed` worker probing `tcc_denied` MUST flip `tcc_whatsapp_ok=false`!
+  jdh_t_must(update_source_health(w, ctx_live, CollectWhatsapp, "ok", "max_pk=43, 0 messages inserted", ""))
+  let ctx_managed_denied = TaskContext::{ ..ctx_ext, daemon_managed: true }
+  jdh_t_must(run_hourly_health_check(w, ctx_managed_denied))
+  let h6_managed_red = jdh_t_must(wb_core::read_health_or_quarantine(w, wb_core::path_join(dir, "health.json")))
+  assert(!h6_managed_red.checks.tcc_whatsapp_ok, "F13 daemon-managed worker must report real tcc_denied even while daemon holds lock")
+
+  // Re-heal, then verify F15 managed `partial` with `tcc_denied` mid-pagination sets `tcc_whatsapp_ok=false`.
+  jdh_t_must(update_source_health(w, ctx_live, CollectWhatsapp, "ok", "max_pk=43, 1 messages inserted", ""))
+  jdh_t_must(update_source_health(w, ctx_live, CollectWhatsapp, "partial", "max_pk=44", "whatsapp-read error: tcc_denied"))
+  let h6_partial = jdh_t_must(wb_core::read_health_or_quarantine(w, wb_core::path_join(dir, "health.json")))
+  assert(!h6_partial.checks.tcc_whatsapp_ok, "F15 managed partial tcc_denied must set tcc_whatsapp_ok=false")
+
+  // Re-heal, then verify stale `last_ok_fetched_at` (>24h ago) is NOT preserved by external CLI.
+  jdh_t_must(update_source_health(w, ctx_live, CollectWhatsapp, "ok", "max_pk=45, 0 messages inserted", ""))
+  let ctx_ext_stale = TaskContext::{ ..ctx_ext, now_epoch_secs: now_live_secs + 90000L }
+  jdh_t_must(run_hourly_health_check(w, ctx_ext_stale))
+  let h6_stale = jdh_t_must(wb_core::read_health_or_quarantine(w, wb_core::path_join(dir, "health.json")))
+  assert(!h6_stale.checks.tcc_whatsapp_ok, "F13 stale (>24h) collect_whatsapp ok must not suppress tcc_denied")
+
+  wb_core::flock_release(daemon_guard)
+
+  let _ = fs::remove_all(w, dir)
+}

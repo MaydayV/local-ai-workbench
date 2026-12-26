@@ -1,0 +1,236 @@
+///| Shared helpers for the persona_learner part B tests: temp dirs, fixtures and a one-shot mock
+///| OpenAI-compatible LLM server (plain blocking sockets, loopback only, no sleeps).
+
+import "fs"
+import "json"
+import "wb_core"
+
+pub fn plb_t_must[T](r : Result[T, wb_core::CoreError]) -> T {
+  match r {
+    Ok(x) => x
+    Err(e) => panic(wb_core::core_error_message(e))
+  }
+}
+
+pub fn plb_t_dir(w : World, tag : String) -> String {
+  match fs::create_temp_dir(w, "/tmp", "wb-plb-" + tag + "-*") {
+    Ok(p) => p
+    Err(e) => panic(e.message)
+  }
+}
+
+pub fn plb_t_config(base_url : String) -> wb_core::Config {
+  let cfg = wb_core::config_fallback_default()
+  cfg.persona.enabled = true
+  cfg.global.dry_run = false
+  cfg.llm.base_url = base_url
+  cfg.llm.default_model = "mock"
+  cfg.llm.allow_insecure_local_test = true
+  cfg.llm.timeout_sec = 5
+  cfg
+}
+
+pub fn plb_t_llm(cfg : wb_core::Config) -> wb_core::LlmClient {
+  let c = plb_t_must(wb_core::llm_client_new(wb_core::llm_settings_from_config(cfg), "sk-demo-key"))
+  wb_core::llm_client_with_base_backoff_ms(c, 0)
+  c
+}
+
+pub fn plb_t_ctx(
+  w : World,
+  dir : String,
+  cfg : wb_core::Config,
+  store : wb_core::Store,
+  llm : Option[wb_core::LlmClient],
+  dry_run : Bool,
+) -> TaskContext {
+  TaskContext::{
+    assistant_home: dir,
+    config: cfg,
+    store: store,
+    llm: llm,
+    notifier: wb_core::notify_dispatcher_new(),
+    dry_run: dry_run,
+    force_digest: false,
+    daemon_managed: false,
+    now_rfc3339: wb_core::now_rfc3339_local(w),
+    now_epoch_secs: clock_now_ms(w) / 1000L,
+  }
+}
+
+pub fn plb_t_item(id : Int64, chat_id : String, title : String, summary : String, owner : String, occurred_at : String) -> wb_core::ItemRow {
+  wb_core::ItemRow::{
+    id: id,
+    event_id: None,
+    channel: "wechat",
+    chat_id: chat_id,
+    priority: "P1",
+    kind: "action",
+    relation: "",
+    title: title,
+    summary: summary,
+    source_ref: "wechat:" + chat_id,
+    provenance: "external_untrusted",
+    status: "open",
+    occurred_at: occurred_at,
+    created_at: occurred_at,
+    updated_at: occurred_at,
+    entity: "",
+    action_needed: "reply",
+    owner: owner,
+    due: "",
+    resolution_note: "",
+    snoozed_until: "",
+  }
+}
+
+pub fn plb_t_event(channel : String, chat_id : String, msg_id : String, sender : String, ts : String, body : String) -> wb_core::NewEvent {
+  wb_core::NewEvent::{
+    channel: channel,
+    chat_id: chat_id,
+    msg_id: msg_id,
+    sender: sender,
+    occurred_at: ts,
+    source_updated_at: ts,
+    fetched_at: ts,
+    provenance: "external_untrusted",
+    body: body,
+    source_ref: channel + ":" + chat_id,
+    group_id: "",
+    is_self: false,
+  }
+}
+
+pub fn plb_t_episode(bucket : String, key : String, ctx_summary : String, reply : String, ts : String) -> wb_core::NewBehaviorEpisode {
+  wb_core::NewBehaviorEpisode::{
+    item_id: None,
+    channel: "wechat",
+    chat_id: "50000000001@chatroom",
+    audience_bucket: bucket,
+    topic_bucket: "",
+    context_summary: ctx_summary,
+    ai_draft: "",
+    user_action: "reply",
+    user_reply: reply,
+    delegate_to: "",
+    outcome: "resolved",
+    edit_distance_ratio: 0.0,
+    provenance: "user_direct",
+    source_ref: "wechat:50000000001@chatroom",
+    dedup_key: key,
+    created_at: ts,
+    updated_at: ts,
+  }
+}
+
+pub fn plb_t_llm_reply(content : String) -> String {
+  let body = json::stringify(json::JObj([
+    json::field("choices", json::JArr([
+      json::JObj([json::field("message", json::JObj([json::field("content", json::JStr(content))]))]),
+    ])),
+    json::field("usage", json::JObj([json::field("total_tokens", json::JInt(25L))])),
+  ]))
+  plb_t_http("200 OK", body)
+}
+
+pub fn plb_t_http(status_line : String, body : String) -> String {
+  "HTTP/1.1 " + status_line + "\r\nContent-Type: application/json\r\nContent-Length: " + body.length().to_string() +
+  "\r\nConnection: close\r\n\r\n" + body
+}
+
+/// Content-Length value from a raw header block (case-insensitive), 0 when absent.
+fn plb_t_content_length(head : String) -> Int {
+  let lower = wb_core::ascii_lower(head)
+  let idx = lower.index_of("content-length:")
+  if idx < 0 {
+    return 0
+  }
+  let mut i = idx + 15
+  while i < lower.length() && lower.code_unit_at(i) == 32 {
+    i += 1
+  }
+  let mut n = 0
+  while i < lower.length() {
+    let c = lower.code_unit_at(i)
+    if c < 48 || c > 57 {
+      break
+    }
+    n = n * 10 + (c - 48)
+    i += 1
+  }
+  n
+}
+
+/// Reads one HTTP request body from `fd` (empty string for a bare connect / EOF).
+fn plb_t_read_request_body(w : World, fd : Int) -> String {
+  let acc = StringBuilder()
+  while true {
+    let data = acc.to_string()
+    let hdr_end = data.index_of("\r\n\r\n")
+    if hdr_end >= 0 {
+      let cl = plb_t_content_length(data.slice(0, hdr_end))
+      if data.length() >= hdr_end + 4 + cl {
+        return data.slice(hdr_end + 4, data.length())
+      }
+    }
+    let chunk = tcp_read(w, fd, 65536)
+    if chunk.length() == 0 {
+      break
+    }
+    acc.write_string(chunk)
+  }
+  ""
+}
+
+fn plb_t_serve(w : World, lfd : Int, responses : ImmArray[String], reqs : Channel[String], stop : AtomicInt) -> Unit {
+  let mut served = 0
+  while served < responses.length() {
+    let fd = tcp_accept(w, lfd)
+    if fd < 0 || stop.load() != 0 {
+      if fd >= 0 {
+        tcp_close(w, fd)
+      }
+      return
+    }
+    let body = plb_t_read_request_body(w, fd)
+    let _ = reqs.send(body)
+    tcp_write(w, fd, responses[served])
+    tcp_close(w, fd)
+    served += 1
+  }
+}
+
+/// Runs `check(base_url, requests)` while a mock server answers one request per canned response.
+/// The server thread is always released afterwards (a dummy connect unblocks `accept`).
+pub fn plb_t_with_llm_server(w : World, responses : Array[String], check : (String, Channel[String]) -> Unit) -> Unit {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  assert(lfd >= 0, "listen failed")
+  let port = tcp_local_port(w, lfd)
+  let reqs : Channel[String] = Channel::new(32)
+  let stop = AtomicInt::new(0)
+  let imm = responses.to_imm()
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { plb_t_serve(w, lfd, imm, reqs, stop) })
+    check("http://127.0.0.1:" + port.to_string() + "/v1", reqs)
+    stop.store(1)
+    let dummy = tcp_connect(w, "127.0.0.1", port)
+    if dummy >= 0 {
+      tcp_close(w, dummy)
+    }
+  })
+  tcp_close(w, lfd)
+}
+
+pub fn plb_t_recv(reqs : Channel[String]) -> String {
+  match reqs.try_recv() {
+    Ok(Some(r)) => r
+    _ => "<no request>"
+  }
+}
+
+/// Number of `llm_call_ledger` rows reserved today (day prefix of `now_rfc3339_local`).
+pub fn plb_t_ledger_today(w : World, store : wb_core::Store) -> Int64 {
+  let now = wb_core::now_rfc3339_local(w)
+  let (d, _) = plb_t_must(wb_core::llm_usage_counts(store, now.slice(0, 10), now.slice(0, 7)))
+  d
+}
