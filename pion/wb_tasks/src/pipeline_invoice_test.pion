@@ -1,0 +1,133 @@
+import "fs"
+import "wb_core"
+import "zip"
+import "crypto"
+
+fn inv_test_ctx(w : World) -> TaskContext {
+  let ctx = col_fixture(w)
+  let cfg = ctx.config.channels.invoice
+  cfg.root_dir = ctx.assistant_home+"/invoices"
+  cfg.chat_id = ""
+  cfg.approval_code = ""
+  ctx.config.channels.integrations.python_bin = "/usr/bin/python3"
+  assert(fs::create_dir_all(w,ctx.assistant_home+"/locks").is_ok())
+  ctx
+}
+
+fn inv_test_zip(entries : Array[(String,Bytes)]) -> Bytes {
+  let z = zip::ZipWriter::new()
+  for p in entries { col_must(inv_zip(z.add_file_stored(p.0,p.1))) }
+  col_must(inv_zip(z.finish()))
+}
+
+test "invoice archive charges all recursion levels and rejects malformed entries before publishing" (w : World) {
+  let ctx = inv_test_ctx(w)
+  let base = ctx.assistant_home
+  let path = base+"/tax.zip"
+  let dst = base+"/unpacked"
+  let inner = zip::ZipWriter::new()
+  col_must(inv_zip(inner.add_file("trans.pdf",col_repeat("A",65536).to_bytes())))
+  let nested = col_must(inv_zip(inner.finish()))
+  let outer = inv_test_zip([("apply.xml","x".to_bytes()),("detail.zip",nested),("copy.zip",nested)])
+  let total = 1+2*(nested.length()+65536)
+  assert(fs::write_file(w,path,outer).is_ok())
+  assert(extract_archive_safe(w,path,dst,1,5,total).is_err())
+  assert(extract_archive_safe(w,path,dst,2,4,total).is_err())
+  assert(extract_archive_safe(w,path,dst,2,5,total-1).is_err())
+  let link = zip::ZipWriter::new()
+  col_must(inv_zip(link.add_symlink("x.pdf","../other")))
+  assert(inv_extract(w,col_must(inv_zip(link.finish())),"12345678",dst,2,5,total).is_err())
+  for bad in ["../escape.pdf","/tmp/a.pdf","a/../b.pdf","c:\\a.pdf","a.exe"] {
+    let fixture = inv_test_zip([("good.pdf","ok".to_bytes()),(bad,"other".to_bytes())])
+    assert(inv_extract(w,fixture,"12345678",dst,2,5,total).is_err())
+  }
+  let corrupt = inv_test_zip([("a.pdf","payload".to_bytes())])
+  corrupt[35] = 0.to_byte()
+  assert(inv_extract(w,corrupt,"12345678",dst,2,5,total).is_err())
+  assert(!fs::stat(w,dst).is_ok())
+  let leaves = col_must(extract_archive_safe(w,path,dst,2,5,total))
+  assert(leaves.length() == 3 && leaves[1].depth == 2 && leaves[1].is_etc_trans)
+  assert(leaves[1].etc_group_id == leaves[0].etc_group_id && leaves[2].size_bytes == 65536)
+  assert(leaves[1].sha256 == col_must(inv_hash_file(w,leaves[1].path)))
+  col_clean(w,ctx)
+}
+
+test "invoice paths preserve duplicates and reject links, traversal and rollback escapes" (w : World) {
+  let ctx = inv_test_ctx(w)
+  let base = ctx.assistant_home
+  let dst = base+"/out"
+  col_must(inv_mkdir(w,dst))
+  col_write(w,base+"/A.pdf","source")
+  col_write(w,dst+"/a.pdf","original")
+  assert(fs::symlink(w,dst,base+"/alias").is_ok())
+  assert(move_collision_safe(w,base+"/A.pdf",base+"/alias","12345678").is_err())
+  assert(move_collision_safe(w,base+"/A.pdf",base+"/x/../out","12345678").is_err())
+  let insensitive = fs::stat(w,dst+"/A.pdf").is_ok()
+  let path = col_must(move_collision_safe(w,base+"/A.pdf",dst,"1234567890"))
+  if insensitive { assert(path == dst+"/A_12345678.pdf") }
+  assert(col_read(w,path) == "source" && col_read(w,dst+"/a.pdf") == "original")
+  col_write(w,base+"/A.pdf","again")
+  let other = col_must(move_collision_safe(w,base+"/A.pdf",dst,"1234567890"))
+  assert(other != path && col_read(w,path) == "source" && col_read(w,other) == "again")
+  let data = inv_test_zip([("first.pdf","1".to_bytes()),("alias/file.xml","2".to_bytes())])
+  assert(inv_extract(w,data,"12345678",base,2,5,1024).is_err())
+  assert(!fs::stat(w,base+"/first.pdf").is_ok() && !fs::stat(w,dst+"/file.xml").is_ok())
+  let z = inv_test_zip([("a.pdf","one".to_bytes()),("A.pdf","two".to_bytes()),("a.pdf","three".to_bytes())])
+  let files = col_must(inv_extract(w,z,"12345678",dst,2,5,1024))
+  assert(files.length() == 3)
+  assert(col_read(w,files[0].path) == "one" && col_read(w,files[1].path) == "two" && col_read(w,files[2].path) == "three")
+  assert(col_read(w,dst+"/a.pdf") == "original")
+  col_clean(w,ctx)
+}
+
+test "invoice pipeline previews then archives ETC once with a single billable amount" (w : World) {
+  let ctx = inv_test_ctx(w)
+  let cfg = ctx.config.channels.invoice
+  ctx.config.global.paused = true
+  cfg.expected_buyer_name = "买方"
+  cfg.expected_buyer_tax_id = ""
+  let root = cfg.root_dir
+  let staging = root+"/待分类"
+  col_must(inv_mkdir(w,staging))
+  let xml = "<Invoice><EInvoiceNumber>12345678901234567890</EInvoiceNumber><BuyerName>买方</BuyerName><TotalAmountWithTax>123.45</TotalAmountWithTax></Invoice>"
+  let nested = inv_test_zip([("trans.pdf","detail".to_bytes())])
+  let z = inv_test_zip([("detail.zip",nested),("apply.ofd","layout".to_bytes()),("apply.xml",xml.to_bytes())])
+  let path = staging+"/a.zip"
+  assert(fs::write_file(w,path,z).is_ok())
+  ctx.config.global.dry_run = true
+  let preview = col_must(run_pipeline_invoice(w,ctx))
+  assert(preview.status == "dry_run" && preview.summary.contains("would_ingest=2"))
+  assert(fs::stat(w,path).is_ok() && !fs::stat(w,staging+"/_extracted").is_ok())
+  assert(col_must(inv_jobs(ctx.store,"",[])).is_empty())
+  ctx.config.global.dry_run = false
+  let result = col_must(run_pipeline_invoice(w,ctx))
+  assert(result.inserted_count == 2 && result.llm_calls == 0)
+  let jobs = col_must(inv_jobs(ctx.store,"ORDER BY id",[]))
+  assert(jobs.length() == 2 && jobs[0].amount_cents == Some(12345L))
+  assert(jobs[1].doc_kind == "etc_trans" && jobs[1].amount_cents.is_none())
+  assert(jobs[0].invoice_number == "12345678901234567890" && jobs[1].invoice_number == jobs[0].invoice_number)
+  assert(!jobs[0].etc_group_id.is_empty() && jobs[1].etc_group_id == jobs[0].etc_group_id)
+  assert(!fs::stat(w,path).is_ok() && fs::stat(w,root+"/非报销归档/a.zip").is_ok())
+  assert(col_must(wb_core::get_kv(ctx.store,"inv_zip_seen:"+crypto::sha256_hex(z))) == Some("archived"))
+  assert(fs::write_file(w,path,z).is_ok())
+  assert(col_must(run_pipeline_invoice(w,ctx)).inserted_count == 0)
+  col_clean(w,ctx)
+}
+
+test "invoice ofd enforces zip limits and rejects inflated bomb entries" {
+  let good_xml = "<Invoice><EInvoiceNumber>12345678901234567890</EInvoiceNumber><BuyerName>买方</BuyerName><TotalAmountWithTax>88.50</TotalAmountWithTax></Invoice>"
+  let good_ofd = inv_test_zip([("Doc_0/Attachs/original_invoice.xml", good_xml.to_bytes())])
+  match inv_ofd(good_ofd) {
+    Some(c) => assert(c.invoice_number == "12345678901234567890" && c.amount_cents == Some(8850L))
+    None => panic("expected valid OFD XML invoice")
+  }
+  // Deflate a >2.1 MiB repetitive XML payload (high compression ratio / oversized) — must be rejected
+  let sb = StringBuilder::with_capacity(2200000)
+  sb.write_string("<Invoice><EInvoiceNumber>99999999999999999999</EInvoiceNumber><TotalAmountWithTax>1.00</TotalAmountWithTax><Pad>")
+  for _ in 0..2150000 {
+    sb.write_byte(65.to_byte())
+  }
+  sb.write_string("</Pad></Invoice>")
+  let bomb_ofd = inv_test_zip([("bomb.xml", sb.to_string().to_bytes())])
+  assert(inv_ofd(bomb_ofd).is_none())
+}

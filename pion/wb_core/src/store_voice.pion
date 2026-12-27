@@ -1,0 +1,112 @@
+import "json"
+
+fn json_array(raw : String) -> Result[Array[json::JsonValue], CoreError] {
+  match json::parse(raw) {
+    Ok(json::JArr(rows)) => Ok(rows)
+    _ => Err(InvalidInput("expected JSON array"))
+  }
+}
+
+pub fn list_voiceprints(store : Store) -> Result[Array[VoiceprintRow], CoreError] {
+  select_store(store,"SELECT " + VOICEPRINTS_COLS + " FROM voiceprints ORDER BY display_name ASC, id ASC",[],read_voiceprints)
+}
+
+pub fn insert_voiceprint(store : Store, vp : NewVoiceprint) -> Result[Int64, CoreError] {
+  if vp.display_name.trim().is_empty() || vp.embedding_dim < 0L || vp.sample_count < 1L || vp.source_record_id.unwrap_or(1L) <= 0L {
+    return Err(InvalidInput("invalid voiceprint"))
+  }
+  json_array(vp.embedding_json)?
+  valid_time(vp.created_at)?
+  valid_time(vp.updated_at)?
+  insert_store(store,"INSERT INTO voiceprints ( display_name, embedding_json, embedding_dim, sample_count, source_record_id, " +
+    "created_at, updated_at ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    [Txt(vp.display_name.trim()), Txt(vp.embedding_json.trim()), Num(vp.embedding_dim), Num(vp.sample_count),
+      OptNum(vp.source_record_id), Txt(vp.created_at.trim()), Txt(vp.updated_at.trim())])
+}
+
+pub fn update_voiceprint_embedding(store : Store, id : Int64, embedding : String, dim : Int64, samples : Int64, now : String) -> Result[Bool, CoreError] {
+  if id <= 0L { return Ok(false) }
+  json_array(embedding)?
+  if dim < 0L || samples < 1L { return Err(InvalidInput("invalid embedding")) }
+  valid_time(now)?
+  change(store,"UPDATE voiceprints SET embedding_json = ?1, embedding_dim = ?2, sample_count = ?3, updated_at = ?4 WHERE id = ?5",
+    [Txt(embedding.trim()), Num(dim), Num(samples), Txt(now), Num(id)])
+}
+
+pub fn rename_voiceprint(store : Store, id : Int64, name : String, now : String) -> Result[Bool, CoreError] {
+  if id <= 0L { return Ok(false) }
+  if name.trim().is_empty() { return Err(InvalidInput("empty display name")) }
+  valid_time(now)?
+  change(store,"UPDATE voiceprints SET display_name=?,updated_at=? WHERE id=?",[Txt(name.trim()), Txt(now), Num(id)])
+}
+
+pub fn delete_voiceprint(store : Store, id : Int64) -> Result[Bool, CoreError] {
+  change(store,"DELETE FROM voiceprints WHERE id=?",[Num(id)])
+}
+
+pub fn upsert_voice_record(store : Store, r : NewVoiceRecord) -> Result[Int64, CoreError] {
+  if r.audio_sha256.trim().is_empty() || r.filename.trim().is_empty() || !r.duration_sec.is_finite() || r.duration_sec < 0.0 || r.channels < 1L {
+    return Err(InvalidInput("invalid voice record"))
+  }
+  json_array(r.segments_json)?
+  json_array(r.corrected_terms_json)?
+  valid_time(r.created_at)?
+  valid_time(r.updated_at)?
+  write_store(store, fn(db : SqliteDb) -> Result[Int64, CoreError] {
+    required_row(query(db,"INSERT INTO voice_records ( audio_sha256, filename, recorded_date, duration_sec, channels, engine, " +
+      "language, status, segments_json, transcript_text, corrected_terms_json, summary_markdown, created_at, " +
+      "updated_at ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) " +
+      "ON CONFLICT(audio_sha256) DO UPDATE SET filename = excluded.filename, recorded_date = " +
+      "excluded.recorded_date, duration_sec = excluded.duration_sec, channels = excluded.channels, engine = " +
+      "excluded.engine, language = excluded.language, status = excluded.status, segments_json = " +
+      "excluded.segments_json, transcript_text = excluded.transcript_text, corrected_terms_json = " +
+      "excluded.corrected_terms_json, summary_markdown = excluded.summary_markdown, updated_at = " +
+      "excluded.updated_at RETURNING id",
+      [Txt(r.audio_sha256.trim()), Txt(r.filename.trim()), Txt(r.recorded_date.trim()), RealNum(r.duration_sec),
+        Num(r.channels), Txt(r.engine.trim()), Txt(r.language.trim()), Txt(r.status.trim()),
+        Txt(r.segments_json.trim()), Txt(r.transcript_text.trim()), Txt(r.corrected_terms_json.trim()),
+        Txt(r.summary_markdown.trim()), Txt(r.created_at.trim()), Txt(r.updated_at.trim())],read_id)?)
+  })
+}
+
+pub fn list_voice_records(store : Store, limit : Int) -> Result[Array[VoiceRecordRow], CoreError] {
+  select_store(store,"SELECT " + VOICE_RECORDS_COLS + " FROM voice_records ORDER BY COALESCE(unixepoch(created_at), 0) DESC, id DESC LIMIT ?1",
+    [row_limit(limit)],read_voice_records)
+}
+
+pub fn get_voice_record(store : Store, id : Int64) -> Result[Option[VoiceRecordRow], CoreError] {
+  Ok(first_row(select_store(store,"SELECT " + VOICE_RECORDS_COLS + " FROM voice_records WHERE id=?",[Num(id)],read_voice_records)?))
+}
+
+pub fn delete_voice_record(store : Store, id : Int64) -> Result[Bool, CoreError] {
+  change(store,"DELETE FROM voice_records WHERE id=?",[Num(id)])
+}
+
+pub fn rename_voice_record_speaker(store : Store, id : Int64, label : String, name : String, voice : Option[Int64], now : String) -> Result[Bool, CoreError] {
+  if id <= 0L { return Ok(false) }
+  if label.trim().is_empty() || name.trim().is_empty() || voice.unwrap_or(1L) <= 0L { return Err(InvalidInput("invalid speaker binding")) }
+  valid_time(now)?
+  write_store(store, fn(db : SqliteDb) -> Result[Bool, CoreError] {
+    let raw = first_row(query(db,"SELECT segments_json FROM voice_records WHERE id=?",[Num(id)],read_string)?)
+    if raw.is_none() { return Ok(false) }
+    let segments = match json_array(raw.unwrap_or("")) {
+      Ok(xs) => xs
+      Err(_) => return Err(CorruptState("invalid segments_json"))
+    }
+    let mut matched = false
+    for i, seg in segments {
+      if json_opt_str(seg,"speaker_label","") == label.trim() {
+        let display = json::JStr(name.trim())
+        let next = json_put(json_put(seg,"speaker_name",display),"display_name",display)
+        segments[i] = match voice {
+          Some(vid) => json_put(next,"voiceprint_id",json::JInt(vid))
+          None => next
+        }
+        matched = true
+      }
+    }
+    if !matched { return Ok(false) }
+    Ok(execute(db,"UPDATE voice_records SET segments_json=?,updated_at=? WHERE id=?",
+      [Txt(json::stringify(json::JArr(segments))), Txt(now), Num(id)])? == 1)
+  })
+}

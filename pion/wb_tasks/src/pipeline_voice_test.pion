@@ -1,0 +1,230 @@
+///| Unit tests for pipeline_voice parsing, filtering gates, normalization,
+///| diarization/SenseVoice parsing, segment sanitization, and path safety.
+
+import "fs"
+import "json"
+import "wb_core"
+
+fn pv_t_assert(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("pv test assertion failed: " + msg)
+  }
+}
+
+fn pv_t_repeat(s : String, n : Int) -> String {
+  let sb = StringBuilder::with_capacity(s.length() * n)
+  for _ in 0..n {
+    sb.write_string(s)
+  }
+  sb.to_string()
+}
+
+test "pv_parse_ffmpeg_duration_secs_cases" {
+  let stderr = "  Duration: 00:45:12.34, start: 0.000000, bitrate: 128 kb/s"
+  pv_t_assert(parse_ffmpeg_duration_secs(stderr) == Some(2712L), "45m12s")
+  pv_t_assert(parse_ffmpeg_duration_secs("Duration: 100:05:09") == Some(360309L), "100h05m09s")
+  pv_t_assert(parse_ffmpeg_duration_secs("Duration: 01:02:03.999") == Some(3723L), "1h2m3s")
+  pv_t_assert(parse_ffmpeg_duration_secs("Duration: 1:02:03") == None, "single-digit hour rejected")
+  pv_t_assert(parse_ffmpeg_duration_secs("no duration here") == None, "missing duration")
+}
+
+test "pv_sensitive_gate_and_uscc_distinction" {
+  let kws = ["薪资保密", "EquityPlan"]
+  pv_t_assert(is_sensitive_voice_content("今天讨论薪资保密方案", kws), "custom zh kw")
+  pv_t_assert(is_sensitive_voice_content("review equityplan terms", kws), "custom ascii ci kw")
+  pv_t_assert(is_sensitive_voice_content("-----BEGIN " + "PRIVATE KEY-----", []), "pem marker")
+  pv_t_assert(is_sensitive_voice_content("银行账号: 6222021234567890123", []), "bank acct marker")
+  pv_t_assert(is_sensitive_voice_content("身份证 11010519491231002X 请核对", []), "valid id card triggers quarantine")
+  // Corporate USCC & phone are redacted instead of quarantined
+  pv_t_assert(!is_sensitive_voice_content("供应商税号 91440300MA5D12345X 联系 13800138000", kws), "uscc and phone must not quarantine")
+}
+
+test "pv_excluded_topic_strip_and_predominantly_excluded" {
+  let topics = ["闲聊咖啡", "AOBIOA_DEMO"]
+  pv_t_assert(contains_excluded_topic("讨论 aobioa_demo 细节", topics), "ci match")
+  pv_t_assert(!contains_excluded_topic("正常项目评审", topics), "unrelated")
+
+  // Multi-topic meeting: excluded sentence/clause stripped, business content kept
+  let mixed = "今天确认了SK27样机下周三试产计划，顺便闲聊咖啡团建安排。另外电池供应商交期延后三天需要跟进。"
+  let (cleaned, predom) = strip_excluded_topic_text(mixed, topics)
+  pv_t_assert(!predom, "mixed meeting should not be predominantly excluded")
+  pv_t_assert(!cleaned.contains("闲聊咖啡"), "excluded clause stripped: " + cleaned)
+  pv_t_assert(cleaned.contains("SK27样机下周三试产计划"), "kept clause 1: " + cleaned)
+  pv_t_assert(cleaned.contains("电池供应商交期延后三天"), "kept sentence 2: " + cleaned)
+
+  // Predominantly excluded short note -> ("", true)
+  let (cleaned2, predom2) = strip_excluded_topic_text("今天就是纯闲聊咖啡和AOBIOA_DEMO，没别的事。", topics)
+  pv_t_assert(predom2, "purely excluded must return true")
+  pv_t_assert(cleaned2 == "", "predominantly excluded returns empty string")
+}
+
+test "pv_normalize_voice_summary_and_short_fragment_routing" {
+  let raw = VoiceStructuredSummary::{
+    facts: [
+      VoiceFact::{ topic: "SK27", detail: "主板贴片完成", source_ref: "00:10" },
+      VoiceFact::{ topic: "AOBIOA_DEMO", detail: "旧主题", source_ref: "00:20" },
+    ],
+    decisions_with_quote: [
+      VoiceDecision::{ decision: "周三试产", quote: "就定周三", speaker: "张三", timestamp: "01:00" },
+    ],
+    todos: [
+      VoiceTodo::{ text: "确认交期", owner: "张三", due: "2026-12-25", board: "B2" },
+      VoiceTodo::{ text: "闲聊咖啡团建", owner: "李四", due: "2026-12-26", board: "B4" },
+    ],
+    procurement_changes: [
+      VoiceProcurementChange::{ material: "电池", vendor: "VendorX", change_detail: "延后3天" },
+    ],
+    customer_issues: [
+      VoiceCustomerIssue::{ customer: "Acme", model: "SK27", issue: "超时", next_step: "升固件" },
+    ],
+    opinions_by_date: [
+      VoiceOpinion::{ date: "", view: "提前备货关键IC" },
+    ],
+  }
+  let norm_off = normalize_voice_summary(raw, true, ["闲聊咖啡", "AOBIOA_DEMO"], "2026-12-20")
+  pv_t_assert(norm_off.facts.length() == 1 && norm_off.facts[0].topic == "SK27", "filtered fact")
+  pv_t_assert(norm_off.decisions_with_quote.length() == 1 && norm_off.decisions_with_quote[0].speaker == PV_DEFAULT_OFFLINE_SPEAKER, "offline speaker forced")
+  pv_t_assert(norm_off.todos.length() == 1 && norm_off.todos[0].owner == PV_DEFAULT_OFFLINE_SPEAKER, "offline owner forced and excluded filtered")
+  pv_t_assert(norm_off.opinions_by_date.length() == 1 && norm_off.opinions_by_date[0].date == "2026-12-20", "default opinion date filled")
+
+  // Online preserves explicit speaker, fills empty speaker
+  let raw_online = VoiceStructuredSummary::{
+    ..voice_structured_summary_default(),
+    decisions_with_quote: [
+      VoiceDecision::{ decision: "A", quote: "Q1", speaker: "王五", timestamp: "" },
+      VoiceDecision::{ decision: "B", quote: "Q2", speaker: "  ", timestamp: "" },
+    ],
+  }
+  let norm_on = normalize_voice_summary(raw_online, false, [], "2026-12-20")
+  pv_t_assert(norm_on.decisions_with_quote[0].speaker == "王五", "online speaker kept")
+  pv_t_assert(norm_on.decisions_with_quote[1].speaker == PV_DEFAULT_OFFLINE_SPEAKER, "blank online speaker defaulted")
+
+  // Short fragment routing
+  let long_str = pv_t_repeat("项目评审讨论内容需要持续跟进并确认交付排期和物料准备情况。", 8)
+  pv_t_assert(should_route_short_fragment(25L, long_str, 60, 150), "<60s is short")
+  pv_t_assert(should_route_short_fragment(120L, "短内容", 60, 150), "<=150 chars is short")
+  pv_t_assert(!should_route_short_fragment(120L, long_str, 60, 150), ">=60s and >150 chars is long")
+  pv_t_assert(!should_route_short_fragment(0L, long_str, 0, 0), "duration 0 + >150 chars is long")
+  pv_t_assert(should_route_short_fragment(0L, "短记录", 0, 0), "duration 0 + <=150 chars is short")
+}
+
+test "pv_safe_job_id_and_long_id_hashing" {
+  pv_t_assert(is_safe_voice_job_id("abc_123-XYZ"), "valid id")
+  pv_t_assert(!is_safe_voice_job_id(""), "empty rejected")
+  pv_t_assert(!is_safe_voice_job_id("../escape"), "traversal rejected")
+  pv_t_assert(!is_safe_voice_job_id("a b"), "space rejected")
+  pv_t_assert(!is_safe_voice_job_id(pv_t_repeat("a", 129)), ">128 rejected")
+  pv_t_assert(is_safe_voice_job_id(pv_t_repeat("a", 128)), "128 allowed")
+
+  let id1 = pv_make_voice_job_id(pv_t_repeat("a", 150), "key_one")
+  let id2 = pv_make_voice_job_id(pv_t_repeat("a", 150), "key_two")
+  pv_t_assert(is_safe_voice_job_id(id1) && is_safe_voice_job_id(id2), "hashed long ids safe")
+  pv_t_assert(id1 != id2, "distinct source_key yields distinct bounded job id")
+
+  let id_cjk = pv_make_voice_job_id("会议纪要", "src_cjk")
+  pv_t_assert(id_cjk.starts_with("voice_") && is_safe_voice_job_id(id_cjk), "all-non-ascii hashes to voice_<hex>")
+}
+
+test "pv_diarization_parse_merge_sense_voice_and_sanitize_segments" {
+  let raw = "0.706 -- 5.110 speaker_01\n5.600 -- 10.000 speaker_01\n11.500 -- 15.000 speaker_01\n15.200 -- 20.000 speaker_02\n20.500 -- 55.000 speaker_02\ninvalid line\n"
+  let parsed = pv_parse_diarization_output(raw)
+  pv_t_assert(parsed.length() == 5, "parsed 5 turns")
+
+  let merged = pv_merge_speaker_turns(parsed, 0.8, 30.0)
+  pv_t_assert(merged.length() == 5, "merged into 5 bounded turns")
+  pv_t_assert((merged[0].start_sec - 0.706).abs() < 0.001, "merged[0] start")
+  pv_t_assert((merged[0].end_sec - 10.0).abs() < 0.001, "merged[0] end")
+  pv_t_assert(merged[0].speaker_label == "speaker_01", "merged[0] label")
+  pv_t_assert((merged[1].start_sec - 11.5).abs() < 0.001, "merged[1] start")
+  pv_t_assert(merged[2].speaker_label == "speaker_02", "merged[2] label")
+  pv_t_assert(((merged[3].end_sec - merged[3].start_sec) - 30.0).abs() < 0.001, "split 30s chunk")
+  pv_t_assert((merged[4].end_sec - 55.0).abs() < 0.001, "tail ends at 55.0")
+
+  let stderr = "loading model...\n{\"lang\":\"<|zh|>\",\"emotion\":\"<|NEUTRAL|>\",\"text\":\"<|zh|><|NEUTRAL|>测试样机评审\"}\n{\"lang\":\"<|en|>\",\"text\":\"<|en|> OK next step \"}\n"
+  let outs = pv_parse_sense_voice_outputs("", stderr, 2)
+  pv_t_assert(outs.length() == 2 && outs[0] == "测试样机评审" && outs[1] == "OK next step", "sense voice outputs")
+
+  let terms = [
+    HotwordTerm::{ from: "联系 13800138000", to: "联系 13800138000 确认", score: 0.96, kind: "replaced" },
+    HotwordTerm::{ from: "测时", to: "测试词", score: 0.72, kind: "hint" },
+  ]
+  let tj = pv_to_voice_corrected_terms_json(terms)
+  pv_t_assert(!tj.contains("13800138000") && tj.contains("[PHONE_"), "pii redacted in corrected_terms")
+  match json::parse(tj) {
+    Ok(json::JArr(arr)) => {
+      pv_t_assert(arr.length() == 2, "2 terms")
+      pv_t_assert(wb_core::json_opt_str(arr[0], "mode", "") == "replace", "mode=replace")
+      pv_t_assert(wb_core::json_opt_str(arr[1], "mode", "") == "hint", "mode=hint")
+    }
+    _ => panic("invalid corrected_terms json")
+  }
+
+  let segs = [
+    PvSerializedVoiceSegment::{
+      start_sec: 0.0,
+      end_sec: 2.0,
+      speaker_label: "speaker_01",
+      speaker_name: "Alice 13800138000",
+      display_name: "Alice 13800138000",
+      text: "闲聊咖啡话题",
+      channel: "mono",
+      voiceprint_id: None,
+      speaker_embedding: Some([0.6, 0.8]),
+    },
+    PvSerializedVoiceSegment::{
+      start_sec: 2.0,
+      end_sec: 5.0,
+      speaker_label: "speaker_01",
+      speaker_name: "Alice 13800138000",
+      display_name: "Alice 13800138000",
+      text: "请联系 13800138000 确认交期，顺便闲聊咖啡",
+      channel: "mono",
+      voiceprint_id: None,
+      speaker_embedding: None,
+    },
+  ]
+  let safe = pv_sanitize_segments_for_storage(segs, ["闲聊咖啡"])
+  pv_t_assert(safe.length() == 1, "excluded segment dropped")
+  pv_t_assert(!safe[0].text.contains("13800138000") && !safe[0].text.contains("闲聊咖啡"), "text redacted & stripped")
+  pv_t_assert(!safe[0].display_name.contains("13800138000") && safe[0].speaker_name == safe[0].display_name, "name redacted")
+  match safe[0].speaker_embedding {
+    Some(emb) => pv_t_assert(emb.length() == 2 && (emb[0] - 0.6).abs() < 0.001, "embedding survived onto remaining segment")
+    None => panic("embedding must survive onto first remaining segment of unmatched cluster")
+  }
+}
+
+test "pv_minute_date_html_tags_and_artifact_containment" (w : World) {
+  let fallback = "2026-12-25"
+  pv_t_assert(pv_parse_minute_recorded_date(w, "会议纪要2026", fallback) == fallback, "cjk fallback safe")
+  pv_t_assert(pv_parse_minute_recorded_date(w, "2026-12-22 10:00", fallback) == "2026-12-22", "dash date")
+  pv_t_assert(pv_parse_minute_recorded_date(w, "2026.07.09 16:04:34", fallback) == "2026-07-09", "dot date")
+  pv_t_assert(
+    pv_extract_date_from_minute_desc(w, "<b>关键词:</b> 喷漆 所有者: 示例 开始时间: 2026.06.15 09:41:31 时长: 2 小时") == Some("2026-06-15"),
+    "desc date extract",
+  )
+  pv_t_assert(
+    pv_strip_simple_html_tags("<b>关键词:</b>  喷漆,   质量 a < b") == "关键词: 喷漆, 质量 a < b",
+    "html tag strip preserves a < b",
+  )
+
+  let dir = match fs::create_temp_dir(w, "/tmp", "wb-pv-art-*") {
+    Ok(d) => d
+    Err(e) => panic(e.message)
+  }
+  let sub = wb_core::path_join(dir, "out")
+  let _ = fs::create_dir_all(w, sub)
+  let ok_file = wb_core::path_join(sub, "transcript.txt")
+  let _ = fs::write_file(w, ok_file, "hello transcript".to_bytes())
+  let outside = wb_core::path_join(dir, "secret.txt")
+  let _ = fs::write_file(w, outside, "top secret".to_bytes())
+  let sym = wb_core::path_join(sub, "link.txt")
+  let _ = fs::symlink_file(w, outside, sym)
+
+  match pv_read_contained_artifact(w, sub, "transcript.txt") {
+    Ok(s) => pv_t_assert(s == "hello transcript", "contained read ok")
+    Err(e) => { let _ = fs::remove_all(w, dir); panic(wb_core::core_error_message(e)) }
+  }
+  pv_t_assert(pv_read_contained_artifact(w, sub, "../secret.txt").is_err(), "dotdot escape rejected")
+  pv_t_assert(pv_read_contained_artifact(w, sub, "link.txt").is_err(), "symlink escape rejected")
+  let _ = fs::remove_all(w, dir)
+}

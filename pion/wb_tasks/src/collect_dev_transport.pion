@@ -1,0 +1,245 @@
+import "wb_core"
+import "crypto"
+import "proc"
+import "fetch"
+import "json"
+
+let GH_ORIGIN : String = "https://api.github.com"
+
+fn dev_hash(parts : Array[String]) -> String {
+  crypto::sha256_hex(parts.join("\x1f").to_bytes()).slice(0,16)
+}
+
+pub fn gh_etag_kv_key(endpoint : String) -> String {
+  "dev_gh_etag:"+dev_hash([endpoint])
+}
+
+fn gh_notification_key(ep : String, allowed : Map[String,Bool]) -> String {
+  if allowed.length() == 0 { return gh_etag_kv_key(ep) }
+  "dev_gh_etag:"+dev_hash([ep,json::sorted_keys(allowed).join(",")])
+}
+
+fn gh_printable(s : String, min_byte : Int) -> Bool {
+  if s.is_empty() { return false }
+  for i in 0..s.length() { if s[i] < min_byte || s[i] > 126 { return false } }
+  true
+}
+
+fn gh_etag(s : String) -> String {
+  let t = s.trim()
+  if t.length() <= 256 && gh_printable(t,32) { t } else { "" }
+}
+
+fn gh_path(s : String) -> Bool {
+  s.starts_with("/") && !s.starts_with("//") && !s.contains("\\") && !s.contains("#") && gh_printable(s,33)
+}
+
+fn gh_next(link : String) -> String {
+  for part in link.split(",") {
+    let fields = part.split(";")
+    for i in 1..fields.length() {
+      let rel = wb_core::ascii_lower(fields[i].trim())
+      if rel != "rel=\"next\"" && rel != "rel=next" { continue }
+      let url = fields[0].trim()
+      if !url.starts_with("<") || !url.ends_with(">") { return "" }
+      let inner = url.slice(1,url.length()-1).trim()
+      // Rebuild the URL from a constant origin and a validated origin-relative path.
+      for origin in [GH_ORIGIN,GH_ORIGIN+":443"] {
+        if inner.starts_with(origin+"/") {
+          let ep = inner.slice(origin.length(),inner.length())
+          if gh_path(ep) { return ep }
+        }
+      }
+    }
+  }
+  ""
+}
+
+struct GhClient {
+  bin : String
+  token : String
+  http : Bool
+  store : wb_core::Store
+  loopback_port : Int
+}
+
+fn gh_client(w : World, bin : String, store : wb_core::Store) -> GhClient {
+  let real = ["gh","/opt/homebrew/bin/gh","/usr/local/bin/gh"].contains(bin.trim())
+  let mut token = if real { env_get(w,"GH_TOKEN").unwrap_or("").trim() } else { "" }
+  if real && token.is_empty() {
+    if wb_core::run_command(w,wb_core::ProcRequest::{..wb_core::proc_request(bin,["auth","token"]),
+      timeout_ms:5000,max_output_bytes:16384}) is Ok(o) {
+      if !o.timed_out && !o.output_truncated && o.exit_code == 0 { token = wb_core::proc_stdout_str(o).trim() }
+    }
+  }
+  let http = real && gh_printable(token,33)
+  GhClient::{bin,token:if http { token } else { "" },http,store,loopback_port:0}
+}
+
+enum GhError {
+  GhSkip
+  GhAbort(String)
+  GhTimeout(String)
+  GhOther(String)
+  GhBudget
+}
+
+fn gh_message(e : GhError) -> String {
+  match e {
+    GhSkip => "skipped/not found"
+    GhAbort(s) => s
+    GhTimeout(s) => s
+    GhOther(s) => s
+    GhBudget => "budget exhausted"
+  }
+}
+
+fn gh_auth(s : String) -> Bool {
+  col_any(s,["rate limit","http 429","http 401","bad credentials","not logged into any github hosts","authentication"])
+}
+
+fn gh_cli_error(msg : String, raw : String) -> GhError {
+  let s = wb_core::ascii_lower(raw)
+  if gh_auth(s) { return GhAbort(msg) }
+  if col_any(s,["http 403","http 404","http 410","403 forbidden","404 not found","not found","dependabot alerts are disabled",
+    "vulnerability alerts are disabled","issues are disabled","resource not accessible","must have admin rights","disabled for this repository"]) { return GhSkip }
+  GhOther(msg)
+}
+
+struct GhPage {
+  value : json::JsonValue
+  etag : String
+  next : String
+  unchanged : Bool
+}
+
+fn gh_page(w : World, c : GhClient, ep : String, key : String, multi : Bool, timeout : Int) -> Result[GhPage,GhError] {
+  if !gh_path(ep) { return Err(GhOther("unsafe GitHub endpoint path")) }
+  let limit = if multi { 4194304 } else { 2097152 }
+  let mut raw = ""
+  let mut next = ""
+  let mut etag = ""
+  if c.http {
+    // Only test fixtures supply a loopback port. Never send actual credentials there.
+    let local = c.loopback_port > 0
+    if local && !c.token.is_empty() { return Err(GhAbort("refusing credentialed loopback request")) }
+    let origin = if local { "http://127.0.0.1:"+c.loopback_port.to_string() } else { GH_ORIGIN }
+    let req = fetch::request("GET",origin+ep)
+    if local { fetch::allow_http(req) }
+    fetch::no_proxy(req)
+    fetch::no_redirects(req)
+    req.timeout_ms = timeout
+    req.connect_timeout_ms = timeout
+    req.read_timeout_ms = timeout
+    req.max_body_bytes = limit.to_int64()
+    if fetch::set_bearer(req,if local { "test-token" } else { c.token }).is_err() { return Err(GhAbort("invalid GitHub auth token header")) }
+    for h in [("Accept","application/vnd.github+json"),("X-GitHub-Api-Version","2022-11-28"),("User-Agent","local-ai-workbench")] {
+      if fetch::set_header(req,h.0,h.1).is_err() { return Err(GhOther("GitHub header error")) }
+    }
+    if !key.is_empty() {
+      let cached = gh_etag(col_kv(c.store,key))
+      if !cached.is_empty() { let _ = fetch::set_header(req,"If-None-Match",cached) }
+    }
+    let resp = match fetch::send(w,req) {
+      Ok(r) => r
+      Err(e) => {
+        if fetch::is_timeout(e) { return Err(GhTimeout("GitHub HTTP "+ep+" timed out")) }
+        return Err(GhOther("GitHub HTTP "+ep+" failed"))
+      }
+    }
+    let status = resp.status
+    let msg = "GitHub HTTP "+ep+" failed (HTTP "+status.to_string()+")"
+    if status == 304 { return Ok(GhPage::{value:json::JNull,etag:"",next:"",unchanged:true}) }
+    if status == 401 || status == 429 { return Err(GhAbort(msg)) }
+    if status == 403 && (fetch::header(resp,"x-ratelimit-remaining").unwrap_or("").trim() == "0" ||
+      gh_auth(wb_core::ascii_lower(fetch::text(resp)))) { return Err(GhAbort(msg)) }
+    if status == 403 || status == 404 || status == 410 || (status >= 300 && status < 400) { return Err(GhSkip) }
+    if status < 200 || status >= 300 { return Err(GhOther(msg)) }
+    raw = fetch::text(resp)
+    if !key.is_empty() { etag = gh_etag(fetch::header(resp,"etag").unwrap_or("")) }
+    if multi { next = gh_next(fetch::header(resp,"link").unwrap_or("")) }
+  } else {
+    let args = if multi { ["api","--paginate","--slurp",ep] } else { ["api",ep] }
+    let o = match wb_core::run_command(w,wb_core::ProcRequest::{..wb_core::proc_request(c.bin,args),timeout_ms:timeout,max_output_bytes:limit}) {
+      Ok(x) => x
+      Err(e) => return Err(GhOther("gh api "+ep+" spawn error: "+col_error(e)))
+    }
+    if o.timed_out { return Err(GhTimeout("gh api "+ep+" timed out")) }
+    if o.output_truncated { return Err(GhOther("gh api "+ep+" output truncated")) }
+    raw = wb_core::proc_stdout_str(o)
+    if o.exit_code != 0 {
+      let msg = "gh api "+ep+" failed (exit="+o.exit_code.to_string()+")"
+      return Err(if multi { GhOther(msg) } else { gh_cli_error(msg,wb_core::proc_stderr_str(o)+"\n"+raw) })
+    }
+  }
+  if raw.length() > limit { return Err(GhOther("GitHub response exceeded byte limit")) }
+  let value = if raw.trim().is_empty() && (c.http || !multi) { json::JNull } else {
+    match json::parse(raw) { Ok(x) => x, Err(_) => return Err(GhOther("invalid gh api JSON for "+ep)) }
+  }
+  Ok(GhPage::{value,etag,next,unchanged:false})
+}
+
+fn gh_flatten(x : json::JsonValue) -> Result[Array[json::JsonValue],String] {
+  if x is json::JArr(xs) {
+    let out : Array[json::JsonValue] = []
+    let mut pages = 0
+    for item in xs { if item is json::JArr(rows) { pages += 1; out.extend(rows) } }
+    if pages == 0 { return Ok(xs) }
+    if pages != xs.length() { return Err("invalid gh api --slurp JSON: mixed page elements") }
+    return Ok(out)
+  }
+  Err("invalid gh api --slurp JSON: expected array")
+}
+
+fn gh_pages(w : World, c : GhClient, ep : String, key : String) -> Result[(Array[json::JsonValue],String),String] {
+  let rows : Array[json::JsonValue] = []
+  let mut path = ep
+  let mut tag = ""
+  for i in 0..10 {
+    let p = match gh_page(w,c,path,if i == 0 { key } else { "" },true,45000) {
+      Ok(x) => x
+      Err(e) => return Err(gh_message(e))
+    }
+    if !c.http { return Ok((gh_flatten(p.value)?,"")) }
+    if p.unchanged { return Ok((rows,"")) }
+    if i == 0 { tag = p.etag }
+    match p.value {
+      json::JArr(xs) => rows.extend(xs)
+      json::JNull => ()
+      _ => return Err("invalid GitHub HTTP JSON for "+ep+": expected array")
+    }
+    if p.next.is_empty() { return Ok((rows,tag)) }
+    path = p.next
+  }
+  // A partial listing must not make its unseen tail unreachable via a 304.
+  Ok((rows,""))
+}
+
+struct GhBudget {
+  deadline : Int64
+  timeout : Int
+  delay : Int
+  min_spawn : Int
+  min_retry : Int
+  stop : AtomicInt
+}
+
+fn gh_single(w : World, c : GhClient, ep : String, b : GhBudget) -> Result[GhPage,GhError] {
+  for i in 0..2 {
+    let left = b.deadline-proc::monotonic_ms(w)
+    if b.stop.load() != 0 || left <= 0L || left < b.min_spawn.to_int64() { return Err(GhBudget) }
+    let timeout = if left < b.timeout.to_int64() { left.to_int() } else { b.timeout }
+    let r = gh_page(w,c,ep,gh_etag_kv_key(ep),false,timeout)
+    if r is Err(GhTimeout(msg)) {
+      if timeout < b.timeout || b.stop.load() != 0 { return Err(GhBudget) }
+      if i == 0 && b.deadline-proc::monotonic_ms(w) >= (b.delay+b.min_retry).to_int64() {
+        sleep_ms(w,b.delay)
+        continue
+      }
+      if i == 1 { return Err(GhTimeout(msg+" after retry")) }
+    }
+    if r is Err(GhAbort(_)) { b.stop.store(1) }
+    return r
+  }
+  Err(GhBudget)
+}

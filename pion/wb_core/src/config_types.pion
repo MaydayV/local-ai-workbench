@@ -1,0 +1,890 @@
+///| Config data model: field-for-field port of core/src/config.rs structs, their `Default`
+///| impls, serde `#[serde(default)]` deserialisation and serde field-order serialisation.
+///| Integers are `Int` (unsigned semantics: 0..=2147483647 accepted, everything else is a
+///| deserialisation error, i.e. fail closed). f32 thresholds are kept as Double.
+
+import "json"
+
+pub let DEFAULT_LLM_MAX_RESPONSE_BYTES : Int = 8388608
+pub let DEFAULT_LLM_MAX_OUTPUT_TOKENS : Int = 65536
+pub let DEFAULT_TRIAGE_PROMPT_MAX_BYTES : Int = 400000
+pub let DEFAULT_TRIAGE_HIST_LIMIT_PER_CHAT : Int = 50
+pub let DEFAULT_TRIAGE_NEW_EVENTS_PER_GROUP : Int = 100
+pub let DEFAULT_LLM_TIMEOUT_SEC : Int = 180
+
+// ---------------------------------------------------------------------------
+// Structs
+// ---------------------------------------------------------------------------
+
+pub struct PersonaConfig {
+  pub mut enabled : Bool
+  pub mut evidence_threshold : Int
+  pub mut audience_overrides : Map[String, String]
+  pub mut self_aliases : Array[String]
+}
+
+pub struct GlobalConfig {
+  pub mut paused : Bool
+  pub mut notify_window : String
+  pub mut allow_hard_p0_night : Bool
+  pub mut flood_threshold_msgs : Int
+  pub mut flood_threshold_hours : Int
+  pub mut max_concurrent_tasks : Int
+  pub mut redact_outbound : Bool
+  pub mut dry_run : Bool
+  pub mut ipc_socket_path : Option[String]
+  pub mut workspace_dir : String
+}
+
+pub struct LlmConfig {
+  pub mut base_url : String
+  pub mut default_model : String
+  pub mut task_models : Map[String, String]
+  pub mut daily_call_cap : Int
+  pub mut monthly_call_cap : Int
+  pub mut max_response_bytes : Int
+  pub mut max_output_tokens : Int
+  pub mut triage_prompt_max_bytes : Int
+  pub mut triage_hist_limit_per_chat : Int
+  pub mut triage_new_events_per_group : Int
+  pub mut timeout_sec : Int
+  pub mut allow_insecure_local_test : Bool
+}
+
+pub struct TaskConfig {
+  pub mut enabled : Bool
+  pub mut interval_sec : Int
+  pub mut timeout_sec : Int
+  pub mut dry_run : Bool
+}
+
+pub struct WechatConfig {
+  pub mut mcp_url : String
+  pub mut wave1_chat_ids : Array[String]
+  pub mut wave2_chat_ids : Array[String]
+  pub mut wave3_chat_ids : Array[String]
+  pub mut excluded_chat_ids : Array[String]
+  pub mut excluded_names : Array[String]
+  pub mut whitelist_dm_ids : Array[String]
+  pub mut excluded_tags : Array[String]
+  pub mut p0_keywords : Array[String]
+  pub mut p1_keywords : Array[String]
+  pub mut attachment_keywords : Array[String]
+}
+
+pub struct WhatsappConfig {
+  pub mut db_path : String
+  pub mut whitelist_jids : Array[String]
+  pub mut max_batch_rows : Int
+}
+
+pub let FEISHU_MODE_LARK_CLI : String = "lark_cli"
+pub let FEISHU_MODE_DIRECT_API : String = "direct_api"
+
+pub struct FeishuConfig {
+  pub mut transport_mode : String
+  pub mut bot_app_id : String
+  pub mut user_open_id : String
+  pub mut self_email : String
+  pub mut public_mailboxes : Array[String]
+  pub mut internal_mail_domains : Array[String]
+  pub mut external_chat_ids : Array[String]
+  pub mut monitored_chat_ids : Array[String]
+  pub mut mdm_chat_id : String
+  pub mut p0_keywords : Array[String]
+  pub mut p1_keywords : Array[String]
+}
+
+pub fn feishu_is_direct_api(c : FeishuConfig) -> Bool {
+  c.transport_mode.trim() == FEISHU_MODE_DIRECT_API
+}
+
+pub struct DevConfig {
+  pub mut github_orgs : Array[String]
+  pub mut github_users : Array[String]
+  pub mut github_repos : Array[String]
+  pub mut include_participating : Bool
+  pub mut local_git_roots : Array[String]
+  pub mut local_git_max_depth : Int
+  pub mut local_git_exclude_dirs : Array[String]
+  pub mut projects_doc_path : String
+  pub mut ignore_ci_activity : Bool
+}
+
+pub struct InvoiceWidgetsConfig {
+  pub mut expense_type : String
+  pub mut expense_content : String
+  pub mut summary : String
+  pub mut details : String
+  pub mut attachment : String
+}
+
+pub struct InvoiceConfig {
+  pub mut chat_id : String
+  pub mut root_dir : String
+  pub mut ledger_filename : String
+  pub mut expected_buyer_name : String
+  pub mut expected_buyer_tax_id : String
+  pub mut approval_code : String
+  pub mut widgets : InvoiceWidgetsConfig
+  pub mut max_archive_depth : Int
+  pub mut max_extract_bytes : Int
+  pub mut max_archive_entries : Int
+  pub mut expense_type_options : Array[String]
+  pub mut expense_content_options : Array[String]
+  pub mut payment_method_options : Array[String]
+  pub mut offset_folder_options : Array[String]
+  pub mut allow_wechat_download : Bool
+}
+
+pub struct VoiceConfig {
+  pub mut engine : String
+  pub mut language : String
+  pub mut priority_feishu_minutes : Bool
+  pub mut sense_voice_model_dir : String
+  pub mut diarization_enabled : Bool
+  pub mut segmentation_model_path : String
+  pub mut speaker_embedding_model_path : String
+  pub mut voiceprint_match_threshold : Double
+  pub mut hotword_replace_threshold : Double
+  pub mut hotword_hint_threshold : Double
+  pub mut hotword_blacklist : Array[String]
+  pub mut hotword_aliases : Map[String, Array[String]]
+  pub mut whisper_model_path : String
+  pub mut hotwords_prompt : String
+  pub mut segment_threshold_sec : Int
+  pub mut short_threshold_sec : Int
+  pub mut short_threshold_chars : Int
+  pub mut sensitive_keywords : Array[String]
+  pub mut excluded_topics : Array[String]
+}
+
+pub struct IntegrationsConfig {
+  pub mut swift_helper_bin : String
+  pub mut python_bin : String
+  pub mut lark_cli_bin : String
+  pub mut gh_bin : String
+  pub mut ffmpeg_bin : String
+  pub mut whisper_cli_bin : String
+  pub mut sherpa_onnx_bin_dir : String
+}
+
+pub struct ChannelsConfig {
+  pub mut wechat : WechatConfig
+  pub mut whatsapp : WhatsappConfig
+  pub mut feishu : FeishuConfig
+  pub mut dev : DevConfig
+  pub mut invoice : InvoiceConfig
+  pub mut voice : VoiceConfig
+  pub mut integrations : IntegrationsConfig
+}
+
+pub struct GroupsConfig {
+  pub mut g1_products : Map[String, Array[String]]
+  pub mut g2_supply : Array[String]
+  pub mut g3_customers : Array[String]
+  pub mut g4_mgmt : Array[String]
+  pub mut g5_invoice : Array[String]
+}
+
+pub struct Config {
+  pub mut schema_version : Int
+  pub mut global : GlobalConfig
+  pub mut llm : LlmConfig
+  pub mut tasks : Map[String, TaskConfig]
+  pub mut channels : ChannelsConfig
+  pub mut groups : GroupsConfig
+  pub mut persona : PersonaConfig
+}
+
+// ---------------------------------------------------------------------------
+// Defaults. `*_default()` == Rust `Default::default()` (derive quirks kept: derived
+// `Default` ignores serde default fns, e.g. WhatsappConfig/InvoiceConfig numeric zeros).
+// `*_from_json({})` == serde deserialisation of an empty object.
+// ---------------------------------------------------------------------------
+
+pub fn persona_config_default() -> PersonaConfig {
+  PersonaConfig::{ enabled: true, evidence_threshold: 3, audience_overrides: Map::new(), self_aliases: [] }
+}
+
+pub fn global_config_serde_default() -> GlobalConfig {
+  GlobalConfig::{
+    paused: false,
+    notify_window: "09:00-23:00",
+    allow_hard_p0_night: true,
+    flood_threshold_msgs: 50,
+    flood_threshold_hours: 6,
+    max_concurrent_tasks: 2,
+    redact_outbound: true,
+    dry_run: false,
+    ipc_socket_path: None,
+    workspace_dir: "",
+  }
+}
+
+pub fn llm_config_default() -> LlmConfig {
+  LlmConfig::{
+    base_url: "https://api.example.com/v1",
+    default_model: "gpt-4o-mini",
+    task_models: Map::new(),
+    daily_call_cap: 120,
+    monthly_call_cap: 2500,
+    max_response_bytes: DEFAULT_LLM_MAX_RESPONSE_BYTES,
+    max_output_tokens: DEFAULT_LLM_MAX_OUTPUT_TOKENS,
+    triage_prompt_max_bytes: DEFAULT_TRIAGE_PROMPT_MAX_BYTES,
+    triage_hist_limit_per_chat: DEFAULT_TRIAGE_HIST_LIMIT_PER_CHAT,
+    triage_new_events_per_group: DEFAULT_TRIAGE_NEW_EVENTS_PER_GROUP,
+    timeout_sec: DEFAULT_LLM_TIMEOUT_SEC,
+    allow_insecure_local_test: false,
+  }
+}
+
+/// serde defaults of a TaskConfig: disabled, dry_run=true, interval 900s, timeout 120s (fail closed).
+pub fn task_config_serde_default() -> TaskConfig {
+  TaskConfig::{ enabled: false, interval_sec: 900, timeout_sec: 120, dry_run: true }
+}
+
+pub fn wechat_config_default() -> WechatConfig {
+  WechatConfig::{
+    mcp_url: "",
+    wave1_chat_ids: [],
+    wave2_chat_ids: [],
+    wave3_chat_ids: [],
+    excluded_chat_ids: [],
+    excluded_names: [],
+    whitelist_dm_ids: [],
+    excluded_tags: [],
+    p0_keywords: [],
+    p1_keywords: [],
+    attachment_keywords: [],
+  }
+}
+
+/// Rust derived `Default` (max_batch_rows = 0); serde default of an *empty object* is 500.
+pub fn whatsapp_config_default() -> WhatsappConfig {
+  WhatsappConfig::{ db_path: "", whitelist_jids: [], max_batch_rows: 0 }
+}
+
+pub fn feishu_config_default() -> FeishuConfig {
+  FeishuConfig::{
+    transport_mode: FEISHU_MODE_LARK_CLI,
+    bot_app_id: "",
+    user_open_id: "",
+    self_email: "",
+    public_mailboxes: [],
+    internal_mail_domains: [],
+    external_chat_ids: [],
+    monitored_chat_ids: [],
+    mdm_chat_id: "",
+    p0_keywords: [],
+    p1_keywords: [],
+  }
+}
+
+pub fn dev_config_default() -> DevConfig {
+  DevConfig::{
+    github_orgs: [],
+    github_users: [],
+    github_repos: [],
+    include_participating: false,
+    local_git_roots: [],
+    local_git_max_depth: 4,
+    local_git_exclude_dirs: [],
+    projects_doc_path: "",
+    ignore_ci_activity: false,
+  }
+}
+
+pub fn invoice_widgets_config_default() -> InvoiceWidgetsConfig {
+  InvoiceWidgetsConfig::{ expense_type: "", expense_content: "", summary: "", details: "", attachment: "" }
+}
+
+/// Rust derived `Default` (archive depth/bytes/entries = 0); serde default of an *empty object* is 2 / 30 MiB / 500.
+pub fn invoice_config_default() -> InvoiceConfig {
+  InvoiceConfig::{
+    chat_id: "",
+    root_dir: "",
+    ledger_filename: "",
+    expected_buyer_name: "",
+    expected_buyer_tax_id: "",
+    approval_code: "",
+    widgets: invoice_widgets_config_default(),
+    max_archive_depth: 0,
+    max_extract_bytes: 0,
+    max_archive_entries: 0,
+    expense_type_options: [],
+    expense_content_options: [],
+    payment_method_options: [],
+    offset_folder_options: [],
+    allow_wechat_download: false,
+  }
+}
+
+pub fn voice_config_default() -> VoiceConfig {
+  VoiceConfig::{
+    engine: "sense_voice",
+    language: "auto",
+    priority_feishu_minutes: true,
+    sense_voice_model_dir: "$ASSISTANT_HOME/models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09",
+    diarization_enabled: true,
+    segmentation_model_path: "$ASSISTANT_HOME/models/sherpa-onnx-pyannote-segmentation-3-0/model.int8.onnx",
+    speaker_embedding_model_path: "$ASSISTANT_HOME/models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx",
+    voiceprint_match_threshold: 0.62,
+    hotword_replace_threshold: 0.85,
+    hotword_hint_threshold: 0.6,
+    hotword_blacklist: [],
+    hotword_aliases: Map::new(),
+    whisper_model_path: "",
+    hotwords_prompt: "",
+    segment_threshold_sec: 1800,
+    short_threshold_sec: 60,
+    short_threshold_chars: 150,
+    sensitive_keywords: [],
+    excluded_topics: [],
+  }
+}
+
+pub fn integrations_config_default() -> IntegrationsConfig {
+  IntegrationsConfig::{
+    swift_helper_bin: "workbench-helper",
+    python_bin: "python3",
+    lark_cli_bin: "lark-cli",
+    gh_bin: "gh",
+    ffmpeg_bin: "ffmpeg",
+    whisper_cli_bin: "whisper-cli",
+    sherpa_onnx_bin_dir: "$ASSISTANT_HOME/sherpa-onnx/bin",
+  }
+}
+
+pub fn channels_config_default() -> ChannelsConfig {
+  ChannelsConfig::{
+    wechat: wechat_config_default(),
+    whatsapp: whatsapp_config_default(),
+    feishu: feishu_config_default(),
+    dev: dev_config_default(),
+    invoice: invoice_config_default(),
+    voice: voice_config_default(),
+    integrations: integrations_config_default(),
+  }
+}
+
+pub fn groups_config_default() -> GroupsConfig {
+  GroupsConfig::{ g1_products: Map::new(), g2_supply: [], g3_customers: [], g4_mgmt: [], g5_invoice: [] }
+}
+
+/// A fresh Config with every serde default applied (what `{"schema_version":1,"global":{},"llm":{...},"channels":{}}`
+/// deserialises to; used as the fallback of `update_config_locked` when no file exists yet).
+pub fn config_fallback_default() -> Config {
+  Config::{
+    schema_version: 1,
+    global: global_config_serde_default(),
+    llm: llm_config_default(),
+    tasks: Map::new(),
+    channels: channels_config_default(),
+    groups: groups_config_default(),
+    persona: persona_config_default(),
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Deserialisation (serde semantics)
+// ---------------------------------------------------------------------------
+
+pub fn persona_config_from_json(v : json::JsonValue) -> Result[PersonaConfig, String] {
+  Ok(PersonaConfig::{
+    enabled: cfg_rd_bool(v, "enabled", true)?,
+    evidence_threshold: cfg_rd_uint(v, "evidence_threshold", 3)?,
+    audience_overrides: cfg_rd_str_map(v, "audience_overrides")?,
+    self_aliases: cfg_rd_strs(v, "self_aliases")?,
+  })
+}
+
+pub fn global_config_from_json(v : json::JsonValue) -> Result[GlobalConfig, String] {
+  Ok(GlobalConfig::{
+    paused: cfg_rd_bool(v, "paused", false)?,
+    notify_window: cfg_rd_str(v, "notify_window", "09:00-23:00")?,
+    allow_hard_p0_night: cfg_rd_bool(v, "allow_hard_p0_night", true)?,
+    flood_threshold_msgs: cfg_rd_uint(v, "flood_threshold_msgs", 50)?,
+    flood_threshold_hours: cfg_rd_uint(v, "flood_threshold_hours", 6)?,
+    max_concurrent_tasks: cfg_rd_uint(v, "max_concurrent_tasks", 2)?,
+    redact_outbound: cfg_rd_bool(v, "redact_outbound", true)?,
+    dry_run: cfg_rd_bool(v, "dry_run", false)?,
+    ipc_socket_path: cfg_rd_opt_str(v, "ipc_socket_path")?,
+    workspace_dir: cfg_rd_str(v, "workspace_dir", "")?,
+  })
+}
+
+pub fn llm_config_from_json(v : json::JsonValue) -> Result[LlmConfig, String] {
+  Ok(LlmConfig::{
+    base_url: cfg_rd_req_str(v, "base_url")?,
+    default_model: cfg_rd_req_str(v, "default_model")?,
+    task_models: cfg_rd_str_map(v, "task_models")?,
+    daily_call_cap: cfg_rd_uint(v, "daily_call_cap", 120)?,
+    monthly_call_cap: cfg_rd_uint(v, "monthly_call_cap", 2500)?,
+    max_response_bytes: cfg_rd_uint(v, "max_response_bytes", DEFAULT_LLM_MAX_RESPONSE_BYTES)?,
+    max_output_tokens: cfg_rd_uint(v, "max_output_tokens", DEFAULT_LLM_MAX_OUTPUT_TOKENS)?,
+    triage_prompt_max_bytes: cfg_rd_uint(v, "triage_prompt_max_bytes", DEFAULT_TRIAGE_PROMPT_MAX_BYTES)?,
+    triage_hist_limit_per_chat: cfg_rd_uint(v, "triage_hist_limit_per_chat", DEFAULT_TRIAGE_HIST_LIMIT_PER_CHAT)?,
+    triage_new_events_per_group: cfg_rd_uint(v, "triage_new_events_per_group", DEFAULT_TRIAGE_NEW_EVENTS_PER_GROUP)?,
+    timeout_sec: cfg_rd_uint(v, "timeout_sec", DEFAULT_LLM_TIMEOUT_SEC)?,
+    allow_insecure_local_test: cfg_rd_bool(v, "allow_insecure_local_test", false)?,
+  })
+}
+
+pub fn task_config_from_json(v : json::JsonValue) -> Result[TaskConfig, String] {
+  match v {
+    json::JObj(_) => ()
+    _ => return Err("task config: expected object")
+  }
+  Ok(TaskConfig::{
+    enabled: cfg_rd_bool(v, "enabled", false)?,
+    interval_sec: cfg_rd_uint(v, "interval_sec", 900)?,
+    timeout_sec: cfg_rd_uint(v, "timeout_sec", 120)?,
+    dry_run: cfg_rd_bool(v, "dry_run", true)?,
+  })
+}
+
+pub fn wechat_config_from_json(v : json::JsonValue) -> Result[WechatConfig, String] {
+  Ok(WechatConfig::{
+    mcp_url: cfg_rd_str(v, "mcp_url", "")?,
+    wave1_chat_ids: cfg_rd_strs(v, "wave1_chat_ids")?,
+    wave2_chat_ids: cfg_rd_strs(v, "wave2_chat_ids")?,
+    wave3_chat_ids: cfg_rd_strs(v, "wave3_chat_ids")?,
+    excluded_chat_ids: cfg_rd_strs(v, "excluded_chat_ids")?,
+    excluded_names: cfg_rd_strs(v, "excluded_names")?,
+    whitelist_dm_ids: cfg_rd_strs(v, "whitelist_dm_ids")?,
+    excluded_tags: cfg_rd_strs(v, "excluded_tags")?,
+    p0_keywords: cfg_rd_strs(v, "p0_keywords")?,
+    p1_keywords: cfg_rd_strs(v, "p1_keywords")?,
+    attachment_keywords: cfg_rd_strs(v, "attachment_keywords")?,
+  })
+}
+
+pub fn whatsapp_config_from_json(v : json::JsonValue) -> Result[WhatsappConfig, String] {
+  Ok(WhatsappConfig::{
+    db_path: cfg_rd_str(v, "db_path", "")?,
+    whitelist_jids: cfg_rd_strs(v, "whitelist_jids")?,
+    max_batch_rows: cfg_rd_uint(v, "max_batch_rows", 500)?,
+  })
+}
+
+pub fn feishu_config_from_json(v : json::JsonValue) -> Result[FeishuConfig, String] {
+  let tm = cfg_rd_str(v, "transport_mode", FEISHU_MODE_LARK_CLI)?
+  if tm != FEISHU_MODE_LARK_CLI && tm != FEISHU_MODE_DIRECT_API {
+    return Err("channels.feishu.transport_mode must be 'lark_cli' or 'direct_api', got '" + tm + "'")
+  }
+  Ok(FeishuConfig::{
+    transport_mode: tm,
+    bot_app_id: cfg_rd_str(v, "bot_app_id", "")?,
+    user_open_id: cfg_rd_str(v, "user_open_id", "")?,
+    self_email: cfg_rd_str(v, "self_email", "")?,
+    public_mailboxes: cfg_rd_strs(v, "public_mailboxes")?,
+    internal_mail_domains: cfg_rd_strs(v, "internal_mail_domains")?,
+    external_chat_ids: cfg_rd_strs(v, "external_chat_ids")?,
+    monitored_chat_ids: cfg_rd_strs(v, "monitored_chat_ids")?,
+    mdm_chat_id: cfg_rd_str(v, "mdm_chat_id", "")?,
+    p0_keywords: cfg_rd_strs(v, "p0_keywords")?,
+    p1_keywords: cfg_rd_strs(v, "p1_keywords")?,
+  })
+}
+
+pub fn dev_config_from_json(v : json::JsonValue) -> Result[DevConfig, String] {
+  Ok(DevConfig::{
+    github_orgs: cfg_rd_strs(v, "github_orgs")?,
+    github_users: cfg_rd_strs(v, "github_users")?,
+    github_repos: cfg_rd_strs(v, "github_repos")?,
+    include_participating: cfg_rd_bool(v, "include_participating", false)?,
+    local_git_roots: cfg_rd_strs(v, "local_git_roots")?,
+    local_git_max_depth: cfg_rd_uint(v, "local_git_max_depth", 4)?,
+    local_git_exclude_dirs: cfg_rd_strs(v, "local_git_exclude_dirs")?,
+    projects_doc_path: cfg_rd_str(v, "projects_doc_path", "")?,
+    ignore_ci_activity: cfg_rd_bool(v, "ignore_ci_activity", false)?,
+  })
+}
+
+pub fn invoice_widgets_config_from_json(v : json::JsonValue) -> Result[InvoiceWidgetsConfig, String] {
+  Ok(InvoiceWidgetsConfig::{
+    expense_type: cfg_rd_str(v, "expense_type", "")?,
+    expense_content: cfg_rd_str(v, "expense_content", "")?,
+    summary: cfg_rd_str(v, "summary", "")?,
+    details: cfg_rd_str(v, "details", "")?,
+    attachment: cfg_rd_str(v, "attachment", "")?,
+  })
+}
+
+pub fn invoice_config_from_json(v : json::JsonValue) -> Result[InvoiceConfig, String] {
+  let widgets = match cfg_rd_obj(v, "widgets")? {
+    Some(w) => invoice_widgets_config_from_json(w)?
+    None => invoice_widgets_config_default()
+  }
+  Ok(InvoiceConfig::{
+    chat_id: cfg_rd_str(v, "chat_id", "")?,
+    root_dir: cfg_rd_str(v, "root_dir", "")?,
+    ledger_filename: cfg_rd_str(v, "ledger_filename", "")?,
+    expected_buyer_name: cfg_rd_str(v, "expected_buyer_name", "")?,
+    expected_buyer_tax_id: cfg_rd_str(v, "expected_buyer_tax_id", "")?,
+    approval_code: cfg_rd_str(v, "approval_code", "")?,
+    widgets: widgets,
+    max_archive_depth: cfg_rd_uint(v, "max_archive_depth", 2)?,
+    max_extract_bytes: cfg_rd_uint(v, "max_extract_bytes", 31457280)?,
+    max_archive_entries: cfg_rd_uint(v, "max_archive_entries", 500)?,
+    expense_type_options: cfg_rd_strs(v, "expense_type_options")?,
+    expense_content_options: cfg_rd_strs(v, "expense_content_options")?,
+    payment_method_options: cfg_rd_strs(v, "payment_method_options")?,
+    offset_folder_options: cfg_rd_strs(v, "offset_folder_options")?,
+    allow_wechat_download: cfg_rd_bool(v, "allow_wechat_download", false)?,
+  })
+}
+
+pub fn voice_config_from_json(v : json::JsonValue) -> Result[VoiceConfig, String] {
+  let d = voice_config_default()
+  Ok(VoiceConfig::{
+    engine: cfg_rd_str(v, "engine", d.engine)?,
+    language: cfg_rd_str(v, "language", d.language)?,
+    priority_feishu_minutes: cfg_rd_bool(v, "priority_feishu_minutes", true)?,
+    sense_voice_model_dir: cfg_rd_str(v, "sense_voice_model_dir", d.sense_voice_model_dir)?,
+    diarization_enabled: cfg_rd_bool(v, "diarization_enabled", true)?,
+    segmentation_model_path: cfg_rd_str(v, "segmentation_model_path", d.segmentation_model_path)?,
+    speaker_embedding_model_path: cfg_rd_str(v, "speaker_embedding_model_path", d.speaker_embedding_model_path)?,
+    voiceprint_match_threshold: cfg_rd_double(v, "voiceprint_match_threshold", d.voiceprint_match_threshold)?,
+    hotword_replace_threshold: cfg_rd_double(v, "hotword_replace_threshold", d.hotword_replace_threshold)?,
+    hotword_hint_threshold: cfg_rd_double(v, "hotword_hint_threshold", d.hotword_hint_threshold)?,
+    hotword_blacklist: cfg_rd_strs(v, "hotword_blacklist")?,
+    hotword_aliases: cfg_rd_strs_map(v, "hotword_aliases")?,
+    whisper_model_path: cfg_rd_str(v, "whisper_model_path", "")?,
+    hotwords_prompt: cfg_rd_str(v, "hotwords_prompt", "")?,
+    segment_threshold_sec: cfg_rd_uint(v, "segment_threshold_sec", 1800)?,
+    short_threshold_sec: cfg_rd_uint(v, "short_threshold_sec", 60)?,
+    short_threshold_chars: cfg_rd_uint(v, "short_threshold_chars", 150)?,
+    sensitive_keywords: cfg_rd_strs(v, "sensitive_keywords")?,
+    excluded_topics: cfg_rd_strs(v, "excluded_topics")?,
+  })
+}
+
+pub fn integrations_config_from_json(v : json::JsonValue) -> Result[IntegrationsConfig, String] {
+  let d = integrations_config_default()
+  Ok(IntegrationsConfig::{
+    swift_helper_bin: cfg_rd_str(v, "swift_helper_bin", d.swift_helper_bin)?,
+    python_bin: cfg_rd_str(v, "python_bin", d.python_bin)?,
+    lark_cli_bin: cfg_rd_str(v, "lark_cli_bin", d.lark_cli_bin)?,
+    gh_bin: cfg_rd_str(v, "gh_bin", d.gh_bin)?,
+    ffmpeg_bin: cfg_rd_str(v, "ffmpeg_bin", d.ffmpeg_bin)?,
+    whisper_cli_bin: cfg_rd_str(v, "whisper_cli_bin", d.whisper_cli_bin)?,
+    sherpa_onnx_bin_dir: cfg_rd_str(v, "sherpa_onnx_bin_dir", d.sherpa_onnx_bin_dir)?,
+  })
+}
+
+pub fn channels_config_from_json(v : json::JsonValue) -> Result[ChannelsConfig, String] {
+  let wechat = match cfg_rd_obj(v, "wechat")? {
+    Some(x) => wechat_config_from_json(x)?
+    None => wechat_config_default()
+  }
+  let whatsapp = match cfg_rd_obj(v, "whatsapp")? {
+    Some(x) => whatsapp_config_from_json(x)?
+    None => whatsapp_config_default()
+  }
+  let feishu = match cfg_rd_obj(v, "feishu")? {
+    Some(x) => feishu_config_from_json(x)?
+    None => feishu_config_default()
+  }
+  let dev = match cfg_rd_obj(v, "dev")? {
+    Some(x) => dev_config_from_json(x)?
+    None => dev_config_default()
+  }
+  let invoice = match cfg_rd_obj(v, "invoice")? {
+    Some(x) => invoice_config_from_json(x)?
+    None => invoice_config_default()
+  }
+  let voice = match cfg_rd_obj(v, "voice")? {
+    Some(x) => voice_config_from_json(x)?
+    None => voice_config_default()
+  }
+  let integrations = match cfg_rd_obj(v, "integrations")? {
+    Some(x) => integrations_config_from_json(x)?
+    None => integrations_config_default()
+  }
+  Ok(ChannelsConfig::{
+    wechat: wechat,
+    whatsapp: whatsapp,
+    feishu: feishu,
+    dev: dev,
+    invoice: invoice,
+    voice: voice,
+    integrations: integrations,
+  })
+}
+
+pub fn groups_config_from_json(v : json::JsonValue) -> Result[GroupsConfig, String] {
+  Ok(GroupsConfig::{
+    g1_products: cfg_rd_strs_map(v, "g1_products")?,
+    g2_supply: cfg_rd_strs(v, "g2_supply")?,
+    g3_customers: cfg_rd_strs(v, "g3_customers")?,
+    g4_mgmt: cfg_rd_strs(v, "g4_mgmt")?,
+    g5_invoice: cfg_rd_strs(v, "g5_invoice")?,
+  })
+}
+
+pub fn Config::from_json(v : json::JsonValue) -> Result[Config, String] {
+  match v {
+    json::JObj(_) => ()
+    _ => return Err("config root must be a JSON object")
+  }
+  let schema_version = cfg_rd_req_uint(v, "schema_version")?
+  let global = global_config_from_json(cfg_rd_req_obj(v, "global")?)?
+  let llm = llm_config_from_json(cfg_rd_req_obj(v, "llm")?)?
+  let tasks : Map[String, TaskConfig] = Map::new()
+  match json::obj_get(v, "tasks") {
+    None => ()
+    Some(json::JObj(fields)) => {
+      for f in fields {
+        tasks.set(f.key, task_config_from_json(f.value)?)
+      }
+    }
+    Some(_) => return Err("tasks: expected object")
+  }
+  let channels = channels_config_from_json(cfg_rd_req_obj(v, "channels")?)?
+  let groups = match cfg_rd_obj(v, "groups")? {
+    Some(x) => groups_config_from_json(x)?
+    None => groups_config_default()
+  }
+  let persona = match cfg_rd_obj(v, "persona")? {
+    Some(x) => persona_config_from_json(x)?
+    None => persona_config_default()
+  }
+  Ok(Config::{
+    schema_version: schema_version,
+    global: global,
+    llm: llm,
+    tasks: tasks,
+    channels: channels,
+    groups: groups,
+    persona: persona,
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Serialisation (serde field order; maps sorted like BTreeMap)
+// ---------------------------------------------------------------------------
+
+pub fn persona_config_to_json(c : PersonaConfig) -> json::JsonValue {
+  json::JObj([
+    json::field("enabled", json::JBool(c.enabled)),
+    json::field("evidence_threshold", cfg_j_int(c.evidence_threshold)),
+    json::field("audience_overrides", cfg_j_str_map(c.audience_overrides)),
+    json::field("self_aliases", cfg_j_strs(c.self_aliases)),
+  ])
+}
+
+pub fn global_config_to_json(c : GlobalConfig) -> json::JsonValue {
+  let ipc = match c.ipc_socket_path {
+    Some(s) => json::JStr(s)
+    None => json::JNull
+  }
+  json::JObj([
+    json::field("paused", json::JBool(c.paused)),
+    json::field("notify_window", json::JStr(c.notify_window)),
+    json::field("allow_hard_p0_night", json::JBool(c.allow_hard_p0_night)),
+    json::field("flood_threshold_msgs", cfg_j_int(c.flood_threshold_msgs)),
+    json::field("flood_threshold_hours", cfg_j_int(c.flood_threshold_hours)),
+    json::field("max_concurrent_tasks", cfg_j_int(c.max_concurrent_tasks)),
+    json::field("redact_outbound", json::JBool(c.redact_outbound)),
+    json::field("dry_run", json::JBool(c.dry_run)),
+    json::field("ipc_socket_path", ipc),
+    json::field("workspace_dir", json::JStr(c.workspace_dir)),
+  ])
+}
+
+pub fn llm_config_to_json(c : LlmConfig) -> json::JsonValue {
+  json::JObj([
+    json::field("base_url", json::JStr(c.base_url)),
+    json::field("default_model", json::JStr(c.default_model)),
+    json::field("task_models", cfg_j_str_map(c.task_models)),
+    json::field("daily_call_cap", cfg_j_int(c.daily_call_cap)),
+    json::field("monthly_call_cap", cfg_j_int(c.monthly_call_cap)),
+    json::field("max_response_bytes", cfg_j_int(c.max_response_bytes)),
+    json::field("max_output_tokens", cfg_j_int(c.max_output_tokens)),
+    json::field("triage_prompt_max_bytes", cfg_j_int(c.triage_prompt_max_bytes)),
+    json::field("triage_hist_limit_per_chat", cfg_j_int(c.triage_hist_limit_per_chat)),
+    json::field("triage_new_events_per_group", cfg_j_int(c.triage_new_events_per_group)),
+    json::field("timeout_sec", cfg_j_int(c.timeout_sec)),
+    json::field("allow_insecure_local_test", json::JBool(c.allow_insecure_local_test)),
+  ])
+}
+
+pub fn task_config_to_json(c : TaskConfig) -> json::JsonValue {
+  json::JObj([
+    json::field("enabled", json::JBool(c.enabled)),
+    json::field("interval_sec", cfg_j_int(c.interval_sec)),
+    json::field("timeout_sec", cfg_j_int(c.timeout_sec)),
+    json::field("dry_run", json::JBool(c.dry_run)),
+  ])
+}
+
+pub fn wechat_config_to_json(c : WechatConfig) -> json::JsonValue {
+  json::JObj([
+    json::field("mcp_url", json::JStr(c.mcp_url)),
+    json::field("wave1_chat_ids", cfg_j_strs(c.wave1_chat_ids)),
+    json::field("wave2_chat_ids", cfg_j_strs(c.wave2_chat_ids)),
+    json::field("wave3_chat_ids", cfg_j_strs(c.wave3_chat_ids)),
+    json::field("excluded_chat_ids", cfg_j_strs(c.excluded_chat_ids)),
+    json::field("excluded_names", cfg_j_strs(c.excluded_names)),
+    json::field("whitelist_dm_ids", cfg_j_strs(c.whitelist_dm_ids)),
+    json::field("excluded_tags", cfg_j_strs(c.excluded_tags)),
+    json::field("p0_keywords", cfg_j_strs(c.p0_keywords)),
+    json::field("p1_keywords", cfg_j_strs(c.p1_keywords)),
+    json::field("attachment_keywords", cfg_j_strs(c.attachment_keywords)),
+  ])
+}
+
+pub fn whatsapp_config_to_json(c : WhatsappConfig) -> json::JsonValue {
+  json::JObj([
+    json::field("db_path", json::JStr(c.db_path)),
+    json::field("whitelist_jids", cfg_j_strs(c.whitelist_jids)),
+    json::field("max_batch_rows", cfg_j_int(c.max_batch_rows)),
+  ])
+}
+
+pub fn feishu_config_to_json(c : FeishuConfig) -> json::JsonValue {
+  json::JObj([
+    json::field("transport_mode", json::JStr(c.transport_mode)),
+    json::field("bot_app_id", json::JStr(c.bot_app_id)),
+    json::field("user_open_id", json::JStr(c.user_open_id)),
+    json::field("self_email", json::JStr(c.self_email)),
+    json::field("public_mailboxes", cfg_j_strs(c.public_mailboxes)),
+    json::field("internal_mail_domains", cfg_j_strs(c.internal_mail_domains)),
+    json::field("external_chat_ids", cfg_j_strs(c.external_chat_ids)),
+    json::field("monitored_chat_ids", cfg_j_strs(c.monitored_chat_ids)),
+    json::field("mdm_chat_id", json::JStr(c.mdm_chat_id)),
+    json::field("p0_keywords", cfg_j_strs(c.p0_keywords)),
+    json::field("p1_keywords", cfg_j_strs(c.p1_keywords)),
+  ])
+}
+
+pub fn dev_config_to_json(c : DevConfig) -> json::JsonValue {
+  json::JObj([
+    json::field("github_orgs", cfg_j_strs(c.github_orgs)),
+    json::field("github_users", cfg_j_strs(c.github_users)),
+    json::field("github_repos", cfg_j_strs(c.github_repos)),
+    json::field("include_participating", json::JBool(c.include_participating)),
+    json::field("local_git_roots", cfg_j_strs(c.local_git_roots)),
+    json::field("local_git_max_depth", cfg_j_int(c.local_git_max_depth)),
+    json::field("local_git_exclude_dirs", cfg_j_strs(c.local_git_exclude_dirs)),
+    json::field("projects_doc_path", json::JStr(c.projects_doc_path)),
+    json::field("ignore_ci_activity", json::JBool(c.ignore_ci_activity)),
+  ])
+}
+
+pub fn invoice_widgets_config_to_json(c : InvoiceWidgetsConfig) -> json::JsonValue {
+  json::JObj([
+    json::field("expense_type", json::JStr(c.expense_type)),
+    json::field("expense_content", json::JStr(c.expense_content)),
+    json::field("summary", json::JStr(c.summary)),
+    json::field("details", json::JStr(c.details)),
+    json::field("attachment", json::JStr(c.attachment)),
+  ])
+}
+
+pub fn invoice_config_to_json(c : InvoiceConfig) -> json::JsonValue {
+  json::JObj([
+    json::field("chat_id", json::JStr(c.chat_id)),
+    json::field("root_dir", json::JStr(c.root_dir)),
+    json::field("ledger_filename", json::JStr(c.ledger_filename)),
+    json::field("expected_buyer_name", json::JStr(c.expected_buyer_name)),
+    json::field("expected_buyer_tax_id", json::JStr(c.expected_buyer_tax_id)),
+    json::field("approval_code", json::JStr(c.approval_code)),
+    json::field("widgets", invoice_widgets_config_to_json(c.widgets)),
+    json::field("max_archive_depth", cfg_j_int(c.max_archive_depth)),
+    json::field("max_extract_bytes", cfg_j_int(c.max_extract_bytes)),
+    json::field("max_archive_entries", cfg_j_int(c.max_archive_entries)),
+    json::field("expense_type_options", cfg_j_strs(c.expense_type_options)),
+    json::field("expense_content_options", cfg_j_strs(c.expense_content_options)),
+    json::field("payment_method_options", cfg_j_strs(c.payment_method_options)),
+    json::field("offset_folder_options", cfg_j_strs(c.offset_folder_options)),
+    json::field("allow_wechat_download", json::JBool(c.allow_wechat_download)),
+  ])
+}
+
+pub fn voice_config_to_json(c : VoiceConfig) -> json::JsonValue {
+  json::JObj([
+    json::field("engine", json::JStr(c.engine)),
+    json::field("language", json::JStr(c.language)),
+    json::field("priority_feishu_minutes", json::JBool(c.priority_feishu_minutes)),
+    json::field("sense_voice_model_dir", json::JStr(c.sense_voice_model_dir)),
+    json::field("diarization_enabled", json::JBool(c.diarization_enabled)),
+    json::field("segmentation_model_path", json::JStr(c.segmentation_model_path)),
+    json::field("speaker_embedding_model_path", json::JStr(c.speaker_embedding_model_path)),
+    json::field("voiceprint_match_threshold", json::JFloat(c.voiceprint_match_threshold)),
+    json::field("hotword_replace_threshold", json::JFloat(c.hotword_replace_threshold)),
+    json::field("hotword_hint_threshold", json::JFloat(c.hotword_hint_threshold)),
+    json::field("hotword_blacklist", cfg_j_strs(c.hotword_blacklist)),
+    json::field("hotword_aliases", cfg_j_strs_map(c.hotword_aliases)),
+    json::field("whisper_model_path", json::JStr(c.whisper_model_path)),
+    json::field("hotwords_prompt", json::JStr(c.hotwords_prompt)),
+    json::field("segment_threshold_sec", cfg_j_int(c.segment_threshold_sec)),
+    json::field("short_threshold_sec", cfg_j_int(c.short_threshold_sec)),
+    json::field("short_threshold_chars", cfg_j_int(c.short_threshold_chars)),
+    json::field("sensitive_keywords", cfg_j_strs(c.sensitive_keywords)),
+    json::field("excluded_topics", cfg_j_strs(c.excluded_topics)),
+  ])
+}
+
+pub fn integrations_config_to_json(c : IntegrationsConfig) -> json::JsonValue {
+  json::JObj([
+    json::field("swift_helper_bin", json::JStr(c.swift_helper_bin)),
+    json::field("python_bin", json::JStr(c.python_bin)),
+    json::field("lark_cli_bin", json::JStr(c.lark_cli_bin)),
+    json::field("gh_bin", json::JStr(c.gh_bin)),
+    json::field("ffmpeg_bin", json::JStr(c.ffmpeg_bin)),
+    json::field("whisper_cli_bin", json::JStr(c.whisper_cli_bin)),
+    json::field("sherpa_onnx_bin_dir", json::JStr(c.sherpa_onnx_bin_dir)),
+  ])
+}
+
+pub fn channels_config_to_json(c : ChannelsConfig) -> json::JsonValue {
+  json::JObj([
+    json::field("wechat", wechat_config_to_json(c.wechat)),
+    json::field("whatsapp", whatsapp_config_to_json(c.whatsapp)),
+    json::field("feishu", feishu_config_to_json(c.feishu)),
+    json::field("dev", dev_config_to_json(c.dev)),
+    json::field("invoice", invoice_config_to_json(c.invoice)),
+    json::field("voice", voice_config_to_json(c.voice)),
+    json::field("integrations", integrations_config_to_json(c.integrations)),
+  ])
+}
+
+pub fn groups_config_to_json(c : GroupsConfig) -> json::JsonValue {
+  json::JObj([
+    json::field("g1_products", cfg_j_strs_map(c.g1_products)),
+    json::field("g2_supply", cfg_j_strs(c.g2_supply)),
+    json::field("g3_customers", cfg_j_strs(c.g3_customers)),
+    json::field("g4_mgmt", cfg_j_strs(c.g4_mgmt)),
+    json::field("g5_invoice", cfg_j_strs(c.g5_invoice)),
+  ])
+}
+
+pub fn Config::to_json(self : Config) -> json::JsonValue {
+  let tasks : Array[json::JsonField] = []
+  for k in json::sorted_keys(self.tasks) {
+    match self.tasks.get(k) {
+      Some(t) => tasks.push(json::field(k, task_config_to_json(t)))
+      None => ()
+    }
+  }
+  json::JObj([
+    json::field("schema_version", cfg_j_int(self.schema_version)),
+    json::field("global", global_config_to_json(self.global)),
+    json::field("llm", llm_config_to_json(self.llm)),
+    json::field("tasks", json::JObj(tasks)),
+    json::field("channels", channels_config_to_json(self.channels)),
+    json::field("groups", groups_config_to_json(self.groups)),
+    json::field("persona", persona_config_to_json(self.persona)),
+  ])
+}
+
+/// Deep copy (Rust `Clone`) via the JSON tree; values already satisfy the reader so this cannot fail.
+pub fn Config::clone(self : Config) -> Config {
+  match Config::from_json(self.to_json()) {
+    Ok(c) => c
+    Err(e) => panic("Config::clone round-trip failed: " + e)
+  }
+}

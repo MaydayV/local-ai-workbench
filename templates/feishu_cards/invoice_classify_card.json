@@ -1,0 +1,364 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true
+  },
+  "header": {
+    "template": "blue",
+    "title": {
+      "tag": "plain_text",
+      "content": "待确认报销凭证归类"
+    }
+  },
+  "body": {
+    "direction": "vertical",
+    "vertical_spacing": "8px",
+    "elements": [
+      {
+        "tag": "markdown",
+        "content": "**任务编号**：#{{job_id}}\n**销售方 / 商户**：{{vendor}}\n**金额**：{{amount_display}}\n**凭证摘要**：{{summary}}\n**门禁提示**：{{warnings}}"
+      },
+      {
+        "tag": "hr"
+      },
+      {
+        "tag": "column_set",
+        "flex_mode": "none",
+        "horizontal_spacing": "8px",
+        "columns": [
+          {
+            "tag": "column",
+            "width": "weighted",
+            "weight": 1,
+            "elements": [
+              {
+                "tag": "select_static",
+                "name": "expense_type",
+                "width": "fill",
+                "placeholder": {
+                  "tag": "plain_text",
+                  "content": "费用类型"
+                },
+                "options": [
+                  {
+                    "text": { "tag": "plain_text", "content": "常用报销" },
+                    "value": "常用报销"
+                  },
+                  {
+                    "text": { "tag": "plain_text", "content": "工资福利" },
+                    "value": "工资福利"
+                  },
+                  {
+                    "text": { "tag": "plain_text", "content": "业务差旅" },
+                    "value": "业务差旅"
+                  },
+                  {
+                    "text": { "tag": "plain_text", "content": "项目产品" },
+                    "value": "项目产品"
+                  },
+                  {
+                    "text": { "tag": "plain_text", "content": "市场费用" },
+                    "value": "市场费用"
+                  },
+                  {
+                    "text": { "tag": "plain_text", "content": "运营费用" },
+                    "value": "运营费用"
+                  },
+                  {
+                    "text": { "tag": "plain_text", "content": "其他" },
+                    "value": "其他"
+                  }
+                ],
+                "behaviors": [
+                  {
+                    "type": "callback",
+                    "value": {
+                      "kind": "invoice_classify",
+                      "action": "set_field",
+                      "field": "expense_type",
+                      "job_id": "{{job_id}}"
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "tag": "column",
+            "width": "weighted",
+            "weight": 1,
+            "elements": [
+              {
+                "tag": "select_static",
+                "name": "expense_content",
+                "width": "fill",
+                "placeholder": {
+                  "tag": "plain_text",
+                  "content": "费用内容"
+                },
+                "options": [
+                  {
+                    "text": { "tag": "plain_text", "content": "办公用品" },
+                    "value": "办公用品"
+                  },
+                  {
+                    "text": { "tag": "plain_text", "content": "电脑器材" },
+                    "value": "电脑器材"
+                  },
+                  {
+                    "text": { "tag": "plain_text", "content": "快递费" },
+                    "value": "快递费"
+                  },
+                  {
+                    "text": { "tag": "plain_text", "content": "车辆使用费" },
+                    "value": "车辆使用费"
+                  },
+                  {
+                    "text": { "tag": "plain_text", "content": "招待费" },
+                    "value": "招待费"
+                  },
+                  {
+                    "text": { "tag": "plain_text", "content": "差旅费" },
+                    "value": "差旅费"
+                  },
+                  {
+                    "text": { "tag": "plain_text", "content": "住宿费" },
+                    "value": "住宿费"
+                  },
+                  {
+                    "text": { "tag": "plain_text", "content": "培训与资料费" },
+                    "value": "培训与资料费"
+                  },
+                  {
+                    "text": { "tag": "plain_text", "content": "咨询服务费" },
+                    "value": "咨询服务费"
+                  },
+                  {
+                    "text": { "tag": "plain_text", "content": "软件订阅费" },
+                    "value": "软件订阅费"
+                  },
+                  {
+                    "text": { "tag": "plain_text", "content": "物业水电费" },
+                    "value": "物业水电费"
+                  },
+                  {
+                    "text": { "tag": "plain_text", "content": "技术开发费" },
+                    "value": "技术开发费"
+                  },
+                  {
+                    "text": { "tag": "plain_text", "content": "其他（多笔或补票）" },
+                    "value": "其他（多笔或补票）"
+                  }
+                ],
+                "behaviors": [
+                  {
+                    "type": "callback",
+                    "value": {
+                      "kind": "invoice_classify",
+                      "action": "set_field",
+                      "field": "expense_content",
+                      "job_id": "{{job_id}}"
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "tag": "column_set",
+        "flex_mode": "none",
+        "horizontal_spacing": "8px",
+        "columns": [
+          {
+            "tag": "column",
+            "width": "weighted",
+            "weight": 1,
+            "elements": [
+              {
+                "tag": "select_static",
+                "name": "payment_method",
+                "width": "fill",
+                "placeholder": {
+                  "tag": "plain_text",
+                  "content": "付款方式"
+                },
+                "options": [
+                  {
+                    "text": { "tag": "plain_text", "content": "对公支付" },
+                    "value": "对公支付"
+                  },
+                  {
+                    "text": { "tag": "plain_text", "content": "汇款" },
+                    "value": "汇款"
+                  },
+                  {
+                    "text": { "tag": "plain_text", "content": "个人银行卡" },
+                    "value": "个人银行卡"
+                  },
+                  {
+                    "text": { "tag": "plain_text", "content": "微信/支付宝" },
+                    "value": "微信/支付宝"
+                  },
+                  {
+                    "text": { "tag": "plain_text", "content": "电商平台采购" },
+                    "value": "电商平台采购"
+                  }
+                ],
+                "behaviors": [
+                  {
+                    "type": "callback",
+                    "value": {
+                      "kind": "invoice_classify",
+                      "action": "set_field",
+                      "field": "payment_method",
+                      "job_id": "{{job_id}}"
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "tag": "column",
+            "width": "weighted",
+            "weight": 1,
+            "elements": [
+              {
+                "tag": "select_static",
+                "name": "offset_folder",
+                "width": "fill",
+                "placeholder": {
+                  "tag": "plain_text",
+                  "content": "抵票子夹"
+                },
+                "options": [
+                  {
+                    "text": { "tag": "plain_text", "content": "加油餐饮等抵票" },
+                    "value": "加油餐饮等抵票"
+                  },
+                  {
+                    "text": { "tag": "plain_text", "content": "高速费抵票" },
+                    "value": "高速费抵票"
+                  },
+                  {
+                    "text": { "tag": "plain_text", "content": "无票截图-待抵票" },
+                    "value": "无票截图-待抵票"
+                  }
+                ],
+                "behaviors": [
+                  {
+                    "type": "callback",
+                    "value": {
+                      "kind": "invoice_classify",
+                      "action": "set_field",
+                      "field": "offset_folder",
+                      "job_id": "{{job_id}}"
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "tag": "hr"
+      },
+      {
+        "tag": "column_set",
+        "flex_mode": "none",
+        "horizontal_spacing": "8px",
+        "columns": [
+          {
+            "tag": "column",
+            "width": "weighted",
+            "weight": 1,
+            "elements": [
+              {
+                "tag": "button",
+                "text": {
+                  "tag": "plain_text",
+                  "content": "真实报销"
+                },
+                "type": "primary_filled",
+                "width": "fill",
+                "behaviors": [
+                  {
+                    "type": "callback",
+                    "value": {
+                      "kind": "invoice_classify",
+                      "action": "classify_real",
+                      "job_id": "{{job_id}}",
+                      "reimburse_mode": "real"
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "tag": "column",
+            "width": "weighted",
+            "weight": 1,
+            "elements": [
+              {
+                "tag": "button",
+                "text": {
+                  "tag": "plain_text",
+                  "content": "抵票报销"
+                },
+                "type": "default",
+                "width": "fill",
+                "behaviors": [
+                  {
+                    "type": "callback",
+                    "value": {
+                      "kind": "invoice_classify",
+                      "action": "classify_offset",
+                      "job_id": "{{job_id}}",
+                      "reimburse_mode": "offset"
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "tag": "column",
+            "width": "weighted",
+            "weight": 1,
+            "elements": [
+              {
+                "tag": "button",
+                "text": {
+                  "tag": "plain_text",
+                  "content": "忽略/非报销"
+                },
+                "type": "danger",
+                "width": "fill",
+                "behaviors": [
+                  {
+                    "type": "callback",
+                    "value": {
+                      "kind": "invoice_classify",
+                      "action": "classify_ignore",
+                      "job_id": "{{job_id}}",
+                      "reimburse_mode": "ignore"
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "tag": "markdown",
+        "text_size": "notation",
+        "content": "<font color='grey'>无票截图或需人工确认金额时，请直接回复本卡片说明“购买内容/用途”及确认金额。</font>"
+      }
+    ]
+  }
+}

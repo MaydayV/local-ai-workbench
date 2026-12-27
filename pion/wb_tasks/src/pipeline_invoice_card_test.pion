@@ -1,0 +1,89 @@
+import "wb_core"
+import "json"
+
+
+fn inv_test_card_job(w : World, ctx : TaskContext, id : Int64) -> wb_core::InvoiceJobRow {
+  let cfg = ctx.config.channels.invoice
+  ctx.config.channels.feishu.user_open_id = "ou_demo_invoice_owner"
+  cfg.ledger_filename = "demo.xlsx"
+  cfg.expected_buyer_name = "示例公司"
+  cfg.expected_buyer_tax_id = ""
+  col_must(ensure_invoice_folders(w,cfg.root_dir))
+  let s = id.to_string()
+  let file = cfg.root_dir + "/待分类/" + s + ".pdf"
+  col_write(w,file,"fixture" + s)
+  col_must(inv_update(ctx.store,"INSERT INTO invoice_jobs(id,source_sha256,file_path,doc_kind,invoice_number," +
+    "amount_cents,buyer_name,status,card_message_id,created_at,updated_at) VALUES(?,?,?,'pdf_text',?,1285,?,'card_sent',?,?,?)",
+    [INum(id),IT(inv_sha(s)),IT(file),IT("inv" + s),IT(cfg.expected_buyer_name),IT("om" + s),IT(ctx.now_rfc3339),IT(ctx.now_rfc3339)]))
+  col_must(inv_card_job(ctx.store,id))
+}
+
+fn inv_test_callback() -> CardCallbackPayload {
+  CardCallbackPayload::{..card_callback_payload_default(),operator_open_id:"ou_demo_invoice_owner",job_id:1L,open_message_id:"om1",
+    callback_token:"tok1",action:"classify_real"}
+}
+
+test "invoice card deferred rebind, owner, draft, token budget and replay" (w : World) {
+  let ctx = inv_test_ctx(w)
+  let job = inv_test_card_job(w,ctx,1L)
+  let store = ctx.store
+  col_must(inv_update(store,"UPDATE invoice_jobs SET status='classified_pending', card_message_id=''",[]))
+  col_must(inv_update(store,"INSERT INTO notifications(dedup_key,channel,priority,title,body_summary,open_message_id,status," +
+    "created_at,updated_at) VALUES(?,'invoice','P1','t','s','om1','dry_run',?,?)",
+    [IT("inv-card-1-" + job.source_sha256.slice(0,8)),IT(ctx.now_rfc3339),IT(ctx.now_rfc3339)]))
+  assert(col_must(reconcile_deferred_invoice_cards(w,ctx,store)) == 0)
+  col_must(inv_update(store,"UPDATE notifications SET status='sent'",[]))
+  assert(col_must(reconcile_deferred_invoice_cards(w,ctx,store)) == 1)
+  assert(col_must(reconcile_deferred_invoice_cards(w,ctx,store)) == 0)
+  let p = CardCallbackPayload::{..inv_test_callback(),action:"set_field",field:Some("expense_type"),field_value:Some("设备"),event_id:"evt1"}
+  let now = inv_excel_now(ctx)
+  assert(ack_card_callback(w,store,ctx.config,CardCallbackPayload::{..p,operator_open_id:"bad"},now).is_err())
+  assert(ack_card_callback(w,store,ctx.config,CardCallbackPayload::{..p,open_message_id:"other"},now).is_err())
+  assert(ack_card_callback(w,store,ctx.config,CardCallbackPayload::{..p,field:Some("manual_amount")},now).is_err())
+  ctx.config.channels.invoice.expense_type_options = ["设备"," 设备 ","采购",""]
+  let ack = col_must(ack_card_callback(w,store,ctx.config,p,now))
+  assert(ack.ack_within_3s && !ack.patch_via_open_message_id && ack.callback_update_count == 1L)
+  let rendered = json::stringify(ack.updated_card)
+  assert(rendered.contains("费用类型=设备") && rendered.contains("12.85 CNY") && rendered.contains("classify_real"))
+  assert(rendered.contains("采购") && !rendered.contains(" 设备 "))
+  let late = col_must(ack_card_callback(w,store,ctx.config,p,wb_core::notify_time_add_secs(now,1801L)))
+  assert(late.patch_via_open_message_id && late.callback_update_count == 1L)
+  assert(!col_must(ack_card_callback(w,store,ctx.config,p,now)).patch_via_open_message_id)
+  assert(col_must(ack_card_callback(w,store,ctx.config,p,now)).patch_via_open_message_id)
+  let saved = col_must(apply_card_classification(w,ctx,store,p))
+  assert(saved.status == "card_sent" && saved.expense_type == "设备" && fs_exists(w,job.file_path))
+  assert(apply_card_classification(w,ctx,store,p).is_err())
+  assert(format_cents_amount(-5L) == "-0.05" && format_cents_amount(120L) == "1.20")
+  col_clean(w,ctx)
+}
+
+test "invoice card manual and buyer gates, receipt DM, dry run and rollback" (w : World) {
+  let ctx = inv_test_ctx(w)
+  let store = ctx.store
+  let job = inv_test_card_job(w,ctx,1L)
+  inv_test_card_job(w,ctx,2L)
+  col_must(inv_update(store,"UPDATE invoice_jobs SET has_invoice=0 WHERE id=2",[]))
+  assert(capture_dm_receipt_description(w,ctx,store,"bad","描述",None).is_err())
+  let owner = ctx.config.channels.feishu.user_open_id
+  assert(col_must(capture_dm_receipt_description(w,ctx,store,owner,"购买用途 13800138000",Some("om2"))) == Some(2L))
+  let item = col_must(inv_card_job(store,2L)).item_content
+  assert(item.contains("购买用途") && !item.contains("13800138000"))
+  col_must(inv_update(store,"UPDATE invoice_jobs SET buyer_name='other',needs_manual_amount=1 WHERE id=1",[]))
+  let p = inv_test_callback()
+  assert(apply_card_classification(w,ctx,store,p).is_err())
+  assert(apply_card_classification(w,ctx,store,CardCallbackPayload::{..p,manual_amount_cents:Some(1299L)}).is_err())
+  let confirm = CardCallbackPayload::{..p,action:"confirm_buyer_mismatch"}
+  let confirmed = col_must(apply_card_classification(w,ctx,store,confirm))
+  assert(!confirmed.needs_manual_amount && confirmed.remarks.contains("[buyer_confirmed]"))
+  let dry = TaskContext::{..ctx,dry_run:true}
+  assert(col_must(apply_card_classification(w,dry,store,p)).status == "archived_excel")
+  assert(fs_exists(w,job.file_path) && col_must(inv_card_job(store,1L)).status == "card_sent")
+  col_must(inv_update(store,"CREATE TRIGGER reject_classify BEFORE UPDATE OF status ON invoice_jobs " +
+    "BEGIN SELECT RAISE(ABORT,'test failure'); END",[]))
+  assert(apply_card_classification(w,ctx,store,p).is_err())
+  assert(fs_exists(w,job.file_path) && col_must(wb_core::get_kv(store,"inv_cb_seen:tok:tok1")).is_none())
+  col_must(inv_update(store,"DROP TRIGGER reject_classify",[]))
+  let ignored = col_must(apply_card_classification(w,ctx,store,CardCallbackPayload::{..p,action:"classify_ignore"}))
+  assert(ignored.status == "ignored" && fs_exists(w,ignored.file_path))
+  col_clean(w,ctx)
+}

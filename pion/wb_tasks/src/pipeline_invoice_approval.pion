@@ -1,0 +1,353 @@
+/// Approval grouping and submission. The remote create call is fenced by a durable
+/// pending_submit transition. Neither a command failure nor a malformed reply releases it.
+import "wb_core"
+import "fs"
+import "json"
+import "time"
+
+pub struct ApprovalBatch {
+  pub batch_id : String
+  pub reimburse_mode : String
+  pub currency : String
+  pub expense_type : String
+  pub expense_content : String
+  pub job_ids : Array[Int64]
+  pub total_amount_cents : Int64
+  pub attachment_paths : Array[String]
+  pub total_attachment_bytes : Int
+}
+
+#derive(Eq)
+pub enum BatchSubmitStatus {
+  Submitted(String)
+  PendingSubmitUncertain(String)
+  DryRunPreview
+}
+
+#derive(Eq)
+pub enum BatchCardOutcome {
+  BatchSubmitted(String, BatchSubmitStatus)
+  Cancelled(String)
+}
+
+pub struct ReconcileOutcome {
+  pub job_id : Int64
+  pub batch_id : String
+  pub resolved : Bool
+  pub new_status : String
+  pub approval_instance_code : String
+}
+
+fn approval_upper(s : String) -> String {
+  let out = StringBuilder::with_capacity(s.length())
+  for i in 0..s.length() {
+    let c = s[i]
+    out.write_byte(if c >= 97 && c <= 122 { (c-32).to_byte() } else { c.to_byte() })
+  }
+  out.to_string()
+}
+
+fn approval_date(raw : String) -> Result[String,wb_core::CoreError] {
+  let s = raw.trim()
+  if time::Timestamp::parse_rfc3339(s) is Ok(_) { return Ok(s) }
+  let date = normalize_invoice_date(s)+"T00:00:00+08:00"
+  if time::Timestamp::parse_rfc3339(date) is Ok(_) { return Ok(date) }
+  Err(wb_core::InvalidInput("invalid invoice_date"))
+}
+
+pub fn batch_id_to_uuid(batch_id : String) -> String {
+  let h = inv_sha("local-ai-workbench:approval-batch:"+batch_id)
+  // Match the Rust UUID v5 version and RFC 4122 variant bits, preserving the other 122 bits.
+  let n = "0123456789abcdef".index_of(h.slice(16,17)) % 4
+  h.slice(0,8)+"-"+h.slice(8,12)+"-5"+h.slice(13,16)+"-"+"89ab".slice(n,n+1)+h.slice(17,20)+"-"+h.slice(20,32)
+}
+
+fn approval_ids(ids : Array[Int64]) -> String {
+  let sorted : Array[Int64] = []
+  for id in ids { sorted.push(id) }
+  sorted.sort()
+  let parts : Array[String] = []
+  for id in sorted { parts.push(id.to_string()) }
+  parts.join(",")
+}
+
+extern "C" fn approval_nonce() -> Int = "arc4random"
+
+fn make_batch_id(w : World, mode : String, part : Int, ids : Array[Int64]) -> String {
+  let ts = wb_core::now_rfc3339_utc(w).slice(0,19).replace("-","").replace("T","").replace(":","")
+  let seq = unsafe { approval_nonce() }
+  let sha = inv_sha([mode,part.to_string(),approval_ids(ids),ts,seq.to_string()].join(":"))
+  "batch_"+mode+"_"+ts+"_"+part.to_string()+"_"+sha.slice(0,8)
+}
+
+fn approval_size(w : World, path : String) -> Option[Int64] {
+  if fs::lstat(w,path) is Ok(m) {
+    if m.kind is fs::FileKind::File { return Some(m.size) }
+  }
+  None
+}
+
+fn approval_ready(j : wb_core::InvoiceJobRow, cfg : wb_core::InvoiceConfig) -> Bool {
+  if j.status != "archived_excel" || !["real","offset"].contains(j.reimburse_mode.unwrap_or("")) ||
+    j.doc_kind == "etc_trans" || j.needs_manual_amount || j.amount_cents is None { return false }
+  for s in [j.currency,j.invoice_date,j.expense_type,j.expense_content,j.payment_method,j.item_content] {
+    if s.trim().is_empty() { return false }
+  }
+  !j.has_invoice || buyer_matches_expected_with_uscc(j.buyer_name,j.buyer_tax_id,
+    cfg.expected_buyer_name.trim(),cfg.expected_buyer_tax_id.trim()) || j.remarks.contains("[buyer_confirmed]")
+}
+
+fn approval_add(total : Int64, cents : Int64) -> Result[Int64,wb_core::CoreError] {
+  if (cents > 0L && total > 9223372036854775807L-cents) ||
+    (cents < 0L && total < (-9223372036854775807L-1L)-cents) {
+    return Err(wb_core::InvalidInput("approval amount overflow"))
+  }
+  Ok(total+cents)
+}
+
+pub fn build_approval_batches(w : World, store : wb_core::Store, config : wb_core::Config) -> Result[Array[ApprovalBatch],wb_core::CoreError] {
+  build_approval_batches_with_options(w,store,config,false)
+}
+
+pub fn build_approval_batches_with_options(w : World, store : wb_core::Store, config : wb_core::Config,
+  allow_heterogeneous_merge : Bool) -> Result[Array[ApprovalBatch],wb_core::CoreError] {
+  let trans : Map[String,Array[String]] = Map::new()
+  for pair in inv_select(store,"SELECT etc_group_id,file_path FROM invoice_jobs WHERE doc_kind='etc_trans' AND etc_group_id!='' ORDER BY id",[],2)? {
+    let files = trans.get(pair[0]).unwrap_or([])
+    if !files.contains(pair[1]) { files.push(pair[1]) }
+    trans.set(pair[0],files)
+  }
+  let groups : Map[String,Array[wb_core::InvoiceJobRow]] = Map::new()
+  for j in inv_jobs(store,"WHERE status='archived_excel' AND needs_manual_amount=0 AND doc_kind!='etc_trans' ORDER BY id",[])? {
+    if !approval_ready(j,config.channels.invoice) { continue }
+    let fields = [j.reimburse_mode.unwrap_or(""),approval_upper(j.currency.trim())]
+    if !allow_heterogeneous_merge {
+      fields.push(j.expense_type.trim())
+      fields.push(j.expense_content.trim())
+    }
+    let key = approval_strings(fields)
+    let rows = groups.get(key).unwrap_or([])
+    rows.push(j)
+    groups.set(key,rows)
+  }
+  let out : Array[ApprovalBatch] = []
+  let keys = groups.keys()
+  keys.sort()
+  let sizes : Map[String,Int] = Map::new()
+  for key in keys {
+    let rows = groups.get(key).unwrap_or([])
+    let mode = rows[0].reimburse_mode.unwrap_or("")
+    let currency = approval_upper(rows[0].currency.trim())
+    let mut category = rows[0].expense_type.trim()
+    let mut content = rows[0].expense_content.trim()
+    for j in rows {
+      if category != j.expense_type.trim() || content != j.expense_content.trim() {
+        category = "其他"
+        content = "其他（多笔或补票）"
+        break
+      }
+    }
+    let mut ids : Array[Int64] = []
+    let mut paths : Array[String] = []
+    let mut total = 0L
+    let mut size = 0
+    let mut part = 1
+    for j in rows {
+      let files = [j.file_path]
+      if !j.etc_group_id.trim().is_empty() {
+        for p in trans.get(j.etc_group_id).unwrap_or([]) { if p != j.file_path { files.push(p) } }
+      }
+      sizes.clear()
+      let mut standalone = 0
+      let mut delta = 0
+      for p in files {
+        if approval_size(w,p) is Some(n) {
+          if n > (MAX_ATTACHMENT_BYTES-standalone).to_int64() {
+            return Err(wb_core::InvalidInput("attachment(s) for invoice_job "+j.id.to_string()+" exceed 30 MiB limit"))
+          }
+          standalone += n.to_int()
+          sizes.set(p,n.to_int())
+          if !paths.contains(p) { delta += n.to_int() }
+        }
+      }
+      if sizes.get(j.file_path) is None { continue }
+      if !ids.is_empty() && size+delta > MAX_ATTACHMENT_BYTES {
+        out.push(ApprovalBatch::{batch_id:make_batch_id(w,mode,part,ids),reimburse_mode:mode,currency:currency,
+          expense_type:category,expense_content:content,job_ids:ids,total_amount_cents:total,
+          attachment_paths:paths,total_attachment_bytes:size})
+        ids = []
+        paths = []
+        size = 0
+        total = 0L
+        part += 1
+      }
+      ids.push(j.id)
+      for p in files {
+        if !paths.contains(p) {
+          if sizes.get(p) is Some(n) { paths.push(p)
+            size += n }
+        }
+      }
+      total = approval_add(total,j.amount_cents.unwrap_or(0L))?
+    }
+    if !ids.is_empty() {
+      out.push(ApprovalBatch::{batch_id:make_batch_id(w,mode,part,ids),reimburse_mode:mode,currency:currency,
+        expense_type:category,expense_content:content,job_ids:ids,total_amount_cents:total,
+        attachment_paths:paths,total_attachment_bytes:size})
+    }
+  }
+  Ok(out)
+}
+
+fn approval_strings(xs : Array[String]) -> String {
+  let parts : Array[String] = []
+  for s in xs { parts.push(json::encode(s)) }
+  "["+parts.join(",")+"]"
+}
+
+fn approval_job(store : wb_core::Store, id : Int64) -> Result[wb_core::InvoiceJobRow,wb_core::CoreError] {
+  match wb_core::get_invoice_job(store,id)? {
+    Some(job) => Ok(job)
+    None => Err(wb_core::NotFound("missing invoice_job "+id.to_string()))
+  }
+}
+
+pub fn mark_batch_pending_submit(store : wb_core::Store, batch_id : String, job_ids : Array[Int64]) -> Result[Unit,wb_core::CoreError] {
+  wb_core::mark_batch_pending_submit(store,batch_id,job_ids)
+}
+
+// Keep integer cents exact all the way to the JSON number literal. Every string
+// goes through json::encode; only internally formatted numbers and arrays are raw.
+fn approval_widget(id : String, kind : String, raw : String) -> String {
+  "{\"id\":"+json::encode(id)+",\"type\":"+json::encode(kind)+",\"value\":"+raw+"}"
+}
+
+fn approval_radio(s : ApprovalFormSchema, id : String, kind : String, label : String) -> Result[String,wb_core::CoreError] {
+  let opt = approval_option(s,id,label)
+  if opt.is_empty() { return Err(wb_core::InvalidInput("missing Feishu approval option ID")) }
+  Ok(approval_widget(id,col_first([kind,"radioV2"]),json::encode(opt)))
+}
+
+fn approval_form(s : ApprovalFormSchema, b : ApprovalBatch, jobs : Array[wb_core::InvoiceJobRow],
+  uploads : Array[String]) -> Result[String,wb_core::CoreError] {
+  let rows : Array[String] = []
+  for j in jobs {
+    let desc = if j.item_content.contains(b.batch_id) { j.item_content } else { j.item_content.trim()+" ["+b.batch_id+"]" }
+    let amount = "{\"id\":"+json::encode(s.detail_amount_widget_id)+",\"type\":\"amount\",\"currency\":"+
+      json::encode(approval_upper(j.currency.trim()))+",\"value\":"+format_cents_amount(j.amount_cents.unwrap_or(0L))+"}"
+    let fields = [
+      approval_widget(s.detail_date_widget_id,"date",json::encode(approval_date(j.invoice_date)?)),
+      approval_radio(s,s.detail_payment_widget_id,s.detail_payment_widget_type,j.payment_method.trim())?,
+      amount,
+      approval_widget(s.detail_content_widget_id,col_first([s.detail_content_widget_type,"input"]),json::encode(desc)),
+    ]
+    if !s.detail_has_invoice_widget_id.is_empty() {
+      fields.push(approval_radio(s,s.detail_has_invoice_widget_id,s.detail_has_invoice_widget_type,
+        if j.has_invoice { "有发票" } else { "无发票" })?)
+    }
+    rows.push("["+fields.join(",")+"]")
+  }
+  let form = [
+    approval_radio(s,s.expense_type_widget_id,s.expense_type_widget_type,b.expense_type.trim())?,
+    approval_radio(s,s.expense_content_widget_id,s.expense_content_widget_type,b.expense_content.trim())?,
+    approval_widget(s.details_widget_id,"fieldList","["+rows.join(",")+"]"),
+    approval_widget(s.attachment_widget_id,col_first([s.attachment_widget_type,"attachmentV2"]),approval_strings(uploads)),
+  ]
+  if !s.summary_widget_id.is_empty() {
+    form.push(approval_widget(s.summary_widget_id,"formula",format_cents_amount(b.total_amount_cents)))
+  }
+  Ok("["+form.join(",")+"]")
+}
+
+fn approval_check_batch(b : ApprovalBatch) -> Result[Unit,wb_core::CoreError] {
+  if b.batch_id.trim().is_empty() || b.job_ids.is_empty() || b.currency.trim().is_empty() ||
+    b.expense_type.trim().is_empty() || b.expense_content.trim().is_empty() || !["real","offset"].contains(b.reimburse_mode) {
+    return Err(wb_core::InvalidInput("approval batch missing required mode/currency/category/jobs"))
+  }
+  Ok(())
+}
+
+pub fn submit_approval_batch(w : World, ctx : TaskContext, store : wb_core::Store, batch : ApprovalBatch) -> Result[BatchSubmitStatus,wb_core::CoreError] {
+  approval_check_batch(batch)?
+  if batch.total_attachment_bytes > MAX_ATTACHMENT_BYTES || batch.attachment_paths.is_empty() {
+    return Err(wb_core::InvalidInput("approval batch attachments missing or exceed 30 MiB"))
+  }
+  let code = approval_definition(ctx)?
+  let jobs : Array[wb_core::InvoiceJobRow] = []
+  let methods : Array[String] = []
+  let labels : Array[String] = []
+  let mut total = 0L
+  for id in batch.job_ids {
+    let j = approval_job(store,id)?
+    if !approval_ready(j,ctx.config.channels.invoice) || j.reimburse_mode.unwrap_or("") != batch.reimburse_mode ||
+      approval_upper(j.currency.trim()) != approval_upper(batch.currency.trim()) || !batch.attachment_paths.contains(j.file_path) {
+      return Err(wb_core::InvalidInput("invoice_job "+id.to_string()+" ineligible or inconsistent with approval batch"))
+    }
+    let _ = approval_date(j.invoice_date)?
+    total = approval_add(total,j.amount_cents.unwrap_or(0L))?
+    jobs.push(j)
+    methods.push(j.payment_method.trim())
+    labels.push(if j.has_invoice { "有发票" } else { "无发票" })
+  }
+  if total != batch.total_amount_cents { return Err(wb_core::InvalidInput("approval batch total mismatch")) }
+  if inv_dry(ctx) { return Ok(DryRunPreview) }
+
+  let direct_mode = wb_core::feishu_is_direct_api(ctx.config.channels.feishu)
+  let direct_uid = if direct_mode { approval_verify_direct_user_binding(w, ctx)? } else { "" }
+  // A-F16: Snapshot attachment bytes under cumulative 30 MiB remaining budget in direct_api mode (eliminates TOCTOU).
+  let direct_snaps : Array[(String, Bytes)] = []
+  let mut bytes = 0L
+  for path in batch.attachment_paths {
+    if direct_mode {
+      let rem = MAX_ATTACHMENT_BYTES.to_int64() - bytes
+      if rem <= 0L { return Err(wb_core::InvalidInput("approval attachments exceed 30 MiB")) }
+      let parts = path.split("/")
+      let name = parts[parts.length() - 1]
+      if name.trim().is_empty() { return Err(wb_core::InvalidInput("approval attachment missing filename")) }
+      let content = wb_core::read_regular_file_nofollow(path, rem)?
+      let actual = content.length().to_int64()
+      if actual <= 0L || actual > rem {
+        return Err(wb_core::InvalidInput("approval attachment empty or exceeds 30 MiB total cap"))
+      }
+      bytes += actual
+      direct_snaps.push((name, content))
+    } else {
+      let n = match approval_size(w,path) { Some(size) => size, None => return Err(wb_core::NotFound("approval attachment missing")) }
+      if n > MAX_ATTACHMENT_BYTES.to_int64()-bytes { return Err(wb_core::InvalidInput("approval attachments exceed 30 MiB")) }
+      bytes += n
+    }
+  }
+  let schema = resolve_approval_option_map(w,ctx,store,batch.expense_type.trim(),batch.expense_content.trim(),methods,labels)?
+  let uploaded : Array[String] = []
+  if direct_mode {
+    for snap in direct_snaps { uploaded.push(upload_approval_attachment_bytes(w, ctx, snap.0, snap.1)?) }
+  } else {
+    for path in batch.attachment_paths { uploaded.push(upload_approval_attachment(w,ctx,path)?) }
+  }
+  let form_str = approval_form(schema,batch,jobs,uploaded)?
+  mark_batch_pending_submit(store,batch.batch_id,batch.job_ids)?
+  let resp = if direct_mode {
+    let direct_body = json::stringify(json::JObj([
+      approval_field("approval_code", code),
+      approval_field("open_id", direct_uid),
+      approval_field("uuid", batch_id_to_uuid(batch.batch_id)),
+      approval_field("form", form_str),
+    ]))
+    match approval_direct_bot_json(w, ctx, "POST", "/open-apis/approval/v4/instances", [], direct_body, 30000) {
+      Ok(value) => value
+      Err(err) => return Ok(PendingSubmitUncertain(col_error(err)))
+    }
+  } else {
+    let data = json::stringify(json::JObj([approval_field("approval_code",code),approval_field("uuid",batch_id_to_uuid(batch.batch_id)),
+      approval_field("form",form_str)]))
+    match approval_json(w,ctx,["approval","instances","create","--data",data,"--as","user","--yes","--json"],30000,1048576) {
+      Ok(value) => value
+      Err(err) => return Ok(PendingSubmitUncertain(col_error(err)))
+    }
+  }
+  let instance = col_str(col_get(resp,"data"),"instance_code").trim()
+  if instance.is_empty() { return Ok(PendingSubmitUncertain("missing instance_code in approval response")) }
+  wb_core::reconcile_invoice_batch(store,batch.batch_id,batch.job_ids,"submitted",instance)?
+  let _ = backfill_jobs_excel_or_queue_compensation(w,ctx,store,batch.job_ids,"submitted",instance)?
+  Ok(Submitted(instance))
+}

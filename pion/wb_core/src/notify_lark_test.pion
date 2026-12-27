@@ -1,0 +1,283 @@
+///| Tests for notify_lark.pion: three-state classification, idempotency keys and end-to-end
+///| sends through a fake `lark-cli` shell script (no shell is involved in the send itself).
+
+import "fs"
+import "json"
+
+fn ntf_out(code : Int, stdout : String, stderr : String) -> ProcOutput {
+  ProcOutput::{
+    exit_code: code,
+    stdout: stdout.to_bytes(),
+    stderr: stderr.to_bytes(),
+    timed_out: false,
+    output_truncated: false,
+  }
+}
+
+fn ntf_ok_json(extra : String) -> String {
+  "{\"ok\":true,\"data\":{\"message_id\":\"om_1\"" + extra + "}}"
+}
+
+test "classify_lark_send_output_all_branches" {
+  // sent
+  assert(classify_lark_send_output(ntf_out(0, ntf_ok_json(""), "")) == FeishuSent("om_1"), "sent")
+  assert(classify_lark_send_output(ntf_out(0, "{\"code\":0,\"message_id\":\"om_top\"}", "")) == FeishuSent("om_top"), "code=0 + top-level message_id")
+  assert(classify_lark_send_output(ntf_out(0, "{\"ok\":true,\"data\":{\"message_id\":\"  om_ws  \"}}\n", "")) == FeishuSent("om_ws"), "id trimmed, trailing newline ok")
+  // timed out / truncated -> uncertain (lock is never released)
+  let t = ProcOutput::{ ..ntf_out(0, ntf_ok_json(""), ""), timed_out: true }
+  assert(classify_lark_send_output(t) == FeishuUncertain("lark-cli send timed out"), "timed_out wins even with ok json")
+  let tr = ProcOutput::{ ..ntf_out(0, ntf_ok_json(""), ""), output_truncated: true }
+  assert(classify_lark_send_output(tr) == FeishuUncertain("lark-cli send output truncated"), "truncated")
+  // non-zero exit
+  assert(classify_lark_send_output(ntf_out(3, "", "bad request")) == FeishuConfirmedFailed("lark-cli send failed (exit=3)"), "plain failure")
+  // exit code non-zero but stdout says ok:true -> still a failure (exit code is authoritative)
+  assert(classify_lark_send_output(ntf_out(1, ntf_ok_json(""), "")) == FeishuConfirmedFailed("lark-cli send failed (exit=1)"), "exit!=0 with ok json")
+  // non-zero exit with uncertain transport hints
+  assert(classify_lark_send_output(ntf_out(1, "", "Post: unexpected EOF")) == FeishuUncertain("lark-cli send exited 1 after uncertain network disconnect/EOF"), "eof")
+  assert(classify_lark_send_output(ntf_out(1, "", "HTTP/1.1 504 Gateway Timeout")) == FeishuUncertain("lark-cli send exited 1 after uncertain network disconnect/EOF"), "504")
+  // bad json / empty stdout
+  match classify_lark_send_output(ntf_out(0, "not json", "")) {
+    FeishuUncertain(m) => assert(m.starts_with("lark-cli exited 0 with unparseable json: "), m)
+    _ => panic("bad json must be uncertain")
+  }
+  match classify_lark_send_output(ntf_out(0, "", "")) {
+    FeishuUncertain(_) => ()
+    _ => panic("empty stdout must be uncertain")
+  }
+  // success status but no message id
+  let miss = FeishuUncertain("lark-cli exited 0 with success status but missing message_id")
+  assert(classify_lark_send_output(ntf_out(0, "{\"ok\":true}", "")) == miss, "missing message_id")
+  assert(classify_lark_send_output(ntf_out(0, "{\"ok\":true,\"data\":{\"message_id\":\"   \"}}", "")) == miss, "blank message_id")
+  assert(classify_lark_send_output(ntf_out(0, "{\"ok\":true,\"data\":{\"message_id\":5}}", "")) == miss, "non-string message_id")
+  assert(classify_lark_send_output(ntf_out(0, "{\"ok\":true,\"data\":{\"message_id\":\"\"},\"message_id\":\"om_top\"}", "")) == miss, "blank data.message_id does not fall back (Rust parity)")
+  // explicit errors -> confirmed failure
+  assert(classify_lark_send_output(ntf_out(0, "{\"ok\":false,\"data\":{\"message_id\":\"om_1\"}}", "")) == FeishuConfirmedFailed("lark-cli returned ok=false"), "ok=false")
+  assert(classify_lark_send_output(ntf_out(0, "{\"ok\":\"true\",\"data\":{\"message_id\":\"om_1\"}}", "")) == FeishuConfirmedFailed("lark-cli returned ok=\"true\""), "ok must be bool true")
+  assert(classify_lark_send_output(ntf_out(0, "{\"code\":99991663,\"message_id\":\"om_1\"}", "")) == FeishuConfirmedFailed("lark-cli returned non-zero code=99991663"), "code!=0")
+  assert(classify_lark_send_output(ntf_out(0, "{\"code\":0.0,\"message_id\":\"om_1\"}", "")) == FeishuConfirmedFailed("lark-cli returned non-zero code=0.0"), "float code is not integer 0")
+  assert(classify_lark_send_output(ntf_out(0, "{\"ok\":true,\"data\":{\"code\":230001,\"message_id\":\"om_1\"}}", "")) == FeishuConfirmedFailed("lark-cli returned non-zero data.code=230001"), "data.code!=0")
+  assert(classify_lark_send_output(ntf_out(0, "{\"ok\":true,\"code\":1,\"data\":{\"message_id\":\"om_1\"}}", "")) == FeishuConfirmedFailed("lark-cli returned non-zero code=1"), "ok true but code!=0")
+  // no status at all -> uncertain
+  assert(classify_lark_send_output(ntf_out(0, "{\"data\":{\"message_id\":\"om_1\"}}", "")) == FeishuUncertain("lark-cli exited 0 without ok=true or code=0"), "missing status")
+  assert(classify_lark_send_output(ntf_out(0, "[1]", "")) == FeishuUncertain("lark-cli exited 0 without ok=true or code=0"), "non-object json")
+  // ok + data.code 0 + nested fine
+  assert(classify_lark_send_output(ntf_out(0, ntf_ok_json(",\"code\":0"), "")) == FeishuSent("om_1"), "data.code=0")
+}
+
+test "stderr_transport_classifier_catches_504_and_gateway_timeout" {
+  assert(stderr_indicates_uncertain_transport("HTTP/1.1 504 Gateway Timeout"), "504 gateway timeout")
+  assert(stderr_indicates_uncertain_transport("upstream gateway timeout while waiting for response"), "gateway timeout")
+  assert(stderr_indicates_uncertain_transport("status code: 504"), "504 token")
+  assert(!stderr_indicates_uncertain_transport("error code 230504: permission denied"), "230504 is not 504")
+  assert(stderr_indicates_uncertain_transport("read tcp: EOF"), "eof token")
+  assert(stderr_indicates_uncertain_transport("Connection Reset By Peer"), "case-insensitive")
+  assert(stderr_indicates_uncertain_transport("context deadline exceeded (Client.Timeout exceeded)"), "go timeout")
+  assert(!stderr_indicates_uncertain_transport("geoffrey: forbidden"), "eof inside a word is not a token")
+  assert(!stderr_indicates_uncertain_transport(""), "empty")
+}
+
+test "idempotency_key_is_always_safe_ascii_and_at_most_50_chars" {
+  assert(normalize_idempotency_key("digest-2026-12-20") == "digest-2026-12-20", "safe direct")
+  assert(normalize_idempotency_key("  a:b_c.d  ") == "a:b_c.d", "trimmed, colon allowed direct")
+  let mut fifty = ""
+  for _ in 0..50 {
+    fifty = fifty + "x"
+  }
+  assert(normalize_idempotency_key(fifty) == fifty, "exactly 50 stays")
+  let long_key = "very-long-key-" + fifty + fifty
+  let norm_long = normalize_idempotency_key(long_key)
+  assert(norm_long.length() <= 50 && !norm_long.starts_with("-"), "long: " + norm_long)
+  assert(norm_long == normalize_idempotency_key(long_key), "deterministic")
+  assert(norm_long != normalize_idempotency_key(long_key + "y"), "different inputs differ")
+  let uni = normalize_idempotency_key("通知-测试 key/with spaces")
+  assert(uni.length() <= 50 && !uni.starts_with("-"), "unicode: " + uni)
+  for i in 0..uni.length() {
+    assert(uni.code_unit_at(i) < 128, "ascii only: " + uni)
+  }
+  assert(uni.starts_with("-key") == false && uni.starts_with("key"), "prefix keeps ascii alnum: " + uni)
+  let dash = normalize_idempotency_key("--evil-flag")
+  assert(dash.length() <= 50 && !dash.starts_with("-"), "dash: " + dash)
+  assert(dash.starts_with("evil-flag-"), "dash prefix stripped: " + dash)
+  let empty = normalize_idempotency_key("")
+  assert(empty.starts_with("wb-") && empty.length() == 35, "empty: " + empty)
+  // colon is only safe in the direct form
+  let colon_long = normalize_idempotency_key("a:b " + fifty)
+  assert(!colon_long.contains(":") && colon_long.length() <= 50, "colon dropped from hashed prefix: " + colon_long)
+  // sha256("") first 32 hex chars
+  assert(empty == "wb-e3b0c44298fc1c149afbf4c8996fb924", "sha256 of empty input: " + empty)
+}
+
+test "check_lark_json_status_and_message_id_helpers" {
+  match json::parse("{\"ok\":true}") {
+    Ok(v) => assert(check_lark_json_status(v) == LarkStatusOk, "ok"),
+    Err(e) => panic(e)
+  }
+  match json::parse("{}") {
+    Ok(v) => assert(check_lark_json_status(v) == LarkStatusMissing, "missing"),
+    Err(e) => panic(e)
+  }
+  match json::parse("{\"data\":{\"message_id\":\"om_x\"}}") {
+    Ok(v) => assert(extract_lark_message_id(v) == Some("om_x"), "data id"),
+    Err(e) => panic(e)
+  }
+}
+
+test "send_feishu_dm_end_to_end_with_fake_lark_cli" (w : World) {
+  let dir = ntf_tmpdir(w, "lark-ok")
+  let log = dir + "/calls.log"
+  let bin = ntf_fake_lark(w, dir, "mock-lark", log, NTF_OK_TAIL)
+  let settings = ntf_test_settings(bin)
+  let r = send_feishu_dm(w, settings, "digest-1", "Hello 标题", "Body\nline \"q\"", 5000)
+  assert(r == FeishuSent("om_live_ok"), "sent")
+  let calls = ntf_read(w, log)
+  assert(ntf_count_lines(calls) == 1, "one call")
+  assert(calls.starts_with("digest-1|text|ou_demo_001|{\"text\":\"Hello 标题\\nBody\\nline \\\"q\\\"\"}"), "content json: " + calls)
+  // hostile dedup key is normalised before reaching argv
+  let r2 = send_feishu_dm(w, settings, "--rm -rf /; $(id)", "t", "b", 5000)
+  assert(r2 == FeishuSent("om_live_ok"), "hostile key still sent")
+  let calls2 = ntf_read(w, log)
+  assert(!calls2.contains("rm -rf") && !calls2.contains("$(id)"), "key not passed raw: " + calls2)
+  // empty user_open_id is a confirmed failure and never spawns
+  let no_user = NotifySettings::{ ..settings, user_open_id: "  " }
+  assert(send_feishu_dm(w, no_user, "k", "t", "b", 5000) == FeishuConfirmedFailed("feishu.user_open_id is empty"), "empty open id")
+  assert(ntf_count_lines(ntf_read(w, log)) == 2, "no spawn for empty user id")
+  // lark binary missing -> confirmed failure (nothing could have been sent)
+  let missing = NotifySettings::{ ..settings, lark_cli_bin: dir + "/does-not-exist" }
+  match send_feishu_dm(w, missing, "k", "t", "b", 5000) {
+    FeishuConfirmedFailed(m) => assert(m.starts_with("failed to execute lark-cli"), m)
+    _ => panic("spawn failure must be a confirmed failure")
+  }
+  let _ = fs::remove_all(w, dir)
+}
+
+test "send_feishu_message_failure_modes_end_to_end" (w : World) {
+  let dir = ntf_tmpdir(w, "lark-modes")
+  let log = dir + "/calls.log"
+  // exit != 0 (confirmed failure)
+  let b1 = ntf_fake_lark(w, dir, "fail", log, "echo 'denied' >&2; exit 1")
+  assert(send_feishu_dm(w, ntf_test_settings(b1), "k1", "t", "b", 5000) == FeishuConfirmedFailed("lark-cli send failed (exit=1)"), "exit 1")
+  // exit != 0 but ok JSON on stdout: still failure
+  let b2 = ntf_fake_lark(w, dir, "fail-json", log, NTF_OK_TAIL + "; exit 1")
+  assert(send_feishu_dm(w, ntf_test_settings(b2), "k2", "t", "b", 5000) == FeishuConfirmedFailed("lark-cli send failed (exit=1)"), "exit 1 with ok json")
+  // timeout (script sleeps) -> uncertain
+  let b3 = ntf_fake_lark(w, dir, "slow", log, "sleep 5; " + NTF_OK_TAIL)
+  assert(send_feishu_dm(w, ntf_test_settings(b3), "k3", "t", "b", 300) == FeishuUncertain("lark-cli send timed out"), "timeout")
+  // output exceeds the 1 MiB cap -> truncated -> uncertain
+  let b4 = ntf_fake_lark(w, dir, "flood", log, "head -c 1300000 /dev/zero | tr '\\0' 'A'")
+  assert(send_feishu_dm(w, ntf_test_settings(b4), "k4", "t", "b", 20000) == FeishuUncertain("lark-cli send output truncated"), "truncated")
+  // exit 0 with garbage -> uncertain
+  let b5 = ntf_fake_lark(w, dir, "garbage", log, "echo 'oops'")
+  match send_feishu_dm(w, ntf_test_settings(b5), "k5", "t", "b", 5000) {
+    FeishuUncertain(_) => ()
+    _ => panic("garbage must be uncertain")
+  }
+  // EOF on stderr -> uncertain
+  let b6 = ntf_fake_lark(w, dir, "eof", log, "echo 'Post https://open.feishu.cn: unexpected EOF' >&2; exit 1")
+  match send_feishu_dm(w, ntf_test_settings(b6), "k6", "t", "b", 5000) {
+    FeishuUncertain(_) => ()
+    _ => panic("eof must be uncertain")
+  }
+  // ok:false -> confirmed failure
+  let b7 = ntf_fake_lark(w, dir, "okfalse", log, "echo '{\"ok\":false,\"code\":230002}'")
+  match send_feishu_dm(w, ntf_test_settings(b7), "k7", "t", "b", 5000) {
+    FeishuConfirmedFailed(m) => assert(m == "lark-cli returned ok=false", m)
+    _ => panic("ok=false must be a confirmed failure")
+  }
+  let _ = fs::remove_all(w, dir)
+}
+
+test "send_feishu_card_redacts_before_sending_and_requires_object" (w : World) {
+  let dir = ntf_tmpdir(w, "lark-card")
+  let log = dir + "/calls.log"
+  let bin = ntf_fake_lark(w, dir, "mock-lark", log, NTF_OK_TAIL)
+  let settings = ntf_test_settings(bin)
+  let card = ntf_parse(
+    "{\"schema\":\"2.0\",\"body\":{\"elements\":[{\"tag\":\"markdown\",\"content\":\"call 13800138000\"},{\"tag\":\"button\",\"behaviors\":[{\"type\":\"callback\",\"value\":{\"k\":\"v\"}}]}]}}",
+  )
+  assert(ntf_ok(send_feishu_card(w, settings, card, "card-1")) == "om_live_ok", "card sent")
+  let calls = ntf_read(w, log)
+  assert(calls.contains("|interactive|ou_demo_001|"), "msg-type interactive: " + calls)
+  assert(!calls.contains("13800138000") && calls.contains("[PHONE_1]"), "card redacted before send: " + calls)
+  assert(calls.contains("\"behaviors\":[{\"type\":\"callback\",\"value\":{\"k\":\"v\"}}]"), "callback kept: " + calls)
+  match send_feishu_card(w, settings, json::JArr([]), "card-2") {
+    Err(Notify(m)) => assert(m == "card_json must be a JSON object", m)
+    _ => panic("non-object card must fail")
+  }
+  // uncertain -> Err (never Ok)
+  let slow = ntf_fake_lark(w, dir, "garbage", log, "echo oops")
+  match send_feishu_card(w, ntf_test_settings(slow), card, "card-3") {
+    Err(Notify(_)) => ()
+    _ => panic("uncertain card send must be an error")
+  }
+  let _ = fs::remove_all(w, dir)
+}
+
+test "update_card_via_token_and_patch_feishu_card_end_to_end" (w : World) {
+  let dir = ntf_tmpdir(w, "lark-update")
+  let log = dir + "/calls.log"
+  let ok_bin = dir + "/ok-bin"
+  // records its raw argv (NUL-free) one per line, then answers ok
+  ntf_write_file(w, ok_bin, "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> \"" + log + "\"; done\necho '{\"ok\":true}'\n", 493)
+  let settings = ntf_test_settings(ok_bin)
+  let card = ntf_parse("{\"elements\":[{\"tag\":\"markdown\",\"content\":\"tel 13800138000\"}]}")
+  ntf_ok(update_card_via_token(w, settings, "  tok123  ", card))
+  let argv = ntf_read(w, log)
+  assert(argv.starts_with("api\nPOST\n/open-apis/interactive/v1/card/update\n--as\nbot\n--data\n"), "argv: " + argv)
+  assert(argv.contains("\"token\":\"tok123\"") && argv.contains("[PHONE_1]") && !argv.contains("13800138000"), "token trimmed and card redacted: " + argv)
+  assert(argv.ends_with("--json\n"), "json flag last")
+  ntf_ok(patch_feishu_card(w, settings, " om_msg_1 ", card))
+  let argv2 = ntf_read(w, log)
+  assert(argv2.contains("im\nmessages\npatch\n--as\nbot\n--message-id\nom_msg_1\n--data\n"), "patch argv: " + argv2)
+  assert(argv2.contains("{\"content\":\"{\\\"elements\\\"") && !argv2.contains("13800138000"), "patch content is a JSON string of the redacted card: " + argv2)
+
+  // validation errors never spawn
+  match update_card_via_token(w, settings, "  ", card) {
+    Err(Notify(m)) => assert(m == "card update token is empty", m)
+    _ => panic("empty token")
+  }
+  match update_card_via_token(w, settings, "t", json::JNull) {
+    Err(Notify(m)) => assert(m == "card_json must be a JSON object", m)
+    _ => panic("non-object")
+  }
+  match patch_feishu_card(w, settings, "", card) {
+    Err(Notify(m)) => assert(m == "open_message_id is empty", m)
+    _ => panic("empty id")
+  }
+  match patch_feishu_card(w, settings, "om", json::JNull) {
+    Err(Notify(m)) => assert(m == "card_json must be a JSON object", m)
+    _ => panic("non-object")
+  }
+
+  // failure modes of the response
+  let mk = fn(body : String, name : String) -> NotifySettings {
+    ntf_write_file(w, dir + "/" + name, "#!/bin/sh\n" + body + "\n", 493)
+    ntf_test_settings(dir + "/" + name)
+  }
+  ntf_ok(update_card_via_token(w, mk("echo '{\"code\":0}'", "code0"), "t", card))
+  ntf_ok(patch_feishu_card(w, mk("echo '{\"code\":0}'", "code0b"), "om", card))
+  match update_card_via_token(w, mk("exit 7", "e7"), "t", card) {
+    Err(Notify(m)) => assert(m == "lark-cli card update via token failed (exit=7)", m)
+    _ => panic("exit 7")
+  }
+  match update_card_via_token(w, mk("echo nope", "bad"), "t", card) {
+    Err(Notify(m)) => assert(m.starts_with("invalid lark-cli card update json: "), m)
+    _ => panic("bad json")
+  }
+  match update_card_via_token(w, mk("echo '{}'", "nostatus"), "t", card) {
+    Err(Notify(m)) => assert(m == "lark-cli card update response missing ok=true or code=0", m)
+    _ => panic("missing status")
+  }
+  match patch_feishu_card(w, mk("echo '{\"code\":9}'", "code9"), "om", card) {
+    Err(Notify(m)) => assert(m == "lark-cli returned non-zero code=9", m)
+    _ => panic("code 9")
+  }
+  match patch_feishu_card(w, mk("echo '{}'", "nostatus2"), "om", card) {
+    Err(Notify(m)) => assert(m == "lark-cli card patch response missing ok=true or code=0", m)
+    _ => panic("missing status")
+  }
+  match patch_feishu_card(w, mk("head -c 1300000 /dev/zero | tr '\\0' 'A'", "big"), "om", card) {
+    Err(Notify(m)) => assert(m == "lark-cli card patch output truncated", m)
+    _ => panic("truncated")
+  }
+  let _ = fs::remove_all(w, dir)
+}

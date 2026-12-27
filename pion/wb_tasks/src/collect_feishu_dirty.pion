@@ -1,0 +1,230 @@
+import "wb_core"
+import "json"
+import "fs"
+
+let FS_DIRTY : String = "feishu_dirty_chats"
+let FS_SWEEP : String = "feishu_last_full_sweep_at"
+
+// Keep SQLite handles local to a single operation. No read before BEGIN IMMEDIATE.
+fn col_tx(store : wb_core::Store, op : (wb_core::SqliteDb) -> Result[Unit,wb_core::CoreError]) -> Result[Unit,wb_core::CoreError] {
+  let db = wb_core::sqlite_open_rw(store.db_path)?
+  let r = col_tx_inner(db,op)
+  if r.is_err() { let _ = wb_core::sqlite_exec(db,"ROLLBACK") }
+  let closed = wb_core::sqlite_close(db)
+  r?
+  closed
+}
+
+fn col_tx_inner(db : wb_core::SqliteDb, op : (wb_core::SqliteDb) -> Result[Unit,wb_core::CoreError]) -> Result[Unit,wb_core::CoreError] {
+  wb_core::sqlite_busy_timeout(db,5000)?
+  wb_core::sqlite_exec(db,"BEGIN IMMEDIATE")?
+  op(db)?
+  wb_core::sqlite_exec(db,"COMMIT")
+}
+
+fn col_stmt[T](db : wb_core::SqliteDb, sql : String, args : Array[String],
+  op : (wb_core::SqliteStmt) -> Result[T,wb_core::CoreError]) -> Result[T,wb_core::CoreError] {
+  let st = wb_core::sqlite_prepare(db,sql)?
+  for i in 0..args.length() {
+    if wb_core::stmt_bind_text(st,i+1,args[i]) is Err(e) {
+      wb_core::stmt_finalize(st)
+      return Err(e)
+    }
+  }
+  let r = op(st)
+  wb_core::stmt_finalize(st)
+  r
+}
+
+fn col_set_kv(db : wb_core::SqliteDb, key : String, value : String, now : String) -> Result[Unit,wb_core::CoreError] {
+  col_stmt(db,"INSERT INTO runtime_kv(k,v,updated_at) VALUES(?,?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v,updated_at=excluded.updated_at",
+    [key,value,now],fn(st : wb_core::SqliteStmt) -> Result[Unit,wb_core::CoreError] {
+      let _ = wb_core::stmt_step(st)?
+      if wb_core::sqlite_changes(db) != 1 { return Err(wb_core::Db("runtime_kv write ignored")) }
+      Ok(())
+  })
+}
+
+fn fs_dirty(raw : String) -> Option[Map[String,Int64]] {
+  let out : Map[String,Int64] = Map::new()
+  match col_json(raw) {
+    json::JObj(fields) => {
+      for f in fields {
+        if f.value is json::JInt(n) {
+          if n < 0L { return None }
+          if !f.key.trim().is_empty() { out.set(f.key.trim(),n) }
+        } else { return None }
+      }
+    }
+    json::JArr(xs) => {
+      for x in xs {
+        if x is json::JStr(s) {
+          if !s.trim().is_empty() { out.set(s.trim(),0L) }
+        } else { return None }
+      }
+    }
+    _ => return None
+  }
+  Some(out)
+}
+
+fn fs_clear(store : wb_core::Store, cleared : Map[String,Int64], full : Bool, now : String) -> Result[Unit,wb_core::CoreError] {
+  if cleared.length() == 0 && !full { return Ok(()) }
+  col_tx(store,fn(db : wb_core::SqliteDb) -> Result[Unit,wb_core::CoreError] {
+    let raw = wb_core::sqlite_query_text(db,"SELECT COALESCE((SELECT v FROM runtime_kv WHERE k='feishu_dirty_chats'),'')")?
+    if fs_dirty(raw) is Some(m) {
+      let before = m.length()
+      for id in cleared.keys() {
+        if m.get(id) is Some(n) { if n <= cleared.get(id).unwrap_or(-1L) { m.remove(id) } }
+      }
+      if before != m.length() || raw.trim().starts_with("[") { col_set_kv(db,FS_DIRTY,json::map_to_string(m),now)? }
+    } else if full { col_set_kv(db,FS_DIRTY,"{}",now)? }
+    if full { col_set_kv(db,FS_SWEEP,now,now)? }
+    Ok(())
+  })
+}
+
+fn fs_fresh(raw : String, ctx : TaskContext, limit : Int64) -> Bool {
+  let s = fs_normal(raw,"",col_offset(ctx.now_rfc3339))
+  if wb_core::parse_rfc3339_epoch_secs(s) is Some(sec) {
+    let age = ctx.now_epoch_secs-sec
+    return age >= 0L && age < limit
+  }
+  false
+}
+
+fn fs_healthy(w : World, ctx : TaskContext) -> Bool {
+  let raw = match fs::read_to_string(w,ctx.assistant_home+"/health.json") { Ok(s) => s, Err(_) => return false }
+  let d = col_get(col_json(raw),"daemon")
+  col_bool(d,"lark_event_connected") && col_num(d,"pid") > 0L &&
+  wb_core::json_opt_bool(col_get(d,"lark_event_subscribers"),"im_message",true) &&
+  fs_fresh(col_str(d,"last_heartbeat_at"),ctx,301L)
+}
+
+struct FsWave {
+  ids : Array[String]
+  cold : Array[String]
+  batched : Bool
+  offset : Int
+  incremental : Bool
+  skipped : Int
+  list_ok : Bool
+}
+
+fn fs_wave(pool : Array[String], ext : Array[String], active : Array[String], offset : Int, batch : Bool) -> FsWave {
+  let plain = FsWave::{ids:pool,cold:[],batched:false,offset,incremental:false,skipped:0,list_ok:false}
+  if !batch { return plain }
+  let ids : Array[String] = []
+  let cold : Array[String] = []
+  let rest : Array[String] = []
+  for id in pool { if ext.contains(id) && !ids.contains(id) { ids.push(id) } }
+  let mut n = 0
+  for id in active {
+    if n == 15 { break }
+    if pool.contains(id) && !ids.contains(id) { ids.push(id); n += 1 }
+  }
+  for id in pool { if !ids.contains(id) && !rest.contains(id) { rest.push(id) } }
+  let mut next = 0
+  if !rest.is_empty() {
+    next = offset%rest.length()
+    for _ in 0..15 {
+      if cold.length() == rest.length() { break }
+      cold.push(rest[next])
+      ids.push(rest[next])
+      next = (next+1)%rest.length()
+    }
+  }
+  FsWave::{..plain,ids,cold,batched:true,offset:next}
+}
+
+fn fs_list(w : World, bin : String, bot : Bool) -> Array[json::JsonValue] {
+  let args = if bot { ["im","+chat-list","--as","bot"] } else { ["im","+chat-list","--as","user","--sort","active_time"] }
+  for arg in ["--page-all","--page-size","100","--json"] { args.push(arg) }
+  if fs_lark(w,bin,args) is Ok(p) {
+    for obj in [col_get(p,"data"),p] {
+      for key in ["chats","items"] {
+        if col_get(obj,key) is json::JArr(xs) { return xs }
+      }
+    }
+  }
+  []
+}
+
+fn fs_dissolved(row : json::JsonValue) -> Bool {
+  let s = wb_core::ascii_lower(col_str(row,"chat_status").trim())
+  !s.is_empty() && s != "normal"
+}
+
+fn fs_list_for_ctx(w : World, ctx : TaskContext, bot : Bool) -> Array[json::JsonValue] {
+  let cfg = ctx.config.channels.feishu
+  if wb_core::feishu_is_direct_api(cfg) {
+    let sort_type = if bot { "ByCreateTimeAsc" } else { "ByActiveTimeDesc" }
+    let read_only = col_dry(ctx, "collect_feishu")
+    match wb_core::feishu_direct_list_chats_opts(
+      w, wb_core::feishu_endpoints_default(), wb_core::feishu_cred_store_keychain(),
+      ctx.assistant_home, cfg.bot_app_id, cfg.user_open_id, bot, sort_type, read_only,
+    ) {
+      Ok(items) => {
+        let out : Array[json::JsonValue] = []
+        for it in items { out.push(wb_core::feishu_chat_item_to_json(it)) }
+        return out
+      }
+      Err(_) => return []
+    }
+  }
+  fs_list(w, ctx.config.channels.integrations.lark_cli_bin, bot)
+}
+
+fn fs_select(w : World, ctx : TaskContext, cursors : Map[String,String], fallback : String,
+  dirty : Option[Map[String,Int64]], offset : Int) -> FsWave {
+  let cfg = ctx.config.channels.feishu
+  let healthy = fs_healthy(w,ctx)
+  let want = healthy && dirty.is_some() && fs_fresh(col_kv(ctx.store,FS_SWEEP),ctx,14400L)
+  let active : Array[String] = []
+  let dissolved : Array[String] = []
+  let bots : Array[String] = []
+  let activity : Map[String,String] = Map::new()
+  let user_rows : Array[json::JsonValue] = []
+  if want {
+    let bot_rows = fs_list_for_ctx(w, ctx, true)
+    for row in bot_rows {
+      if !fs_dissolved(row) { bots.push(col_str(row,"chat_id").trim()) }
+    }
+    user_rows.extend(fs_list_for_ctx(w, ctx, false))
+  } else if cfg.monitored_chat_ids.length() > 25 {
+    user_rows.extend(fs_list_for_ctx(w, ctx, false))
+  }
+  for row in user_rows {
+    let id = col_str(row,"chat_id").trim()
+    if id.is_empty() { continue }
+    if fs_dissolved(row) { dissolved.push(id) } else { active.push(id) }
+    for key in ["last_message_time","latest_message_time","active_time","update_time"] {
+      let raw = col_scalar(col_get(row,key)).trim()
+      if !raw.is_empty() && raw != "0" {
+        activity.set(id,fs_normal(raw,"",col_offset(ctx.now_rfc3339)))
+        break
+      }
+    }
+  }
+  let pool : Array[String] = []
+  for id in cfg.monitored_chat_ids { if !dissolved.contains(id) { pool.push(id) } }
+  if !want || active.is_empty() {
+    return fs_wave(pool,cfg.external_chat_ids,if active.is_empty() { pool } else { active },offset,
+      !healthy && cfg.monitored_chat_ids.length() > 25)
+  }
+  let must : Array[String] = []
+  let uncovered : Array[String] = []
+  let gens = dirty.unwrap_or(Map::new())
+  let mut skipped = 0
+  for id in pool {
+    let cursor = col_first([cursors.get(id).unwrap_or(""),fallback])
+    if gens.get(id).is_some() || cursor.is_empty() { must.push(id); continue }
+    if activity.get(id) is Some(ts) {
+      let old = fs_normal(cursor,"",col_offset(ctx.now_rfc3339))
+      if old.is_empty() || ts.is_empty() || wb_core::max_rfc3339(old,ts) != old { must.push(id) } else { skipped += 1 }
+    } else if bots.contains(id) { skipped += 1 } else { uncovered.push(id) }
+  }
+  let wave = fs_wave(uncovered,cfg.external_chat_ids,active,offset,uncovered.length() > 25)
+  for id in wave.ids { if !must.contains(id) { must.push(id) } }
+  FsWave::{..wave,ids:must,incremental:uncovered.is_empty() || skipped > 0,skipped,list_ok:true}
+}

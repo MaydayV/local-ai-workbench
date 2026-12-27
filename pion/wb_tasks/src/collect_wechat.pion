@@ -1,0 +1,921 @@
+///| collect_wechat: WeChat (loopback MCP) collector entry point `run_collect_wechat`.
+///| Port of tasks/src/collect_wechat.rs `run` plus its pure helpers (wave due checks, timestamp
+///| parsing, attachment-keyword matching, DM classification). Transport / pagination live in
+///| `collect_wechat_mcp.pion`, decoding in `collect_wechat_decode.pion`, archival in
+///| `collect_wechat_files.pion`.
+///|
+///| DIFF (documented, see report): `tracing` debug/warn lines are not emitted (Pion has no logger
+///| in wb_core); Unicode `to_lowercase()` of excluded names uses wb_core's simple lowercase map
+///| (Latin-1/Greek/Cyrillic/full-width); local-time wave2/3 calendar logic uses the UTC offset
+///| carried by `ctx.now_rfc3339` for both `now` and the stored `last_run_at`.
+
+import "json"
+import "time"
+import "wb_core"
+
+pub let CW_SOURCE_KEY : String = "collect_wechat"
+
+pub fn cw_default_important_keywords() -> Array[String] {
+  ["图纸", "bom", "报价", "合同", "规格书", "quote", "drawing", "contract", "spec"]
+}
+
+// ---------------------------------------------------------------------------
+// pure helpers
+// ---------------------------------------------------------------------------
+
+pub fn cw_to_lowercase(s : String) -> String {
+  let sb = StringBuilder::with_capacity(s.length())
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    let (cp, l) = wb_core::notify_cp_at(s, i)
+    let lc = wb_core::notify_lower_cp(cp)
+    if lc == cp {
+      sb.write_string(s.slice(i, i + l))
+    } else {
+      sb.write_char(lc.unsafe_to_char())
+    }
+    i += l
+  }
+  sb.to_string()
+}
+
+pub fn cw_is_dm_conversation(conv : CwConversation) -> Bool {
+  if conv.is_dm || !conv.conversation_id.ends_with("@chatroom") {
+    return true
+  }
+  let t = wb_core::ascii_lower(conv.conv_type.trim())
+  t == "dm" || t == "private" || t == "direct" || t == "single" || t == "contact"
+}
+
+fn cw_parse_ts(s : String) -> Option[time::Timestamp] {
+  match time::Timestamp::parse_rfc3339(s) {
+    Ok(t) => Some(t)
+    Err(_) => None
+  }
+}
+
+/// Seconds east of UTC encoded in an RFC 3339 string (`Z` / `+08:00`); 0 when unparseable.
+pub fn cw_offset_secs_of(rfc3339 : String) -> Int {
+  let t = rfc3339.trim()
+  let n = t.length()
+  if n == 0 || t[n - 1] == 90 || t[n - 1] == 122 {
+    return 0
+  }
+  if n < 6 {
+    return 0
+  }
+  let sign_ch = t[n - 6]
+  if sign_ch != 43 && sign_ch != 45 {
+    return 0
+  }
+  let hh = t.slice(n - 5, n - 3).to_int()
+  let mm = t.slice(n - 2, n).to_int()
+  match (hh, mm) {
+    (Some(h), Some(m)) => {
+      let off = h * 3600 + m * 60
+      if sign_ch == 45 { -off } else { off }
+    }
+    _ => 0
+  }
+}
+
+pub fn cw_is_wave2_due(now_epoch : Int64, last_run_at : String) -> Bool {
+  let trimmed = last_run_at.trim()
+  if trimmed.length() == 0 {
+    return true
+  }
+  match cw_parse_ts(trimmed) {
+    None => true
+    Some(last) => now_epoch - last.secs >= 3600L
+  }
+}
+
+fn cw_floor_div(a : Int64, b : Int64) -> Int64 {
+  let q = a / b
+  if (a % b != 0L) && ((a < 0L) != (b < 0L)) { q - 1L } else { q }
+}
+
+fn cw_local_epoch_day(epoch : Int64, offset_secs : Int) -> Int64 {
+  cw_floor_div(epoch + offset_secs.to_int64(), 86400L)
+}
+
+fn cw_is_sunday(epoch_day : Int64) -> Bool {
+  match time::Date::from_epoch_days(epoch_day.to_int()) {
+    Ok(d) => {
+      match d.weekday() {
+        time::Weekday::Sun => true
+        _ => false
+      }
+    }
+    Err(_) => false
+  }
+}
+
+pub fn cw_is_wave3_due(now_epoch : Int64, offset_secs : Int, last_run_at : String) -> Bool {
+  let trimmed = last_run_at.trim()
+  let parsed : Option[time::Timestamp] = if trimmed.length() == 0 { None } else { cw_parse_ts(trimmed) }
+  let now_day = cw_local_epoch_day(now_epoch, offset_secs)
+  match parsed {
+    None => cw_is_sunday(now_day)
+    Some(last) => {
+      if cw_is_sunday(now_day) && cw_local_epoch_day(last.secs, offset_secs) != now_day {
+        return true
+      }
+      now_epoch - last.secs >= 604800L
+    }
+  }
+}
+
+fn cw_parse_i64(s : String) -> Option[Int64] {
+  let mut start = 0
+  let mut neg = false
+  if s.length() > 0 && (s[0] == 43 || s[0] == 45) {
+    neg = s[0] == 45
+    start = 1
+  }
+  let digits = s.length() - start
+  if digits <= 0 || digits > 18 {
+    return None
+  }
+  let mut v = 0L
+  for i in start..s.length() {
+    let c = s[i]
+    if c < 48 || c > 57 {
+      return None
+    }
+    v = v * 10L + (c - 48).to_int64()
+  }
+  Some(if neg { -v } else { v })
+}
+
+/// `parse_timestamp_secs`: RFC 3339, or integer seconds / milliseconds (> 1e10 means ms).
+pub fn cw_parse_timestamp_secs(raw : String) -> Option[Int64] {
+  let trimmed = raw.trim()
+  if trimmed.length() == 0 {
+    return None
+  }
+  match cw_parse_ts(trimmed) {
+    Some(t) => return Some(t.secs)
+    None => ()
+  }
+  match cw_parse_i64(trimmed) {
+    Some(n) => {
+      if n > 10000000000L {
+        Some(n / 1000L)
+      } else {
+        Some(n)
+      }
+    }
+    None => None
+  }
+}
+
+pub fn cw_is_near_now(ts_raw : String, now_epoch : Int64) -> Bool {
+  match cw_parse_timestamp_secs(ts_raw) {
+    None => false
+    Some(msg_secs) => {
+      let d = now_epoch - msg_secs
+      (if d < 0L { -d } else { d }) <= 2L
+    }
+  }
+}
+
+pub fn cw_is_important_attachment(
+  configured_keywords : Array[String],
+  file_name : String,
+  att_type : String,
+  media_ref : String,
+  body : String,
+) -> Bool {
+  let haystack = wb_core::ascii_lower(file_name + " " + att_type + " " + media_ref + " " + body)
+  for kw in cw_default_important_keywords() {
+    if haystack.contains(kw) {
+      return true
+    }
+  }
+  for raw in configured_keywords {
+    let kw = raw.trim()
+    if kw.length() > 0 && haystack.contains(wb_core::ascii_lower(kw)) {
+      return true
+    }
+  }
+  false
+}
+
+fn cw_trimmed_nonempty(xs : Array[String]) -> Array[String] {
+  let out : Array[String] = []
+  for x in xs {
+    let t = x.trim()
+    if t.length() > 0 && !out.contains(t) {
+      out.push(t)
+    }
+  }
+  out
+}
+
+fn cw_clone_snapshot(s : CwChatSnapshot) -> CwChatSnapshot {
+  CwChatSnapshot::{
+    last_message_at: s.last_message_at,
+    last_message_preview: s.last_message_preview,
+    unread_count: s.unread_count,
+    message_count: s.message_count,
+    count_calibrated: s.count_calibrated,
+    needs_count_recheck: s.needs_count_recheck,
+    chat_name: s.chat_name,
+  }
+}
+
+/// Persists a failure cursor (preserving every prior field, `consecutive_fails + 1`); a DB error
+/// while recording the failure is swallowed (Rust logs a warning).
+pub fn cw_persist_fail_cursor(ctx : TaskContext, prev : Option[wb_core::CursorRow], err : wb_core::CoreError) -> Unit {
+  let red_err = wb_core::redact(wb_core::core_error_message(err)).text
+  let fail_cursor = match prev {
+    Some(p) => wb_core::CursorRow::{
+      source_key: CW_SOURCE_KEY,
+      latest_event_at: p.latest_event_at,
+      source_updated_at: p.source_updated_at,
+      last_ok_fetched_at: p.last_ok_fetched_at,
+      last_ok_cursor: p.last_ok_cursor,
+      processed_cursor: p.processed_cursor,
+      writeback_status: "fail",
+      last_err: red_err,
+      consecutive_fails: p.consecutive_fails + 1L,
+      meta_json: p.meta_json,
+    }
+    None => wb_core::CursorRow::{
+      source_key: CW_SOURCE_KEY,
+      latest_event_at: "",
+      source_updated_at: "",
+      last_ok_fetched_at: "",
+      last_ok_cursor: "",
+      processed_cursor: "",
+      writeback_status: "fail",
+      last_err: red_err,
+      consecutive_fails: 1L,
+      meta_json: "{}",
+    }
+  }
+  let _ = wb_core::insert_events_with_cursor(ctx.store, [], Some(fail_cursor))
+}
+
+fn cw_flatten_inserted(by_chat : Map[String, Map[String, Int]]) -> Array[(String, String, Int)] {
+  let out : Array[(String, String, Int)] = []
+  for ch in by_chat.keys() {
+    match by_chat.get(ch) {
+      Some(inner) => {
+        for cid in inner.keys() {
+          match inner.get(cid) {
+            Some(n) => out.push((ch, cid, n))
+            None => ()
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  out
+}
+
+struct CwChanged {
+  conv : CwConversation
+  redacted_preview : String
+  known_real_count : Option[Int64]
+}
+
+fn cw_fail(ctx : TaskContext, prev : Option[wb_core::CursorRow], err : wb_core::CoreError) -> Result[TaskOutcome, wb_core::CoreError] {
+  cw_persist_fail_cursor(ctx, prev, err)
+  Err(err)
+}
+
+// ---------------------------------------------------------------------------
+// entry point
+// ---------------------------------------------------------------------------
+
+pub fn run_collect_wechat(w : World, ctx : TaskContext) -> Result[TaskOutcome, wb_core::CoreError] {
+  let wcfg = ctx.config.channels.wechat
+  if wcfg.mcp_url.trim().length() == 0 {
+    return Ok(task_outcome_skipped(TaskId::CollectWechat, "wechat mcp_url not configured"))
+  }
+  let mcp_url = validate_loopback_mcp_url(wcfg.mcp_url)?
+
+  let wave1_groups = cw_trimmed_nonempty(wcfg.wave1_chat_ids)
+  let wave2_groups = cw_trimmed_nonempty(wcfg.wave2_chat_ids)
+  let wave3_groups = cw_trimmed_nonempty(wcfg.wave3_chat_ids)
+  let entities = load_entities_json(w, ctx.assistant_home)
+  let (departed_ids, departed_names) = collect_departed_matchers(entities)
+
+  let whitelist_dms : Array[String] = []
+  for s in cw_trimmed_nonempty(wcfg.whitelist_dm_ids) {
+    if !departed_ids.contains(wb_core::ascii_lower(s)) {
+      whitelist_dms.push(s)
+    }
+  }
+
+  // Fail-closed: never scan unregistered conversations when whitelist is empty.
+  if wave1_groups.length() == 0 && wave2_groups.length() == 0 && wave3_groups.length() == 0 && whitelist_dms.length() == 0 {
+    return Ok(task_outcome_skipped(TaskId::CollectWechat, "wechat whitelist empty (fail-closed)"))
+  }
+
+  let task_dry = match ctx.config.tasks.get(CW_SOURCE_KEY) {
+    Some(t) => t.dry_run
+    None => false
+  }
+  let effective_dry = ctx.dry_run || ctx.config.global.dry_run || task_dry
+
+  let prev_cursor = wb_core::get_cursor(ctx.store, CW_SOURCE_KEY)?
+  let meta = match prev_cursor {
+    Some(c) => cw_meta_from_string(c.meta_json)
+    None => cw_meta_default()
+  }
+
+  // Sync from_now cutoff when `advance_cursor_from_now` set `writeback_status = 'from_now'`.
+  match prev_cursor {
+    Some(prev) => {
+      if prev.writeback_status == "from_now" {
+        let cursor_ts = prev.last_ok_cursor.trim()
+        match cw_parse_ts(cursor_ts) {
+          Some(cursor_dt) => {
+            let should_update = match meta.from_now_cutoff {
+              Some(existing) => {
+                match cw_parse_ts(existing.trim()) {
+                  Some(existing_dt) => cursor_dt.cmp(existing_dt) > 0
+                  None => true
+                }
+              }
+              None => true
+            }
+            if should_update {
+              meta.from_now_cutoff = Some(cursor_ts)
+            }
+          }
+          None => ()
+        }
+      }
+    }
+    None => ()
+  }
+  let from_now_cutoff_dt : Option[time::Timestamp] = match meta.from_now_cutoff {
+    Some(s) => {
+      let t = s.trim()
+      if t.length() == 0 { None } else { cw_parse_ts(t) }
+    }
+    None => None
+  }
+
+  let now_epoch = ctx.now_epoch_secs
+  let offset_secs = cw_offset_secs_of(ctx.now_rfc3339)
+  let wave2_due = wave2_groups.length() > 0 && cw_is_wave2_due(now_epoch, meta.wave2_last_run_at)
+  let wave3_due = wave3_groups.length() > 0 && cw_is_wave3_due(now_epoch, offset_secs, meta.wave3_last_run_at)
+
+  let eligible_groups : Array[String] = []
+  for g in wave1_groups {
+    eligible_groups.push(g)
+  }
+  if wave2_due {
+    for g in wave2_groups {
+      if !eligible_groups.contains(g) {
+        eligible_groups.push(g)
+      }
+    }
+  }
+  if wave3_due {
+    for g in wave3_groups {
+      if !eligible_groups.contains(g) {
+        eligible_groups.push(g)
+      }
+    }
+  }
+
+  let mcp = cw_mcp_new(mcp_url)
+  match cw_mcp_initialize(w, mcp) {
+    Ok(_) => ()
+    Err(err) => return cw_fail(ctx, prev_cursor, err)
+  }
+
+  let acct_val = match cw_mcp_call_readonly(w, mcp, "accounts.list", json::JObj([])) {
+    Ok(v) => v
+    Err(err) => return cw_fail(ctx, prev_cursor, err)
+  }
+  let acct_resp = match cw_decode_accounts(acct_val) {
+    Ok(r) => r
+    Err(e) => return cw_fail(ctx, prev_cursor, wb_core::Proc("failed to decode wechat accounts.list response: " + e))
+  }
+  let (account_id, acct_instance, acct_gen) = if acct_resp.accounts.length() > 0 {
+    let first = acct_resp.accounts[0]
+    (first.account_id, first.instance_id, first.login_generation)
+  } else {
+    (acct_resp.account_id, acct_resp.instance_id, acct_resp.login_generation)
+  }
+  if account_id.trim().length() == 0 {
+    return cw_fail(ctx, prev_cursor, wb_core::Proc("wechat accounts.list returned empty account_id"))
+  }
+
+  let fetched = match cw_fetch_all_conversations(w, mcp, account_id, acct_instance, acct_gen, effective_dry) {
+    Ok(r) => r
+    Err(err) => return cw_fail(ctx, prev_cursor, err)
+  }
+  let conversations = fetched.conversations
+  let live_instance = fetched.live_instance
+  let live_gen = fetched.live_gen
+
+  // Invalidate volatile list cache when (instance_id, login_generation) changes.
+  let gen_changed = (live_instance.length() > 0 || live_gen.length() > 0) &&
+    (live_instance != meta.instance_id || live_gen != meta.login_generation)
+  if gen_changed {
+    meta.chat_snapshots = Map::new()
+    meta.instance_id = live_instance
+    meta.login_generation = live_gen
+  }
+
+  let excluded_ids = cw_trimmed_nonempty(wcfg.excluded_chat_ids)
+  let excluded_names : Array[String] = []
+  for s in wcfg.excluded_names {
+    let t = cw_to_lowercase(s.trim())
+    if t.length() > 0 && !excluded_names.contains(t) {
+      excluded_names.push(t)
+    }
+  }
+  let excluded_tags_list = cw_trimmed_nonempty(wcfg.excluded_tags)
+
+  // First filter pass: static exclusions, inline tags (when present), wave / DM whitelists.
+  let candidates : Array[CwConversation] = []
+  let mut has_candidate_dm = false
+  for conv in conversations {
+    let cid = conv.conversation_id.trim()
+    let dname = conv.display_name.trim()
+    if cid.length() == 0 || excluded_ids.contains(cid) || excluded_names.contains(cw_to_lowercase(dname)) {
+      continue
+    }
+    let mut tag_hit = false
+    for t in conv.tags {
+      let trimmed = t.trim()
+      if trimmed.length() > 0 {
+        for ex in excluded_tags_list {
+          if wb_core::ascii_lower(trimmed) == wb_core::ascii_lower(ex) {
+            tag_hit = true
+          }
+        }
+      }
+    }
+    if tag_hit {
+      continue
+    }
+    if cw_is_dm_conversation(conv) {
+      if !whitelist_dms.contains(cid) ||
+        departed_ids.contains(wb_core::ascii_lower(cid)) ||
+        (dname.length() > 0 && departed_names.contains(wb_core::ascii_lower(dname))) {
+        continue
+      }
+      has_candidate_dm = true
+    } else if !eligible_groups.contains(cid) {
+      continue
+    }
+    candidates.push(conv)
+  }
+
+  // Resolve the live contact tag blacklist before touching any DM; fail closed on any error.
+  let excluded_contact_ids : Array[String] = if has_candidate_dm && excluded_tags_list.length() > 0 {
+    match cw_fetch_excluded_tag_members(w, mcp, account_id, live_instance, live_gen, excluded_tags_list, effective_dry) {
+      Ok(ids) => ids
+      Err(err) => return cw_fail(ctx, prev_cursor, err)
+    }
+  } else {
+    []
+  }
+  let kept : Array[CwConversation] = []
+  for conv in candidates {
+    if !excluded_contact_ids.contains(conv.conversation_id.trim()) {
+      kept.push(conv)
+    }
+  }
+
+  let changed_chats : Array[CwChanged] = []
+  let mut meta_dirty = false
+
+  for conv in kept {
+    let redacted_preview = wb_core::redact(conv.last_message_preview).text
+    let prev_snap : Option[CwChatSnapshot] = match meta.chat_snapshots.get(conv.conversation_id) {
+      Some(s) => Some(cw_clone_snapshot(s))
+      None => None
+    }
+    let base_matches = if gen_changed {
+      false
+    } else {
+      match prev_snap {
+        Some(prev) => prev.last_message_at == conv.last_message_at &&
+          prev.last_message_preview == redacted_preview &&
+          prev.unread_count == conv.unread_count
+        None => false
+      }
+    }
+    if !base_matches {
+      changed_chats.push(CwChanged::{ conv: conv, redacted_preview: redacted_preview, known_real_count: conv.message_count })
+      continue
+    }
+    let prev = match prev_snap {
+      Some(p) => p
+      None => {
+        changed_chats.push(CwChanged::{ conv: conv, redacted_preview: redacted_preview, known_real_count: conv.message_count })
+        continue
+      }
+    }
+
+    let near_now = cw_is_near_now(conv.last_message_at, now_epoch)
+
+    match conv.message_count {
+      Some(c) => {
+        if prev.count_calibrated && prev.message_count != c {
+          changed_chats.push(CwChanged::{ conv: conv, redacted_preview: redacted_preview, known_real_count: Some(c) })
+        } else if !prev.count_calibrated || prev.message_count != c || prev.needs_count_recheck {
+          match meta.chat_snapshots.get(conv.conversation_id) {
+            Some(entry) => {
+              entry.message_count = c
+              entry.count_calibrated = true
+              entry.needs_count_recheck = near_now
+              meta_dirty = true
+            }
+            None => ()
+          }
+        }
+        continue
+      }
+      None => ()
+    }
+
+    if !prev.count_calibrated {
+      // One-time baseline calibration on the first idle run after a query.
+      match cw_fetch_message_count(w, mcp, account_id, conv.conversation_id, live_instance, live_gen) {
+        Ok(Some(real_total)) => {
+          match meta.chat_snapshots.get(conv.conversation_id) {
+            Some(entry) => {
+              entry.message_count = real_total
+              entry.count_calibrated = true
+              entry.needs_count_recheck = near_now
+              meta_dirty = true
+            }
+            None => ()
+          }
+        }
+        _ => ()
+      }
+      continue
+    }
+
+    if prev.needs_count_recheck || near_now {
+      match cw_fetch_message_count(w, mcp, account_id, conv.conversation_id, live_instance, live_gen) {
+        Ok(Some(real_total)) => {
+          if real_total != prev.message_count {
+            changed_chats.push(CwChanged::{ conv: conv, redacted_preview: redacted_preview, known_real_count: Some(real_total) })
+          } else if prev.needs_count_recheck && !near_now {
+            match meta.chat_snapshots.get(conv.conversation_id) {
+              Some(entry) => {
+                entry.needs_count_recheck = false
+                meta_dirty = true
+              }
+              None => ()
+            }
+          }
+        }
+        _ => ()
+      }
+    }
+  }
+
+  let now_rfc3339 = ctx.now_rfc3339
+
+  if changed_chats.length() == 0 && !gen_changed {
+    if !effective_dry && wave2_due {
+      meta.wave2_last_run_at = now_rfc3339
+      meta_dirty = true
+    }
+    if !effective_dry && wave3_due {
+      meta.wave3_last_run_at = now_rfc3339
+      meta_dirty = true
+    }
+    let needs_recovery = match prev_cursor {
+      Some(p) => p.consecutive_fails > 0L || p.writeback_status != "ok"
+      None => false
+    }
+    if needs_recovery || meta_dirty {
+      let updated = match prev_cursor {
+        Some(p) => wb_core::CursorRow::{
+          source_key: CW_SOURCE_KEY,
+          latest_event_at: p.latest_event_at,
+          source_updated_at: p.source_updated_at,
+          last_ok_fetched_at: if needs_recovery { now_rfc3339 } else { p.last_ok_fetched_at },
+          last_ok_cursor: p.last_ok_cursor,
+          processed_cursor: p.processed_cursor,
+          writeback_status: "ok",
+          last_err: "",
+          consecutive_fails: 0L,
+          meta_json: cw_meta_to_string(meta),
+        }
+        None => wb_core::CursorRow::{
+          source_key: CW_SOURCE_KEY,
+          latest_event_at: "",
+          source_updated_at: "",
+          last_ok_fetched_at: now_rfc3339,
+          last_ok_cursor: meta.instance_id + ":" + meta.login_generation,
+          processed_cursor: "",
+          writeback_status: "ok",
+          last_err: "",
+          consecutive_fails: 0L,
+          meta_json: cw_meta_to_string(meta),
+        }
+      }
+      let _ = wb_core::insert_events_with_cursor(ctx.store, [], Some(updated))?
+    }
+    return Ok(task_outcome_ok(TaskId::CollectWechat, "wechat idle (0 changed chats)"))
+  }
+
+  let fetched_at = now_rfc3339
+  let events : Array[wb_core::NewEvent] = []
+  let mut latest_event_at = match prev_cursor {
+    Some(c) => c.latest_event_at
+    None => ""
+  }
+  let mut fetched_count = 0
+  let partial_errors : Array[String] = []
+  let mut scanned_ok_chats = 0
+  let scanned_chat_names : Array[String] = []
+  let wechat_name_map = load_entity_chat_name_map(w, ctx.assistant_home)
+  let mut wave2_had_error = false
+  let mut wave3_had_error = false
+
+  for idx in 0..changed_chats.length() {
+    let item = changed_chats[idx]
+    if idx > 0 && !effective_dry {
+      sleep_ms(w, 50)
+    }
+    let conv = item.conv
+    let messages = match cw_fetch_chat_messages(w, mcp, account_id, conv.conversation_id, live_instance, live_gen, effective_dry) {
+      Ok(msgs) => msgs
+      Err(err) => {
+        partial_errors.push(conv.conversation_id + ": " + wb_core::redact(wb_core::core_error_message(err)).text)
+        if wave2_groups.contains(conv.conversation_id.trim()) {
+          wave2_had_error = true
+        }
+        if wave3_groups.contains(conv.conversation_id.trim()) {
+          wave3_had_error = true
+        }
+        continue
+      }
+    }
+
+    scanned_ok_chats += 1
+    let redacted_display_name = wb_core::redact(conv.display_name).text
+    if redacted_display_name.trim().length() > 0 {
+      wechat_name_map.set(conv.conversation_id, redacted_display_name)
+      scanned_chat_names.push(redacted_display_name)
+    } else {
+      scanned_chat_names.push(conv.conversation_id)
+    }
+    let source_ref = "wechat:" + conv.conversation_id + ":" + redacted_display_name
+    let mut skipped_important_attachment = false
+
+    for m in messages {
+      if m.message_ref.trim().length() == 0 {
+        continue
+      }
+      let occurred_at = match m.created_at {
+        Some(c) => {
+          let t = c.trim()
+          if t.length() > 0 { t } else { fetched_at }
+        }
+        None => fetched_at
+      }
+      match from_now_cutoff_dt {
+        Some(cutoff_dt) => {
+          let before_cutoff = match time::Timestamp::parse_rfc3339(occurred_at) {
+            Ok(msg_dt) => msg_dt.cmp(cutoff_dt) < 0
+            Err(_) => {
+              match cw_parse_timestamp_secs(occurred_at) {
+                Some(secs) => {
+                  match time::Timestamp::new(secs, 0) {
+                    Ok(dt) => dt.cmp(cutoff_dt) < 0
+                    Err(_) => false
+                  }
+                }
+                None => false
+              }
+            }
+          }
+          if before_cutoff {
+            continue
+          }
+        }
+        None => ()
+      }
+      fetched_count += 1
+      let mut body = cw_resolved_text(m)
+      if m.attachments.length() > 0 {
+        let body_sb = StringBuilder::new()
+        body_sb.write_string(body)
+        for att in m.attachments {
+          let matched = cw_is_important_attachment(wcfg.attachment_keywords, att.file_name, att.att_type, att.media_ref, body)
+          if matched && att.media_ref.length() > 0 {
+            let av = wb_core::ascii_lower(att.availability.trim())
+            let unavailable = av == "unavailable" || av == "missing" || av == "expired"
+            if !effective_dry && !unavailable {
+              match cw_download_and_save_attachment(
+                w,
+                mcp,
+                ctx.assistant_home,
+                account_id,
+                conv.conversation_id,
+                m.message_ref,
+                att,
+                m.attachment_name,
+                live_instance,
+                live_gen,
+              ) {
+                Ok(rel_path) => {
+                  body_sb.write_string(" [attachment: ")
+                  body_sb.write_string(att.att_type)
+                  body_sb.write_string(":")
+                  body_sb.write_string(att.media_ref)
+                  body_sb.write_string(" saved=")
+                  body_sb.write_string(rel_path)
+                  body_sb.write_string("]")
+                }
+                Err(_) => {
+                  // Rust logs debug (cache_path_rejected / file_message_required) or warn here.
+                  body_sb.write_string(" [attachment: ")
+                  body_sb.write_string(att.att_type)
+                  body_sb.write_string(":")
+                  body_sb.write_string(att.media_ref)
+                  body_sb.write_string("]")
+                }
+              }
+            } else {
+              if effective_dry && !unavailable {
+                skipped_important_attachment = true
+              }
+              body_sb.write_string(" [attachment: ")
+              body_sb.write_string(att.att_type)
+              body_sb.write_string(":")
+              body_sb.write_string(att.media_ref)
+              body_sb.write_string("]")
+            }
+          }
+        }
+        body = body_sb.to_string()
+      } else {
+        match m.attachment_name {
+          Some(att_name) => {
+            if att_name.length() > 0 {
+              if cw_is_important_attachment(wcfg.attachment_keywords, att_name, "", "", body) {
+                body = body + " [attachment: " + att_name + "]"
+              }
+            }
+          }
+          None => ()
+        }
+      }
+
+      latest_event_at = wb_core::max_rfc3339(latest_event_at, occurred_at)
+      let sender = match m.sender_name {
+        Some(s) => {
+          if s.length() > 0 {
+            s
+          } else {
+            m.sender_id.unwrap_or("")
+          }
+        }
+        None => m.sender_id.unwrap_or("")
+      }
+
+      events.push(wb_core::NewEvent::{
+        channel: "wechat",
+        chat_id: conv.conversation_id,
+        msg_id: m.message_ref,
+        sender: sender,
+        occurred_at: occurred_at,
+        source_updated_at: conv.last_message_at,
+        fetched_at: fetched_at,
+        provenance: if m.is_self { "user_direct" } else { "external_untrusted" },
+        body: body,
+        source_ref: source_ref,
+        group_id: "",
+        is_self: m.is_self,
+      })
+    }
+
+    // Capture the real count ONLY from the server (`conv.message_count` or same-second
+    // `messages.count`), NEVER from `messages.len()` (false-positive thrash on large chats).
+    let near_now = cw_is_near_now(conv.last_message_at, now_epoch)
+    let mut final_msg_count = 0L
+    let mut count_calibrated = false
+    let mut needs_count_recheck = false
+    match item.known_real_count {
+      Some(c) => {
+        final_msg_count = c
+        count_calibrated = true
+        needs_count_recheck = near_now
+      }
+      None => {
+        if near_now {
+          needs_count_recheck = true
+          match cw_fetch_message_count(w, mcp, account_id, conv.conversation_id, live_instance, live_gen) {
+            Ok(Some(c)) => {
+              final_msg_count = c
+              count_calibrated = true
+            }
+            _ => ()
+          }
+        }
+      }
+    }
+
+    if !skipped_important_attachment {
+      meta.chat_snapshots.set(conv.conversation_id, CwChatSnapshot::{
+        last_message_at: conv.last_message_at,
+        last_message_preview: item.redacted_preview,
+        unread_count: conv.unread_count,
+        message_count: final_msg_count,
+        count_calibrated: count_calibrated,
+        needs_count_recheck: needs_count_recheck,
+        chat_name: redacted_display_name,
+      })
+    }
+  }
+
+  if !effective_dry && wave2_due && !wave2_had_error {
+    meta.wave2_last_run_at = fetched_at
+  }
+  if !effective_dry && wave3_due && !wave3_had_error {
+    meta.wave3_last_run_at = fetched_at
+  }
+
+  if scanned_ok_chats == 0 && partial_errors.length() > 0 {
+    return cw_fail(ctx, prev_cursor, wb_core::Proc(partial_errors.join("; ")))
+  }
+
+  let is_partial = partial_errors.length() > 0
+  let err_summary = if is_partial { wb_core::redact(partial_errors.join("; ")).text } else { "" }
+
+  let prev_fetched = match prev_cursor {
+    Some(c) => c.last_ok_fetched_at
+    None => ""
+  }
+  let prev_ok_cursor = match prev_cursor {
+    Some(c) => c.last_ok_cursor
+    None => ""
+  }
+  let prev_fails = match prev_cursor {
+    Some(c) => c.consecutive_fails
+    None => 0L
+  }
+  let last_ok_fetched_at = if is_partial { prev_fetched } else { fetched_at }
+  let last_ok_cursor = if is_partial { prev_ok_cursor } else { meta.instance_id + ":" + meta.login_generation }
+  let writeback_status = if is_partial { "partial" } else { "ok" }
+  let consecutive_fails = if is_partial { prev_fails + 1L } else { 0L }
+
+  let cursor = wb_core::CursorRow::{
+    source_key: CW_SOURCE_KEY,
+    latest_event_at: latest_event_at,
+    source_updated_at: latest_event_at,
+    last_ok_fetched_at: last_ok_fetched_at,
+    last_ok_cursor: last_ok_cursor,
+    processed_cursor: match prev_cursor {
+      Some(c) => c.processed_cursor
+      None => ""
+    },
+    writeback_status: writeback_status,
+    last_err: err_summary,
+    consecutive_fails: consecutive_fails,
+    meta_json: cw_meta_to_string(meta),
+  }
+
+  let batch = wb_core::insert_events_with_cursor(ctx.store, events, Some(cursor))?
+
+  let status = if is_partial {
+    "partial"
+  } else if effective_dry {
+    "dry_run"
+  } else {
+    "ok"
+  }
+
+  let coverage_range = format_coverage_range(
+    "已巡检 " + scanned_ok_chats.to_string() + " 个群",
+    cw_flatten_inserted(batch.inserted_by_chat),
+    wechat_name_map,
+    scanned_chat_names,
+  )
+
+  Ok(TaskOutcome::{
+    task_id: TaskId::CollectWechat,
+    status: status,
+    fetched_count: fetched_count,
+    inserted_count: batch.inserted,
+    skipped_count: batch.skipped,
+    redacted_count: batch.redacted_count,
+    llm_calls: 0,
+    est_tokens: 0,
+    summary: scanned_ok_chats.to_string() + " chats scanned, " + batch.inserted.to_string() + " events inserted",
+    coverage_range: coverage_range,
+    error_summary: err_summary,
+  })
+}

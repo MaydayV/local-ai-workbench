@@ -1,0 +1,356 @@
+import "crypto"
+import "fs"
+import "wb_core"
+
+fn inv_error(errors : Array[String], label : String, e : wb_core::CoreError) -> Unit {
+  errors.push(wb_core::redact(label+": "+wb_core::core_error_message(e)).text)
+}
+
+fn inv_alert(w : World, ctx : TaskContext, key : String, title : String, body : String) -> Result[Unit,wb_core::CoreError] {
+  let req = wb_core::NotifyRequest::{dedup_key:key,channel:"invoice",priority:"P1",title:title,
+    body_summary:body,is_hard_p0:false,dry_run:inv_dry(ctx)}
+  let status = wb_core::dispatch_at(w,ctx.notifier,ctx.store,wb_core::notify_settings_from_config(ctx.config),
+    ctx.assistant_home,req,wb_core::notify_time_new(ctx.now_epoch_secs,col_offset(ctx.now_rfc3339)))?
+  match status {
+    wb_core::Sent(_) | wb_core::DeferredQuietHours | wb_core::Deduplicated => Ok(())
+    _ => Err(wb_core::Notify("invoice alert delivery unconfirmed"))
+  }
+}
+
+// The scheduler can present a batch for confirmation. Only the authenticated
+// callback may submit an approval.
+fn inv_batch_cards(w : World, ctx : TaskContext, errors : Array[String]) -> Result[Unit,wb_core::CoreError] {
+  if reconcile_stale_processing_batch_cards(w,ctx.store) is Err(e) { inv_error(errors,"reconcile_stale_processing_batch_cards",e) }
+  let batches = build_approval_batches(w,ctx.store,ctx.config)?
+  for batch in batches {
+    match has_active_batch_card(ctx.store,batch) {
+      Ok(true) => continue
+      Ok(false) => ()
+      Err(e) => {
+        inv_error(errors,"batch_card_dedup("+batch.batch_id+")",e)
+        continue
+      }
+    }
+    let label = "send_batch_submit_card("+batch.batch_id+")"
+    match send_batch_submit_card(w,ctx,ctx.store,batch) {
+      Ok(wb_core::Sent(mid)) => if mid.trim().is_empty() { errors.push(label+": sent with empty open_message_id") }
+      Ok(wb_core::DeferredQuietHours) | Ok(wb_core::Deduplicated) | Ok(wb_core::Paused) | Ok(wb_core::DryRunPreview) => ()
+      Ok(_) => errors.push(label+": notification failed or uncertain")
+      Err(e) => inv_error(errors,label,e)
+    }
+  }
+  Ok(())
+}
+
+fn inv_recover(w : World, ctx : TaskContext, errors : Array[String]) -> Result[Unit,wb_core::CoreError] {
+  let store = ctx.store
+  if reconcile_deferred_invoice_cards(w,ctx,store) is Err(e) { inv_error(errors,"reconcile_deferred_cards",e) }
+  if retry_pending_excel_writebacks(w,ctx,store) is Err(e) { inv_error(errors,"excel_retry",e) }
+  let pending = inv_select(store,"SELECT 1 FROM invoice_jobs WHERE status='pending_submit' LIMIT 1",[],1)?
+  let path = wb_core::resolve_lock_path(w,ctx.assistant_home,"invoice_batch.lock")
+  if !pending.is_empty() {
+    let batch_lock = wb_core::flock_acquire(w,path,false)?
+    let result = reconcile_pending_submit(w,ctx,store)
+    wb_core::flock_release(batch_lock)
+    if result is Err(e) { inv_error(errors,"reconcile_pending_submit",e) }
+  }
+  // F11 / A-F5: Low-frequency (every >= 10 min) terminal reconciliation for `submitted` instances
+  // with separate attempt_at vs success_at tracking and explicit partial-failure reporting.
+  let submitted = inv_select(store,"SELECT 1 FROM invoice_jobs WHERE status='submitted' AND approval_instance_code!='' LIMIT 1",[],1)?
+  if !submitted.is_empty() && !inv_dry(ctx) && !ctx.config.channels.invoice.approval_code.trim().is_empty() {
+    let last_attempt = wb_core::get_kv(store,"inv_submitted_reconcile_attempt_at")?.unwrap_or("")
+    let due = match wb_core::parse_rfc3339_epoch_secs(last_attempt.trim()) {
+      Some(ts) => ctx.now_epoch_secs - ts >= 600L
+      None => true
+    }
+    if due {
+      let batch_lock = wb_core::flock_acquire(w,path,false)?
+      let result = reconcile_submitted_approvals(w,ctx,store)
+      wb_core::flock_release(batch_lock)
+      let _ = wb_core::set_kv(store,"inv_submitted_reconcile_attempt_at",ctx.now_rfc3339)
+      match result {
+        Ok(rep) => {
+          if rep.failed == 0 {
+            let _ = wb_core::set_kv(store,"inv_submitted_reconcile_at",ctx.now_rfc3339)
+          } else {
+            errors.push("reconcile_submitted_approvals: " + rep.failed.to_string() + "/" + rep.attempted.to_string() + " failed (" + wb_core::redact(rep.last_error).text + ")")
+          }
+        }
+        Err(e) => inv_error(errors,"reconcile_submitted_approvals",e)
+      }
+    }
+  }
+  let alerts = inv_select(store,"SELECT COUNT(*) FROM runtime_kv WHERE k LIKE 'inv_backfill_alert_pending:%'",[],1)?
+  if alerts[0][0] != "0" { errors.push("backfill_alert_pending: "+alerts[0][0]+" unresolved P1 alert(s) failed delivery") }
+  if !ctx.config.channels.invoice.approval_code.trim().is_empty() {
+    let batch_lock = wb_core::flock_acquire(w,path,false)?
+    let result = inv_batch_cards(w,ctx,errors)
+    wb_core::flock_release(batch_lock)
+    if result is Err(e) { inv_error(errors,"build_approval_batches",e) }
+  }
+  Ok(())
+}
+
+fn inv_staged(w : World, path : String, files : Array[String]) -> Result[Unit,wb_core::CoreError] {
+  if inv_io(fs::try_lstat(w,path))?.is_none() { return Ok(()) }
+  let dir = inv_dir(w,path,false)?
+  let result = fs::dir_read_dir_meta(w,dir)
+  let _ = fs::dir_close(w,dir)
+  let entries = inv_io(result)?
+  for e in entries {
+    if e.name.starts_with(".") || e.name.contains(".tmp") || e.name == "_extracted" { continue }
+    let child = wb_core::path_join(path,e.name)
+    if e.kind == fs::Dir { inv_staged(w,child,files)? }
+    if e.kind == fs::File { files.push(child) }
+  }
+  Ok(())
+}
+
+fn inv_poll(w : World, ctx : TaskContext, staging : String, files : Array[String], errors : Array[String]) -> Result[Map[String,String],wb_core::CoreError] {
+  let ids : Map[String,String] = Map::new()
+  let poll = poll_wechat_invoice_attachments_with_store(w,ctx,staging,Some(ctx.store))
+  inv_staged(w,staging,files)?
+  files.sort()
+  match poll {
+    Ok(result) => {
+      for item in result.saved { ids.set(item.0,item.1) }
+      for warn in result.warnings { errors.push("wechat_poll_attachment: "+wb_core::redact(warn).text) }
+      for rej in result.cache_rejected {
+        let body = "「"+rej.file_hint+"」无法从微信缓存目录读取（cache_path_rejected），已跳过自动重试。请在微信中打开原消息并另存到发票「待分类」目录。"
+        match inv_alert(w,ctx,rej.dedup_id,"微信发票附件需手动保存",body) {
+          Ok(_) => wb_core::set_kv(ctx.store,rej.kv_key,"1")?
+          Err(e) => inv_error(errors,"wechat_cache_rejected_notify: msg="+rej.msg_id,e)
+        }
+      }
+    }
+    Err(e) => {
+      if files.is_empty() { return Err(wb_core::Proc("wechat invoice attachment polling failed: "+wb_core::redact(wb_core::core_error_message(e)).text)) }
+      inv_error(errors,"wechat_poll",e)
+    }
+  }
+  Ok(ids)
+}
+
+fn inv_hash_file(w : World, path : String) -> Result[String,wb_core::CoreError] {
+  let dir = inv_dir(w,wb_core::path_parent(path),false)?
+  let result = inv_open_regular(w,dir,wb_core::path_basename(path))
+  let _ = fs::dir_close(w,dir)
+  let file = result?
+  let hash = crypto::Sha256::new()
+  let buf = Bytes::new(65536)
+  while true {
+    match fs::read_into(w,file,buf,0,buf.length()) {
+      Ok(0) => break
+      Ok(n) => hash.update_slice(buf,0,n)
+      Err(e) => {
+        let _ = fs::close(w,file)
+        return Err(wb_core::Io(e.message))
+      }
+    }
+  }
+  inv_io(fs::close(w,file))?
+  Ok(crypto::bytes_to_hex(hash.finalize()))
+}
+
+fn inv_sources(w : World, ctx : TaskContext, staging : String, temp : String, archives : Array[(String,String)],
+  out : TaskOutcome, errors : Array[String]) -> Result[Array[InvSource],wb_core::CoreError] {
+  let files : Array[String] = []
+  let ids = inv_poll(w,ctx,staging,files,errors)?
+  let cfg = ctx.config.channels.invoice
+  let items : Array[InvSource] = []
+  for path in files {
+    out.fetched_count += 1
+    let ext = inv_extension(path)
+    let msg = ids.get(path).unwrap_or("")
+    if ext == "zip" {
+      let sha = inv_hash_file(w,path)?
+      if wb_core::get_kv(ctx.store,"inv_zip_seen:"+sha)?.is_some() {
+        out.skipped_count += 1
+        continue
+      }
+      let short = sha.slice(0,12)
+      let dest = if inv_dry(ctx) { temp+"/"+out.fetched_count.to_string()+"_"+short } else { staging+"/_extracted/"+short }
+      match extract_archive_safe(w,path,dest,cfg.max_archive_depth,cfg.max_archive_entries,cfg.max_extract_bytes) {
+        Ok(leaves) => {
+          for leaf in leaves {
+            items.push(InvSource::{path:leaf.path,sha:leaf.sha256,msg:msg,group:leaf.etc_group_id,detail:leaf.is_etc_trans,
+              ext:inv_extension(leaf.path),candidates:[]})
+          }
+          if !inv_dry(ctx) { archives.push((path,sha)) }
+        }
+        Err(e) => {
+          out.skipped_count += 1
+          if !inv_dry(ctx) {
+            let body = "文件 "+wb_core::path_basename(path)+" 被安全策略拒绝："+wb_core::redact(wb_core::core_error_message(e)).text
+            if inv_alert(w,ctx,"inv-zip-reject-"+short,"压缩包安全校验拦截",body) is Err(err) { inv_error(errors,"zip_reject_notify",err) }
+          }
+        }
+      }
+    } else if inv_allowed(ext) {
+      items.push(InvSource::{path:path,sha:inv_hash_file(w,path)?,msg:msg,group:"",detail:false,ext:ext,candidates:[]})
+    } else { out.skipped_count += 1 }
+  }
+  let ordered : Array[InvSource] = []
+  for kind in ["xml","pdf","ofd","image","detail"] {
+    for item in items {
+      let key = if item.detail { "detail" } else if ["xml","pdf","ofd"].contains(item.ext) { item.ext } else { "image" }
+      if key == kind { ordered.push(item) }
+    }
+  }
+  Ok(ordered)
+}
+
+fn inv_send_card(w : World, ctx : TaskContext, id : Int64, c : ParsedInvoiceCandidate) -> Result[Unit,wb_core::CoreError] {
+  let job = match get_invoice_job(ctx.store,id)? {
+    Some(row) => row
+    None => return Err(wb_core::NotFound("invoice_job "+id.to_string()+" not found"))
+  }
+  let notes : Array[String] = []
+  if c.uncertain_split { notes.push("多票拆分金额待核对") }
+  if c.needs_manual_amount { notes.push("金额需人工确认") }
+  if c.buyer_mismatch && !c.remarks.contains("购买方抬头不匹配或缺失") { notes.push("购买方抬头不匹配或缺失，需卡片确认") }
+  if !c.remarks.trim().is_empty() { notes.push(c.remarks.trim()) }
+  let warnings = if notes.is_empty() { "无" } else { wb_core::redact(notes.join("；")).text }
+  let amount = match c.amount_cents { Some(n) => format_cents_amount(n)+" "+c.currency, None => "待人工确认" }
+  let kind = match c.doc_kind {
+    "xml" => "电子发票 XML"
+    "pdf_text" => "PDF 发票"
+    "image_ocr" => "图片识别发票"
+    "receipt_screenshot" => "支付截图/收据"
+    "etc_trans" => "ETC 通行费明细"
+    _ => "待识别票据"
+  }
+  let key = "inv-card-"+id.to_string()+"-"+job.source_sha256.slice(0,8)
+  let req = wb_core::NotifyRequest::{dedup_key:key,channel:"invoice",priority:if c.buyer_mismatch || c.needs_manual_amount { "P1" } else { "P2" },
+    title:"待确认发票归类 #"+id.to_string()+": "+wb_core::path_basename(job.file_path),
+    body_summary:"类型="+kind+" | 发票号="+col_first([c.invoice_number,"无"])+" | 金额="+amount+" | 抬头匹配="+(if c.buyer_mismatch { "不匹配" } else { "一致" }),
+    is_hard_p0:false,dry_run:false}
+  let card = render_invoice_classify_card(job,warnings,ctx.config.channels.invoice)?
+  let result = wb_core::dispatch_card_at(w,ctx.notifier,ctx.store,wb_core::notify_settings_from_config(ctx.config),
+    ctx.assistant_home,req,card,wb_core::notify_time_new(ctx.now_epoch_secs,col_offset(ctx.now_rfc3339)))?
+  let mut mid = match result { wb_core::Sent(s) => s.trim(), _ => "" }
+  if mid.is_empty() {
+    let rows = inv_select(ctx.store,"SELECT open_message_id FROM notifications WHERE dedup_key=?",[IT(key)],1)?
+    if !rows.is_empty() { mid = rows[0][0].trim() }
+  }
+  if !mid.is_empty() {
+    let _ = inv_update(ctx.store,"UPDATE invoice_jobs SET card_message_id=?,status='card_sent',updated_at=? WHERE id=? AND status='classified_pending'",
+      [IT(mid),IT(wb_core::now_rfc3339_local(w)),INum(id)])?
+  }
+  Ok(())
+}
+
+struct InvPreview {
+  sources : Map[String,Bool]
+  invoices : Map[String,Bool]
+  numbers : Array[String]
+  mut count : Int
+  mut manual : Int
+  mut mismatch : Int
+}
+
+fn inv_preview(store : wb_core::Store, preview : InvPreview, sha : String, c : ParsedInvoiceCandidate) -> Result[Bool,wb_core::CoreError] {
+  let source = sha+":"+c.item_index.to_string()
+  let numbered = !c.invoice_number.is_empty() && c.doc_kind != "etc_trans"
+  let invoice = c.invoice_code.length().to_string()+":"+c.invoice_code+c.invoice_number
+  if preview.sources.get(source).is_some() || (numbered && preview.invoices.get(invoice).is_some()) { return Ok(false) }
+  let existing = inv_select(store,"SELECT 1 FROM invoice_jobs WHERE (source_sha256=? AND item_index=?) OR "+
+    "(? != '' AND invoice_code=? AND invoice_number=? AND doc_kind!='etc_trans') LIMIT 1",
+    [IT(sha),INum(c.item_index),IT(if numbered { c.invoice_number } else { "" }),IT(c.invoice_code),IT(c.invoice_number)],1)?
+  if !existing.is_empty() { return Ok(false) }
+  preview.sources.set(source,true)
+  if numbered {
+    preview.invoices.set(invoice,true)
+    if preview.numbers.length() < 10 { preview.numbers.push(c.invoice_number) }
+  }
+  preview.count += 1
+  if c.needs_manual_amount { preview.manual += 1 }
+  if c.buyer_mismatch { preview.mismatch += 1 }
+  Ok(true)
+}
+
+fn inv_process(w : World, ctx : TaskContext, root : String, temp : String) -> Result[TaskOutcome,wb_core::CoreError] {
+  let dry = inv_dry(ctx)
+  let errors : Array[String] = []
+  let out = if dry { task_outcome_dry_run(PipelineInvoice,"") } else { task_outcome_ok(PipelineInvoice,"") }
+  if !dry { inv_recover(w,ctx,errors)? }
+  let archives : Array[(String,String)] = []
+  let items = inv_sources(w,ctx,wb_core::path_join(root,"待分类"),temp,archives,out,errors)?
+  inv_recognize(w,ctx,items,out,errors)?
+  let primaries : Map[String,ParsedInvoiceCandidate] = Map::new()
+  let cards : Array[(Int64,ParsedInvoiceCandidate)] = []
+  let preview = InvPreview::{sources:Map::new(),invoices:Map::new(),numbers:[],count:0,manual:0,mismatch:0}
+  for item in items {
+    if item.ext == "ofd" && primaries.get(item.group).is_some() {
+      out.skipped_count += 1
+      continue
+    }
+    for c in item.candidates {
+      if !item.group.is_empty() {
+        if c.doc_kind == "etc_trans" {
+          if primaries.get(item.group) is Some(main) {
+            c.invoice_code = main.invoice_code
+            c.invoice_number = main.invoice_number
+            c.invoice_date = main.invoice_date
+          }
+        } else if !c.invoice_number.is_empty() && primaries.get(item.group).is_none() {
+          primaries.set(item.group,c)
+        }
+      }
+      if dry {
+        if !inv_preview(ctx.store,preview,item.sha,c)? { out.skipped_count += 1 }
+        continue
+      }
+      match insert_invoice_job_if_new(w,ctx.store,item.sha,item.path,item.msg,item.group,c)? {
+        Some(id) => {
+          out.inserted_count += 1
+          cards.push((id,c))
+        }
+        None => out.skipped_count += 1
+      }
+    }
+  }
+  let scanned = "invoice scanned="+out.fetched_count.to_string()
+  let skipped = " skipped="+out.skipped_count.to_string()
+  if dry {
+    out.summary = "[dry-run] "+scanned+" would_ingest="+preview.count.to_string()+skipped+" manual_amount="+preview.manual.to_string()+
+      " buyer_mismatch="+preview.mismatch.to_string()+" numbers=["+col_first([preview.numbers.join(","),"none"])+"]"
+    return Ok(out)
+  }
+  // A failed DB write above leaves the original ZIP in staging for retry.
+  for pair in archives {
+    let (path,sha) = pair
+    if inv_hash_file(w,path)? != sha {
+      errors.push("archive changed during processing")
+      continue
+    }
+    match move_collision_safe(w,path,wb_core::path_join(root,"非报销归档"),sha) {
+      Ok(_) => wb_core::set_kv(ctx.store,"inv_zip_seen:"+sha,"archived")?
+      Err(e) => inv_error(errors,"archive_move",e)
+    }
+  }
+  for pair in cards { inv_send_card(w,ctx,pair.0,pair.1)? }
+  out.summary = scanned+" inserted="+out.inserted_count.to_string()+skipped
+  if !errors.is_empty() {
+    out.status = "partial"
+    out.error_summary = errors.join("; ")
+  }
+  Ok(out)
+}
+
+pub fn run_pipeline_invoice(w : World, ctx : TaskContext) -> Result[TaskOutcome,wb_core::CoreError] {
+  let cfg = ctx.config.channels.invoice
+  if cfg.root_dir.trim().is_empty() { return Ok(task_outcome_skipped(PipelineInvoice,"invoice.root_dir not configured")) }
+  let path = resolve_path_template(w,cfg.root_dir,ctx.assistant_home)
+  if path.split("/").contains("..") { return Err(wb_core::InvalidInput("unsafe invoice root")) }
+  let root = wb_core::validate_invoice_root_dir(w,path)?
+  if !cfg.ledger_filename.trim().is_empty() { let _ = wb_core::validate_ledger_filename(cfg.ledger_filename)? }
+  if !inv_dry(ctx) {
+    ensure_invoice_folders(w,root)?
+    return inv_process(w,ctx,root,"")
+  }
+  let temp = inv_io(fs::create_temp_dir(w,"/tmp","inv_dry_extract-*"))?
+  let res = inv_process(w,ctx,root,temp)
+  inv_io(fs::remove_all(w,temp))?
+  res
+}

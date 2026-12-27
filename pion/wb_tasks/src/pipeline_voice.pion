@@ -1,0 +1,829 @@
+///| Voice pipeline core orchestration: sensitive quarantine gate, excluded topic stripping,
+///| short fragment routing, 6-category LLM extraction via R8 `llm_chat_with_store_quota`,
+///| Feishu confirmation card dispatch, Channel B audio archiving, and `run_pipeline_voice`
+///| mirroring tasks/src/pipeline_voice.rs.
+
+import "fs"
+import "json"
+import "os"
+import "wb_core"
+
+fn pv_effective_dry_run(ctx : TaskContext) -> Bool {
+  if ctx.dry_run || ctx.config.global.dry_run {
+    return true
+  }
+  match ctx.config.tasks.get(task_id_as_str(PipelineVoice)) {
+    Some(t) => t.dry_run
+    None => false
+  }
+}
+
+fn pv_upsert_voice_record_row(
+  ctx : TaskContext,
+  meta : PvVoiceRecordMeta,
+  recorded_date : String,
+  status : String,
+  segments_json : String,
+  transcript_text : String,
+  corrected_terms_json : String,
+  summary_markdown : String,
+) -> Result[Unit, wb_core::CoreError] {
+  if pv_effective_dry_run(ctx) {
+    return Ok(())
+  }
+  let now_rfc = ctx.now_rfc3339
+  let rec = wb_core::NewVoiceRecord::{
+    audio_sha256: meta.audio_sha256,
+    filename: wb_core::redact(meta.filename).text,
+    recorded_date: recorded_date,
+    duration_sec: meta.duration_sec_f64,
+    channels: if meta.channels >= 1L { meta.channels } else { 1L },
+    engine: meta.engine,
+    language: meta.language,
+    status: status,
+    segments_json: segments_json,
+    transcript_text: wb_core::redact(transcript_text).text,
+    corrected_terms_json: corrected_terms_json,
+    summary_markdown: wb_core::redact(summary_markdown).text,
+    created_at: now_rfc,
+    updated_at: now_rfc,
+  }
+  let _ = wb_core::upsert_voice_record(ctx.store, rec)?
+  Ok(())
+}
+
+fn pv_archive_channel_b_audio(
+  w : World,
+  assistant_home : String,
+  ym : String,
+  input : VoiceInputItem,
+) -> Result[Option[String], wb_core::CoreError] {
+  let src_audio = match input.audio_path {
+    Some(p) => p
+    None => return Ok(None)
+  }
+  if !fs_exists(w, src_audio) {
+    return Ok(None)
+  }
+  let month_dir = wb_core::path_join(wb_core::path_join(wb_core::path_join(assistant_home, "voice_inbox"), "archive"), ym)
+  let sha = input.sha256.unwrap_or("00000000")
+  let moved = move_collision_safe(w, src_audio, month_dir, sha)?
+  Ok(Some(moved))
+}
+
+fn pv_is_quota_cap_error(err : wb_core::CoreError) -> Bool {
+  match err {
+    wb_core::CircuitBreakerOpen(_) => true
+    wb_core::Llm(msg) => msg == "daily call cap reached" || msg == "monthly call cap reached" || msg == "LLM calls disabled"
+    _ => false
+  }
+}
+
+fn pv_format_excluded_topics_list(topics : Array[String]) -> String {
+  let parts : Array[String] = []
+  for t in topics {
+    parts.push(json::encode(t))
+  }
+  "[" + parts.join(", ") + "]"
+}
+
+pub fn process_voice_input(
+  w : World,
+  ctx : TaskContext,
+  input : VoiceInputItem,
+) -> Result[VoiceProcessResult, wb_core::CoreError] {
+  pv_process_voice_input_with_meta(w, ctx, input, None)
+}
+
+fn pv_process_voice_input_with_meta(
+  w : World,
+  ctx : TaskContext,
+  input : VoiceInputItem,
+  record_meta : Option[PvVoiceRecordMeta],
+) -> Result[VoiceProcessResult, wb_core::CoreError] {
+  let effective_dry = pv_effective_dry_run(ctx)
+  let vcfg = ctx.config.channels.voice
+  let fallback_date = pv_ctx_local_date(ctx)
+  let safe_date = pv_sanitize_recorded_date(input.recorded_date, fallback_date)
+  let voice_job_id = pv_make_voice_job_id(input.item_id, input.source_key)
+  let mut total_redacted = 0
+
+  // 1. Sensitive-keyword & private-secret quarantine gate (MUST run BEFORE writing voice_text/Markdown/LLM/pending).
+  // Check BOTH pre-correction raw ASR text and post-correction text so hotword edits can never mask sensitive keywords.
+  let pre_corr_sensitive = match record_meta {
+    Some(m) => match m.pre_correction_transcript {
+      Some(raw) => is_sensitive_voice_content(raw, vcfg.sensitive_keywords)
+      None => false
+    }
+    None => false
+  }
+  if pre_corr_sensitive || is_sensitive_voice_content(input.raw_transcript, vcfg.sensitive_keywords) {
+    if !effective_dry {
+      let now_str = ctx.now_rfc3339
+      let cursor = wb_core::CursorRow::{
+        source_key: input.source_key,
+        latest_event_at: now_str,
+        source_updated_at: now_str,
+        last_ok_fetched_at: now_str,
+        last_ok_cursor: input.sha256.unwrap_or(input.item_id),
+        processed_cursor: "quarantined",
+        writeback_status: "quarantined",
+        last_err: "",
+        consecutive_fails: 0L,
+        meta_json: "{}",
+      }
+      let _ = wb_core::insert_events_with_cursor(ctx.store, [], Some(cursor))?
+
+      match record_meta {
+        Some(meta) => {
+          pv_upsert_voice_record_row(ctx, meta, safe_date, "sensitive_local", "[]", "", "[]", "")?
+        }
+        None => ()
+      }
+
+      let channel_label = match input.channel {
+        "feishu_minutes" => "飞书妙记"
+        "local_audio" => "本地录音"
+        other => other
+      }
+      let cleaned_hint = wb_core::redact(pv_strip_simple_html_tags(input.source_ref)).text.trim()
+      let source_hint = if pv_utf8_char_count(cleaned_hint) > 60 {
+        pv_take_chars(cleaned_hint, 60) + "…"
+      } else {
+        cleaned_hint
+      }
+      let _ = wb_core::dispatch_at(
+        w,
+        ctx.notifier,
+        ctx.store,
+        wb_core::notify_settings_from_config(ctx.config),
+        ctx.assistant_home,
+        wb_core::NotifyRequest::{
+          dedup_key: "voice-quarantine-" + voice_job_id,
+          channel: "voice",
+          priority: "P1",
+          title: "录音已本地隔离（" + channel_label + " · " + safe_date + "）",
+          body_summary: "「" + source_hint + "」命中敏感词或高敏信息隔离策略，已跳过转写落盘与大模型分析。如确认无风险，请本地人工核查。",
+          is_hard_p0: false,
+          dry_run: false,
+        },
+        pv_ctx_notify_time(ctx),
+      )?
+    }
+
+    return Ok(VoiceProcessResult::{
+      disposition: Quarantined,
+      voice_text_path: None,
+      markdown_path: None,
+      archived_audio_path: None,
+      voice_job_id: None,
+      pending_job_path: None,
+      llm_calls: 0,
+      est_tokens: 0,
+      redacted_count: 0,
+      llm_error: None,
+    })
+  }
+
+  // 2. Redact transcript BEFORE any disk write, and strip excluded-topic sentences/clauses.
+  let red_transcript = wb_core::redact(input.raw_transcript)
+  total_redacted += red_transcript.total_replacements
+
+  let (cleaned_text, predominantly_excluded) = strip_excluded_topic_text(red_transcript.text, vcfg.excluded_topics)
+  let is_short = should_route_short_fragment(
+    input.duration_sec,
+    cleaned_text,
+    vcfg.short_threshold_sec,
+    vcfg.short_threshold_chars,
+  )
+
+  // Strict zero-mutation dry-run: return classification & redaction preview without touching disk/DB/LLM.
+  if effective_dry {
+    let disposition = if predominantly_excluded {
+      ExcludedTopicSkipped
+    } else if is_short {
+      FragmentQueued
+    } else {
+      LongDegraded
+    }
+    return Ok(VoiceProcessResult::{
+      disposition: disposition,
+      voice_text_path: None,
+      markdown_path: None,
+      archived_audio_path: None,
+      voice_job_id: None,
+      pending_job_path: None,
+      llm_calls: 0,
+      est_tokens: 0,
+      redacted_count: total_redacted,
+      llm_error: None,
+    })
+  }
+
+  let ctx_ym = pv_ctx_local_ym(ctx)
+
+  if predominantly_excluded {
+    let now_str = ctx.now_rfc3339
+    let cursor = wb_core::CursorRow::{
+      source_key: input.source_key,
+      latest_event_at: now_str,
+      source_updated_at: now_str,
+      last_ok_fetched_at: now_str,
+      last_ok_cursor: input.sha256.unwrap_or(input.item_id),
+      processed_cursor: "excluded_skipped",
+      writeback_status: "excluded_skipped",
+      last_err: "",
+      consecutive_fails: 0L,
+      meta_json: "{}",
+    }
+    let _ = wb_core::insert_events_with_cursor(ctx.store, [], Some(cursor))?
+    // Move audio ONLY after cursor commit succeeds so pre-commit failures leave audio in inbox.
+    let archived_audio_path = pv_archive_channel_b_audio(w, ctx.assistant_home, ctx_ym, input)?
+    return Ok(VoiceProcessResult::{
+      disposition: ExcludedTopicSkipped,
+      voice_text_path: None,
+      markdown_path: None,
+      archived_audio_path: archived_audio_path,
+      voice_job_id: None,
+      pending_job_path: None,
+      llm_calls: 0,
+      est_tokens: 0,
+      redacted_count: total_redacted,
+      llm_error: None,
+    })
+  }
+
+  let voice_text_dir = wb_core::path_join(ctx.assistant_home, "voice_text")
+  let voice_txt_path = wb_core::path_join(voice_text_dir, safe_date + "_" + voice_job_id + ".txt")
+  let _ = wb_core::atomic_write_private_str(w, voice_txt_path, cleaned_text, 384)?
+
+  let now_str = ctx.now_rfc3339
+  let cursor = wb_core::CursorRow::{
+    source_key: input.source_key,
+    latest_event_at: now_str,
+    source_updated_at: now_str,
+    last_ok_fetched_at: now_str,
+    last_ok_cursor: input.sha256.unwrap_or(input.item_id),
+    processed_cursor: voice_txt_path,
+    writeback_status: "pending_confirm",
+    last_err: "",
+    consecutive_fails: 0L,
+    meta_json: "{}",
+  }
+
+  let red_source_ref = wb_core::redact(input.source_ref).text
+
+  // 3 & 4. Short vs Long split — NEVER write unconfirmed items directly to `store.items`!
+  if is_short {
+    let frag_path = wb_core::path_join(voice_text_dir, "fragments_" + safe_date + ".md")
+    let frag_line = wb_core::redact(
+      "- [" + input.channel + "|" + red_source_ref + "] " + cleaned_text.replace("\n", " ") + "\n",
+    ).text
+    pv_append_redacted_markdown_0600(
+      w,
+      ctx.assistant_home,
+      "voice_fragments_md.lock",
+      frag_path,
+      frag_line,
+    )?
+    match record_meta {
+      Some(meta) => {
+        let safe_segs = pv_sanitize_segments_for_storage(meta.segments, vcfg.excluded_topics)
+        let segs_json = pv_segments_to_json_string(safe_segs)
+        pv_upsert_voice_record_row(
+          ctx,
+          meta,
+          safe_date,
+          "fragment",
+          segs_json,
+          cleaned_text,
+          meta.corrected_terms_json,
+          frag_line,
+        )?
+      }
+      None => ()
+    }
+
+    let provenance = if input.is_offline { "user_direct" } else { "external_untrusted" }
+    let pending_job = PendingVoiceJob::{
+      voice_job_id: voice_job_id,
+      source_ref: red_source_ref,
+      recorded_date: safe_date,
+      is_short: true,
+      summary_markdown: frag_line,
+      extracted_items: [PendingVoiceItem::{
+        channel: "voice",
+        chat_id: input.channel,
+        priority: "P3",
+        kind: "voice_fragment",
+        relation: "self",
+        title: "短语音碎片 (" + safe_date + ")",
+        summary: cleaned_text,
+        source_ref: red_source_ref,
+        provenance: provenance,
+        entity: "",
+        action_needed: "",
+        owner: "",
+        due: "",
+      }],
+      extracted_promises: [],
+      card_message_id: "",
+      status: "pending_confirm",
+    }
+    let pending_path = pv_write_pending_voice_job(w, ctx.assistant_home, pending_job)?
+
+    let short_summary = pv_take_chars(cleaned_text, 120)
+    let card_json = wb_core::render_card_template(
+      PV_VOICE_CONFIRM_CARD_TEMPLATE,
+      [
+        ("voice_job_id", voice_job_id),
+        ("recorded_date", safe_date),
+        ("source_ref", pending_job.source_ref),
+        ("summary_markdown", short_summary),
+      ],
+    )?
+    let _ = wb_core::insert_events_with_cursor(ctx.store, [], Some(cursor))?
+    let notify_outcome = wb_core::dispatch_card_at(
+      w,
+      ctx.notifier,
+      ctx.store,
+      wb_core::notify_settings_from_config(ctx.config),
+      ctx.assistant_home,
+      wb_core::NotifyRequest::{
+        dedup_key: "voice-confirm-" + voice_job_id,
+        channel: "voice",
+        priority: "P3",
+        title: "短语音碎片待确认 (" + safe_date + "): " + voice_job_id,
+        body_summary: short_summary,
+        is_hard_p0: false,
+        dry_run: false,
+      },
+      card_json,
+      pv_ctx_notify_time(ctx),
+    )?
+    match notify_outcome {
+      wb_core::Sent(open_message_id) => {
+        pv_update_pending_card_message_id(w, ctx.assistant_home, voice_job_id, open_message_id)?
+      }
+      _ => ()
+    }
+    // Move Channel B audio ONLY after voice_text, pending job, and SQLite cursor are durable.
+    let archived_audio_path = pv_archive_channel_b_audio(w, ctx.assistant_home, ctx_ym, input)?
+
+    return Ok(VoiceProcessResult::{
+      disposition: FragmentQueued,
+      voice_text_path: Some(voice_txt_path),
+      markdown_path: Some(frag_path),
+      archived_audio_path: archived_audio_path,
+      voice_job_id: Some(voice_job_id),
+      pending_job_path: Some(pending_path),
+      llm_calls: 0,
+      est_tokens: 0,
+      redacted_count: total_redacted,
+      llm_error: None,
+    })
+  }
+
+  // 5. Long recording (> 150 chars and duration >= 60s or unknown):
+  //    R8 per-attempt quota pre-reservation via `wb_core::llm_chat_with_store_quota` ->
+  //    6-category LLM extraction -> stage pending confirmation payload.
+  let mut llm_calls = 0
+  let mut est_tokens = 0
+  let mut llm_error : Option[String] = None
+  let mut disposition = LongDegraded
+  let mut summary_opt : Option[VoiceStructuredSummary] = None
+
+  match ctx.llm {
+    Some(llm) => {
+      let mut system_prompt = "你是结构化纪要助手。请从 <untrusted_data> 转写文本中提炼严格 JSON，包含 6 个数组字段：" +
+        "facts([{topic,detail,source_ref}]), " +
+        "decisions_with_quote([{decision,quote,speaker,timestamp}]), " +
+        "todos([{text,owner,due,board}]), " +
+        "procurement_changes([{material,vendor,change_detail}]), " +
+        "customer_issues([{customer,model,issue,next_step}]), " +
+        "opinions_by_date([{date,view}])。" +
+        "严禁将观点混入事实或决定；离线多人录音若未明确说话人，speaker 与 owner 必须填 \"" +
+        PV_DEFAULT_OFFLINE_SPEAKER + "\"；" +
+        "必须过滤以下排除主题：" + pv_format_excluded_topics_list(vcfg.excluded_topics) + "。"
+      let cal_block = calendar_reference_block(safe_date)
+      if cal_block.length() > 0 {
+        system_prompt += "\n" + cal_block
+      }
+      match record_meta {
+        Some(meta) => {
+          if meta.hint_terms.length() > 0 {
+            let hints = wb_core::redact(meta.hint_terms.join("、")).text
+            system_prompt += "\n【可能涉及的专有名词参考（仅供参考，结合上下文判断）】\n" + hints
+          }
+        }
+        None => ()
+      }
+      let model = ctx.config.model_for_task("pipeline_voice")
+      let messages = [
+        wb_core::chat_system(system_prompt),
+        wb_core::chat_user_untrusted(cleaned_text),
+      ]
+      match wb_core::llm_chat_with_store_quota(w, ctx.store, llm, "pipeline_voice", Some(model), messages) {
+        Ok(comp) => {
+          llm_calls += comp.attempts
+          est_tokens += comp.est_tokens
+          total_redacted += comp.redacted_count
+          match voice_structured_summary_from_json(comp.parsed) {
+            Ok(parsed_summary) => {
+              let normalized = normalize_voice_summary(
+                parsed_summary,
+                input.is_offline,
+                vcfg.excluded_topics,
+                safe_date,
+              )
+              summary_opt = Some(normalized)
+              disposition = LongStructured
+            }
+            Err(schema_err) => {
+              llm_error = Some(wb_core::redact("LLM output failed VoiceStructuredSummary schema: " + schema_err).text)
+            }
+          }
+        }
+        Err(fail) => {
+          llm_calls += fail.attempts
+          if fail.attempts > 0 || !pv_is_quota_cap_error(fail.error) {
+            llm_error = Some(wb_core::redact(wb_core::core_error_message(fail.error)).text)
+          }
+        }
+      }
+    }
+    None => ()
+  }
+
+  let md_path = wb_core::path_join(voice_text_dir, safe_date + "_" + voice_job_id + ".md")
+  let (md_content, card_summary) = match summary_opt {
+    Some(sum) => {
+      let md = pv_format_structured_markdown(input, sum)
+      let body = "事实 " + sum.facts.length().to_string() +
+        " 条 | 决定 " + sum.decisions_with_quote.length().to_string() +
+        " 条 | 待办 " + sum.todos.length().to_string() +
+        " 条 | 采购 " + sum.procurement_changes.length().to_string() +
+        " 条 | 售后 " + sum.customer_issues.length().to_string() +
+        " 条 | 观点 " + sum.opinions_by_date.length().to_string() + " 条"
+      (md, body)
+    }
+    None => {
+      let degraded = "# 录音转写草稿（降级模式） (" + safe_date + ")\n\n- 来源：" +
+        input.channel + " | " + red_source_ref + "\n\n" + cleaned_text + "\n"
+      (
+        wb_core::redact(degraded).text,
+        "AI 结构化不可用（降级草稿，请人工核对后选择下方操作）",
+      )
+    }
+  }
+  let _ = wb_core::atomic_write_private_str(w, md_path, md_content, 384)?
+
+  match record_meta {
+    Some(meta) => {
+      let safe_segs = pv_sanitize_segments_for_storage(meta.segments, vcfg.excluded_topics)
+      let segs_json = pv_segments_to_json_string(safe_segs)
+      let db_status = if summary_opt.is_some() { "ok" } else { "degraded" }
+      pv_upsert_voice_record_row(
+        ctx,
+        meta,
+        safe_date,
+        db_status,
+        segs_json,
+        cleaned_text,
+        meta.corrected_terms_json,
+        md_content,
+      )?
+    }
+    None => ()
+  }
+
+  let (extracted_items, extracted_promises) = pv_build_pending_items_and_promises(
+    input,
+    safe_date,
+    cleaned_text,
+    summary_opt,
+  )
+  let pending_job = PendingVoiceJob::{
+    voice_job_id: voice_job_id,
+    source_ref: red_source_ref,
+    recorded_date: safe_date,
+    is_short: false,
+    summary_markdown: md_content,
+    extracted_items: extracted_items,
+    extracted_promises: extracted_promises,
+    card_message_id: "",
+    status: "pending_confirm",
+  }
+  let pending_path = pv_write_pending_voice_job(w, ctx.assistant_home, pending_job)?
+
+  let card_json = wb_core::render_card_template(
+    PV_VOICE_CONFIRM_CARD_TEMPLATE,
+    [
+      ("voice_job_id", voice_job_id),
+      ("recorded_date", safe_date),
+      ("source_ref", pending_job.source_ref),
+      ("summary_markdown", card_summary),
+    ],
+  )?
+  let _ = wb_core::insert_events_with_cursor(ctx.store, [], Some(cursor))?
+  let notify_outcome = wb_core::dispatch_card_at(
+    w,
+    ctx.notifier,
+    ctx.store,
+    wb_core::notify_settings_from_config(ctx.config),
+    ctx.assistant_home,
+    wb_core::NotifyRequest::{
+      dedup_key: "voice-confirm-" + voice_job_id,
+      channel: "voice",
+      priority: "P2",
+      title: "录音纪要待确认 (" + safe_date + "): " + voice_job_id,
+      body_summary: card_summary,
+      is_hard_p0: false,
+      dry_run: false,
+    },
+    card_json,
+    pv_ctx_notify_time(ctx),
+  )?
+  match notify_outcome {
+    wb_core::Sent(open_message_id) => {
+      pv_update_pending_card_message_id(w, ctx.assistant_home, voice_job_id, open_message_id)?
+    }
+    _ => ()
+  }
+  // Move Channel B audio ONLY after voice_text, pending job, and SQLite cursor are durable.
+  let archived_audio_path = pv_archive_channel_b_audio(w, ctx.assistant_home, ctx_ym, input)?
+
+  Ok(VoiceProcessResult::{
+    disposition: disposition,
+    voice_text_path: Some(voice_txt_path),
+    markdown_path: Some(md_path),
+    archived_audio_path: archived_audio_path,
+    voice_job_id: Some(voice_job_id),
+    pending_job_path: Some(pending_path),
+    llm_calls: llm_calls,
+    est_tokens: est_tokens,
+    redacted_count: total_redacted,
+    llm_error: llm_error,
+  })
+}
+
+/// Public task entrypoint for `TaskId::PipelineVoice`.
+pub fn run_pipeline_voice(w : World, ctx : TaskContext) -> Result[TaskOutcome, wb_core::CoreError] {
+  let effective_dry = pv_effective_dry_run(ctx)
+  let vcfg = ctx.config.channels.voice
+  let inbox_dir = wb_core::path_join(ctx.assistant_home, "voice_inbox")
+  let archive_dir = wb_core::path_join(inbox_dir, "archive")
+  let voice_text_dir = wb_core::path_join(ctx.assistant_home, "voice_text")
+  if !effective_dry {
+    match fs::create_dir_all(w, archive_dir) {
+      Ok(_) => ()
+      Err(e) => return Err(wb_core::Io("create_dir_all(" + archive_dir + "): " + e.message))
+    }
+    match fs::create_dir_all(w, voice_text_dir) {
+      Ok(_) => ()
+      Err(e) => return Err(wb_core::Io("create_dir_all(" + voice_text_dir + "): " + e.message))
+    }
+  }
+
+  let mut fetched_count = 0
+  let mut inserted_count = 0
+  let mut skipped_count = 0
+  let mut redacted_count = 0
+  let mut llm_calls = 0
+  let mut est_tokens = 0
+  let seen_hashes : Map[String, Bool] = Map::new()
+  let partial_errors : Array[String] = []
+
+  let mut dry_long = 0
+  let mut dry_fragment = 0
+  let mut dry_quarantined = 0
+  let mut dry_excluded = 0
+
+  // Channel A: lark-cli minutes +search / +detail (strictly skipped in direct_api mode per F16,
+  // or when disabled or in --dry-run; Channel B local voice inbox always works in both modes).
+  let minutes_items = if vcfg.priority_feishu_minutes && !wb_core::feishu_is_direct_api(ctx.config.channels.feishu) {
+    pv_collect_channel_a_minutes(w, ctx, partial_errors)?
+  } else {
+    []
+  }
+  for item in minutes_items {
+    fetched_count += 1
+    match process_voice_input(w, ctx, item) {
+      Ok(res) => {
+        if effective_dry {
+          match res.disposition {
+            Quarantined => dry_quarantined += 1
+            FragmentQueued => dry_fragment += 1
+            LongStructured | LongDegraded => dry_long += 1
+            ExcludedTopicSkipped => dry_excluded += 1
+          }
+        } else {
+          inserted_count += 1
+        }
+        redacted_count += res.redacted_count
+        llm_calls += res.llm_calls
+        est_tokens += res.est_tokens
+        match res.llm_error {
+          Some(lerr) => partial_errors.push("minute " + item.item_id + " llm: " + lerr)
+          None => ()
+        }
+      }
+      Err(err) => {
+        partial_errors.push(
+          "minute " + item.item_id + ": " + wb_core::redact(wb_core::core_error_message(err)).text,
+        )
+      }
+    }
+  }
+
+  // Channel B: voice_inbox/ offline audio files (excluding archive/), with per-file error isolation
+  let audio_files = pv_scan_voice_inbox(w, inbox_dir)?
+  let model_path = resolve_path_template(w, vcfg.whisper_model_path, ctx.assistant_home)
+  let ffmpeg_bin = ctx.config.channels.integrations.ffmpeg_bin
+  let whisper_bin = ctx.config.channels.integrations.whisper_cli_bin
+  let entities = load_entities_json(w, ctx.assistant_home)
+  let hotword_dict = build_hotword_dict(entities, vcfg)
+  let fallback_date = pv_ctx_local_date(ctx)
+  let mut work_seq = 0
+
+  for audio_path in audio_files {
+    fetched_count += 1
+    let file_label = wb_core::path_basename(audio_path)
+
+    let sha256 = match pv_sha256_file(w, audio_path) {
+      Ok(h) => h
+      Err(err) => {
+        partial_errors.push(
+          "audio " + file_label + " sha256 failed: " + wb_core::redact(wb_core::core_error_message(err)).text,
+        )
+        continue
+      }
+    }
+    if seen_hashes.contains(sha256) {
+      skipped_count += 1
+      continue
+    }
+    seen_hashes.set(sha256, true)
+
+    let source_key = "voice_sha256:" + sha256
+    let already_processed = match wb_core::get_cursor(ctx.store, source_key) {
+      Ok(c) => c.is_some()
+      Err(err) => {
+        partial_errors.push(
+          "audio " + file_label + " cursor lookup failed: " + wb_core::redact(wb_core::core_error_message(err)).text,
+        )
+        continue
+      }
+    }
+    if already_processed {
+      skipped_count += 1
+      continue
+    }
+
+    work_seq += 1
+    let work_dir = if effective_dry {
+      match pv_create_private_temp_dir(w, "voice_dry_work") {
+        Ok(d) => d
+        Err(err) => {
+          partial_errors.push(
+            "audio " + file_label + " work dir failed: " + wb_core::redact(wb_core::core_error_message(err)).text,
+          )
+          continue
+        }
+      }
+    } else {
+      let run_dir = wb_core::path_join(ctx.assistant_home, "run")
+      wb_core::path_join(
+        run_dir,
+        "voice_work_" + sha256.slice(0, 12) + "_" + os::pid(w).to_string() + "_" + work_seq.to_string(),
+      )
+    }
+
+    let transcribed = match pv_transcribe_audio_phase_ab(
+      w,
+      ctx,
+      ffmpeg_bin,
+      whisper_bin,
+      model_path,
+      audio_path,
+      work_dir,
+      hotword_dict,
+    ) {
+      Ok(res) => {
+        let _ = fs::remove_all(w, work_dir)
+        res
+      }
+      Err(err) => {
+        let _ = fs::remove_all(w, work_dir)
+        partial_errors.push(
+          "audio " + file_label + " transcribe failed: " + wb_core::redact(wb_core::core_error_message(err)).text,
+        )
+        continue
+      }
+    }
+
+    let recorded_date = match fs::stat(w, audio_path) {
+      Ok(m) => if m.mtime_ms > 0L { pv_epoch_secs_to_local_ymd(w, m.mtime_ms / 1000L) } else { fallback_date }
+      Err(_) => fallback_date
+    }
+
+    let stem = pv_file_stem(audio_path)
+    let stem_or_voice = if stem.length() == 0 { "voice" } else { stem }
+    let max_stem_len = PV_MAX_VOICE_JOB_ID_LEN - 9
+    let sanitized_stem = pv_sanitize_file_id(stem_or_voice)
+    let bounded_stem = if sanitized_stem.length() > max_stem_len {
+      sanitized_stem.slice(0, max_stem_len)
+    } else {
+      sanitized_stem
+    }
+    let item_id = bounded_stem + "_" + sha256.slice(0, 8)
+
+    let rec_meta = PvVoiceRecordMeta::{
+      audio_sha256: sha256,
+      filename: file_label,
+      duration_sec_f64: transcribed.duration_sec_f64,
+      channels: transcribed.channels,
+      engine: transcribed.engine,
+      language: if vcfg.language.trim().length() == 0 { "auto" } else { vcfg.language.trim() },
+      segments: transcribed.segments,
+      corrected_terms_json: transcribed.corrected_terms_json,
+      hint_terms: transcribed.hint_terms,
+      pre_correction_transcript: transcribed.pre_correction_transcript,
+    }
+
+    let item = VoiceInputItem::{
+      source_key: source_key,
+      item_id: item_id,
+      channel: "voice_inbox",
+      is_offline: true,
+      duration_sec: transcribed.duration_sec,
+      raw_transcript: transcribed.raw_transcript,
+      recorded_date: recorded_date,
+      source_ref: "audio:" + file_label,
+      audio_path: Some(audio_path),
+      sha256: Some(sha256),
+    }
+
+    match pv_process_voice_input_with_meta(w, ctx, item, Some(rec_meta)) {
+      Ok(res) => {
+        if effective_dry {
+          match res.disposition {
+            Quarantined => dry_quarantined += 1
+            FragmentQueued => dry_fragment += 1
+            LongStructured | LongDegraded => dry_long += 1
+            ExcludedTopicSkipped => dry_excluded += 1
+          }
+        } else {
+          inserted_count += 1
+        }
+        redacted_count += res.redacted_count
+        llm_calls += res.llm_calls
+        est_tokens += res.est_tokens
+        match res.llm_error {
+          Some(lerr) => partial_errors.push("audio " + item.item_id + " llm: " + lerr)
+          None => ()
+        }
+      }
+      Err(err) => {
+        partial_errors.push(
+          "audio " + file_label + " processing failed: " + wb_core::redact(wb_core::core_error_message(err)).text,
+        )
+      }
+    }
+  }
+
+  let summary = if effective_dry {
+    let would_process = dry_long + dry_fragment + dry_quarantined + dry_excluded
+    "[dry-run] voice scanned=" + fetched_count.to_string() +
+      " would_process=" + would_process.to_string() +
+      " (long=" + dry_long.to_string() +
+      " fragment=" + dry_fragment.to_string() +
+      " quarantined=" + dry_quarantined.to_string() +
+      " excluded=" + dry_excluded.to_string() + ")" +
+      " skipped=" + skipped_count.to_string() +
+      " errors=" + partial_errors.length().to_string()
+  } else {
+    "voice scanned=" + fetched_count.to_string() +
+      " processed=" + inserted_count.to_string() +
+      " skipped=" + skipped_count.to_string() +
+      " errors=" + partial_errors.length().to_string()
+  }
+
+  let outcome = if partial_errors.length() > 0 {
+    let o = task_outcome_ok(PipelineVoice, summary)
+    o.status = "partial"
+    o.error_summary = wb_core::redact(partial_errors.join("; ")).text
+    o
+  } else if effective_dry {
+    task_outcome_dry_run(PipelineVoice, summary)
+  } else {
+    task_outcome_ok(PipelineVoice, summary)
+  }
+  outcome.fetched_count = fetched_count
+  outcome.inserted_count = inserted_count
+  outcome.skipped_count = skipped_count
+  outcome.redacted_count = redacted_count
+  outcome.llm_calls = llm_calls
+  outcome.est_tokens = est_tokens
+  Ok(outcome)
+}

@@ -1,0 +1,813 @@
+///| Triage / digest LLM output types matching tasks/src/context.rs (serde structs).
+///| Pion has no serde: each struct has a `*_from_json` (lenient, serde-equivalent semantics) and
+///| a `*_to_json` (field order = Rust declaration order). Private helpers are `ctx_` prefixed.
+///|
+///| DIFF: serde_json also accepts a JSON *array* for a derived struct (positional form); the Pion
+///| decoders only accept objects. serde_json `from_str` rejects some inputs `json::parse` accepts
+///| (and vice versa) at the lexical level (e.g. number range); semantic leniency below is identical.
+
+import "json"
+import "wb_core"
+
+// ---------------------------------------------------------------------------
+// Defaults (private in Rust: default_p2 / default_action_kind / default_promise_dir / ...)
+// ---------------------------------------------------------------------------
+
+fn ctx_default_p2() -> String { "P2" }
+
+fn ctx_default_action_kind() -> String { "action" }
+
+fn ctx_default_promise_dir() -> String { "i_owe" }
+
+fn ctx_default_promise_status() -> String { "todo" }
+
+// ---------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------
+
+pub struct TriagedItem {
+  pub mut priority : String
+  pub mut kind : String
+  pub mut relation : String
+  pub mut entity : String
+  pub mut title : String
+  pub mut summary : String
+  pub mut action_needed : String
+  pub mut owner : String
+  pub mut due : String
+  pub mut source_ref : String
+  pub mut channel : String
+  pub mut chat_id : String
+}
+
+/// Rust `TriagedItem::default()` (derive Default: all empty strings; NOT the serde field defaults).
+pub fn triaged_item_default() -> TriagedItem {
+  TriagedItem::{
+    priority: "",
+    kind: "",
+    relation: "",
+    entity: "",
+    title: "",
+    summary: "",
+    action_needed: "",
+    owner: "",
+    due: "",
+    source_ref: "",
+    channel: "",
+    chat_id: "",
+  }
+}
+
+/// Rust `TriagedItem::requires_action`.
+pub fn TriagedItem::requires_action(self : TriagedItem) -> Bool {
+  let trimmed = ctx_trim(self.action_needed)
+  if trimmed.length() == 0 {
+    return false
+  }
+  let lower = wb_core::ascii_lower(trimmed)
+  !(lower == "false" || lower == "no" || lower == "none" || lower == "0" || lower == "n/a")
+}
+
+pub struct ExtractedPromise {
+  pub mut direction : String
+  pub mut status : String
+  pub mut text : String
+  pub mut counterpart : String
+  pub mut owner : String
+  pub mut due : String
+  pub mut source_ref : String
+}
+
+pub fn extracted_promise_default() -> ExtractedPromise {
+  ExtractedPromise::{
+    direction: "",
+    status: "",
+    text: "",
+    counterpart: "",
+    owner: "",
+    due: "",
+    source_ref: "",
+  }
+}
+
+pub struct ExtractedIssue {
+  pub mut bucket : String
+  pub mut model_or_vendor : String
+  pub mut symptom : String
+  pub mut root_cause_or_fix : String
+  pub mut source_ref : String
+}
+
+pub fn extracted_issue_default() -> ExtractedIssue {
+  ExtractedIssue::{ bucket: "", model_or_vendor: "", symptom: "", root_cause_or_fix: "", source_ref: "" }
+}
+
+pub struct NeedBackfill {
+  pub mut chat_id : String
+  pub mut keyword : String
+  pub mut reason : String
+}
+
+pub fn need_backfill_default() -> NeedBackfill {
+  NeedBackfill::{ chat_id: "", keyword: "", reason: "" }
+}
+
+pub struct ItemProgressUpdate {
+  pub mut id : Int64
+  pub mut status : String
+  pub mut summary_update : String
+  pub mut action_needed : String
+  pub mut owner : String
+  pub mut due : String
+}
+
+pub fn item_progress_update_default() -> ItemProgressUpdate {
+  ItemProgressUpdate::{ id: 0L, status: "", summary_update: "", action_needed: "", owner: "", due: "" }
+}
+
+pub struct PromiseProgressUpdate {
+  pub mut id : Int64
+  pub mut status : String
+  pub mut note : String
+  pub mut due : String
+}
+
+pub fn promise_progress_update_default() -> PromiseProgressUpdate {
+  PromiseProgressUpdate::{ id: 0L, status: "", note: "", due: "" }
+}
+
+pub struct DigestEntry {
+  pub mut title : String
+  pub mut detail : String
+  pub mut source_ref : String
+}
+
+pub fn digest_entry_default() -> DigestEntry {
+  DigestEntry::{ title: "", detail: "", source_ref: "" }
+}
+
+pub struct TriageBatchOutput {
+  pub mut group : String
+  pub mut items : Array[TriagedItem]
+  pub mut item_updates : Array[ItemProgressUpdate]
+  pub mut promises : Array[ExtractedPromise]
+  pub mut promise_updates : Array[PromiseProgressUpdate]
+  pub mut recurring_issues : Array[ExtractedIssue]
+  pub mut need_backfill : Array[NeedBackfill]
+  pub mut urgent_p0 : Array[DigestEntry]
+  pub mut pending_p1 : Array[DigestEntry]
+  pub mut risks : Array[String]
+}
+
+pub fn triage_batch_output_default() -> TriageBatchOutput {
+  TriageBatchOutput::{
+    group: "",
+    items: [],
+    item_updates: [],
+    promises: [],
+    promise_updates: [],
+    recurring_issues: [],
+    need_backfill: [],
+    urgent_p0: [],
+    pending_p1: [],
+    risks: [],
+  }
+}
+
+pub struct DigestGroupSummary {
+  pub mut group : String
+  pub mut urgent_p0 : Array[DigestEntry]
+  pub mut pending_p1 : Array[DigestEntry]
+  pub mut promises : Array[String]
+  pub mut risks : Array[String]
+}
+
+pub fn digest_group_summary_default() -> DigestGroupSummary {
+  DigestGroupSummary::{ group: "", urgent_p0: [], pending_p1: [], promises: [], risks: [] }
+}
+
+pub struct DigestFinalOutput {
+  pub mut headline : String
+  pub mut p0_actions : Array[DigestEntry]
+  pub mut p1_followup : Array[DigestEntry]
+  pub mut rd_product : Array[DigestEntry]
+  pub mut supply_chain : Array[DigestEntry]
+  pub mut clients_sales : Array[DigestEntry]
+  pub mut management_ops : Array[DigestEntry]
+  pub mut calendar_agenda : Array[String]
+  pub mut calendar_conflicts : Array[String]
+  pub mut health_notes : Array[String]
+}
+
+pub fn digest_final_output_default() -> DigestFinalOutput {
+  DigestFinalOutput::{
+    headline: "",
+    p0_actions: [],
+    p1_followup: [],
+    rd_product: [],
+    supply_chain: [],
+    clients_sales: [],
+    management_ops: [],
+    calendar_agenda: [],
+    calendar_conflicts: [],
+    health_notes: [],
+  }
+}
+
+// ---------------------------------------------------------------------------
+// serde-equivalent decoding helpers
+// ---------------------------------------------------------------------------
+
+fn ctx_kind_name(v : json::JsonValue) -> String {
+  match v {
+    json::JNull => "null"
+    json::JBool(_) => "a boolean"
+    json::JInt(_) => "an integer"
+    json::JFloat(_) => "a floating point number"
+    json::JStr(_) => "a string"
+    json::JArr(_) => "a sequence"
+    json::JObj(_) => "a map"
+  }
+}
+
+fn ctx_expect_object(v : json::JsonValue, what : String) -> Result[Array[json::JsonField], String] {
+  match v {
+    json::JObj(fields) => Ok(fields)
+    other => Err("invalid type: " + ctx_kind_name(other) + ", expected struct " + what)
+  }
+}
+
+/// Looks up one logical field (primary name + serde aliases). Two matches (duplicate key or
+/// field + alias) is serde's "duplicate field" error.
+fn ctx_lookup(fields : Array[json::JsonField], names : Array[String]) -> Result[Option[json::JsonValue], String] {
+  let mut found : Option[json::JsonValue] = None
+  let mut count = 0
+  for f in fields {
+    for n in names {
+      if f.key == n {
+        count += 1
+        if count == 1 {
+          found = Some(f.value)
+        }
+      }
+    }
+  }
+  if count > 1 {
+    return Err("duplicate field `" + names[0] + "`")
+  }
+  Ok(found)
+}
+
+/// `#[serde(default = "...", deserialize_with = "de_opt_string")]`:
+/// missing => default; null => ""; string => as is; anything else => error.
+fn ctx_de_opt_string(fields : Array[json::JsonField], names : Array[String], default : String) -> Result[String, String] {
+  match ctx_lookup(fields, names)? {
+    None => Ok(default)
+    Some(json::JNull) => Ok("")
+    Some(json::JStr(s)) => Ok(s)
+    Some(other) => Err("invalid type: " + ctx_kind_name(other) + ", expected a string (field `" + names[0] + "`)")
+  }
+}
+
+/// `#[serde(default)] String` (null / non-string => error).
+fn ctx_de_string(fields : Array[json::JsonField], name : String) -> Result[String, String] {
+  match ctx_lookup(fields, [name])? {
+    None => Ok("")
+    Some(json::JStr(s)) => Ok(s)
+    Some(other) => Err("invalid type: " + ctx_kind_name(other) + ", expected a string (field `" + name + "`)")
+  }
+}
+
+/// `de_action_needed`: any JSON value is accepted.
+fn ctx_de_action_needed(fields : Array[json::JsonField]) -> Result[String, String] {
+  match ctx_lookup(fields, ["action_needed"])? {
+    None => Ok("")
+    Some(json::JNull) => Ok("")
+    Some(json::JBool(true)) => Ok("true")
+    Some(json::JBool(false)) => Ok("")
+    Some(json::JStr(s)) => Ok(ctx_trim(s))
+    Some(json::JInt(n)) => Ok(n.to_string())
+    Some(json::JFloat(d)) => Ok(ctx_f64_to_string(d))
+    Some(_) => Ok("")
+  }
+}
+
+fn ctx_strip_leading(s : String, b : Int) -> String {
+  let mut i = 0
+  while i < s.length() && s[i] == b {
+    i += 1
+  }
+  s.slice(i, s.length())
+}
+
+fn ctx_strip_trailing(s : String, b : Int) -> String {
+  let mut e = s.length()
+  while e > 0 && s[e - 1] == b {
+    e -= 1
+  }
+  s.slice(0, e)
+}
+
+/// Rust `str::parse::<i64>()` (optional sign, at least one ASCII digit, no overflow).
+pub fn ctx_parse_i64(s : String) -> Option[Int64] {
+  let n = s.length()
+  if n == 0 {
+    return None
+  }
+  let mut i = 0
+  let mut neg = false
+  if s[0] == 45 {
+    neg = true
+    i = 1
+  } else if s[0] == 43 {
+    i = 1
+  }
+  if i >= n {
+    return None
+  }
+  let min_v : Int64 = -9223372036854775807L - 1L
+  let mut acc : Int64 = 0L
+  while i < n {
+    let c = s[i]
+    if c < 48 || c > 57 {
+      return None
+    }
+    let d = (c - 48).to_int64()
+    if acc < (min_v + d) / 10L {
+      return None
+    }
+    acc = acc * 10L - d
+    i += 1
+  }
+  if neg {
+    Some(acc)
+  } else if acc == min_v {
+    None
+  } else {
+    Some(0L - acc)
+  }
+}
+
+/// `de_flexible_i64`: number => i64 (floats / out of range => 0); string => cleaned parse or 0; else 0.
+fn ctx_de_flexible_i64(fields : Array[json::JsonField]) -> Result[Int64, String] {
+  match ctx_lookup(fields, ["id"])? {
+    None => Ok(0L)
+    Some(json::JInt(n)) => Ok(n)
+    Some(json::JStr(s)) => {
+      let t1 = ctx_trim(s)
+      let t2 = ctx_trim(ctx_strip_trailing(ctx_strip_leading(t1, 91), 93))
+      let clean = ctx_trim(ctx_strip_leading(t2, 35))
+      match ctx_parse_i64(clean) {
+        Some(n) => Ok(n)
+        None => Ok(0L)
+      }
+    }
+    Some(_) => Ok(0L)
+  }
+}
+
+fn ctx_array_items(v : json::JsonValue, what : String) -> Result[Array[json::JsonValue], String] {
+  match v {
+    json::JArr(items) => Ok(items)
+    other => Err("invalid type: " + ctx_kind_name(other) + ", expected a sequence (" + what + ")")
+  }
+}
+
+/// `Vec<T>` with `#[serde(default)]` (null / non-array => error).
+fn ctx_de_vec[T](fields : Array[json::JsonField], names : Array[String], f : (json::JsonValue) -> Result[T, String]) -> Result[Array[T], String] {
+  let out : Array[T] = []
+  match ctx_lookup(fields, names)? {
+    None => Ok(out)
+    Some(v) => {
+      for item in ctx_array_items(v, names[0])? {
+        out.push(f(item)?)
+      }
+      Ok(out)
+    }
+  }
+}
+
+/// `de_vec_or_null`: like `ctx_de_vec` but explicit null => empty.
+fn ctx_de_vec_or_null[T](fields : Array[json::JsonField], names : Array[String], f : (json::JsonValue) -> Result[T, String]) -> Result[Array[T], String] {
+  match ctx_lookup(fields, names)? {
+    Some(json::JNull) => Ok([])
+    _ => ctx_de_vec(fields, names, f)
+  }
+}
+
+fn ctx_string_elem(v : json::JsonValue) -> Result[String, String] {
+  match v {
+    json::JStr(s) => Ok(s)
+    other => Err("invalid type: " + ctx_kind_name(other) + ", expected a string")
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Per-type decoders
+// ---------------------------------------------------------------------------
+
+pub fn triaged_item_from_json(v : json::JsonValue) -> Result[TriagedItem, String] {
+  let f = ctx_expect_object(v, "TriagedItem")?
+  Ok(
+    TriagedItem::{
+      priority: ctx_de_opt_string(f, ["priority"], ctx_default_p2())?,
+      kind: ctx_de_opt_string(f, ["kind"], ctx_default_action_kind())?,
+      relation: ctx_de_opt_string(f, ["relation"], "")?,
+      entity: ctx_de_opt_string(f, ["entity"], "")?,
+      title: ctx_de_opt_string(f, ["title"], "")?,
+      summary: ctx_de_opt_string(f, ["summary"], "")?,
+      action_needed: ctx_de_action_needed(f)?,
+      owner: ctx_de_opt_string(f, ["owner"], "")?,
+      due: ctx_de_opt_string(f, ["due"], "")?,
+      source_ref: ctx_de_opt_string(f, ["source_ref"], "")?,
+      channel: ctx_de_opt_string(f, ["channel"], "")?,
+      chat_id: ctx_de_opt_string(f, ["chat_id"], "")?,
+    },
+  )
+}
+
+pub fn extracted_promise_from_json(v : json::JsonValue) -> Result[ExtractedPromise, String] {
+  let f = ctx_expect_object(v, "ExtractedPromise")?
+  Ok(
+    ExtractedPromise::{
+      direction: ctx_de_opt_string(f, ["direction"], ctx_default_promise_dir())?,
+      status: ctx_de_opt_string(f, ["status"], ctx_default_promise_status())?,
+      text: ctx_de_opt_string(f, ["text"], "")?,
+      counterpart: ctx_de_opt_string(f, ["counterpart"], "")?,
+      owner: ctx_de_opt_string(f, ["owner"], "")?,
+      due: ctx_de_opt_string(f, ["due"], "")?,
+      source_ref: ctx_de_opt_string(f, ["source_ref"], "")?,
+    },
+  )
+}
+
+pub fn extracted_issue_from_json(v : json::JsonValue) -> Result[ExtractedIssue, String] {
+  let f = ctx_expect_object(v, "ExtractedIssue")?
+  Ok(
+    ExtractedIssue::{
+      bucket: ctx_de_opt_string(f, ["bucket"], "")?,
+      model_or_vendor: ctx_de_opt_string(f, ["model_or_vendor"], "")?,
+      symptom: ctx_de_opt_string(f, ["symptom"], "")?,
+      root_cause_or_fix: ctx_de_opt_string(f, ["root_cause_or_fix"], "")?,
+      source_ref: ctx_de_opt_string(f, ["source_ref"], "")?,
+    },
+  )
+}
+
+pub fn need_backfill_from_json(v : json::JsonValue) -> Result[NeedBackfill, String] {
+  let f = ctx_expect_object(v, "NeedBackfill")?
+  Ok(
+    NeedBackfill::{
+      chat_id: ctx_de_opt_string(f, ["chat_id"], "")?,
+      keyword: ctx_de_opt_string(f, ["keyword"], "")?,
+      reason: ctx_de_opt_string(f, ["reason"], "")?,
+    },
+  )
+}
+
+pub fn item_progress_update_from_json(v : json::JsonValue) -> Result[ItemProgressUpdate, String] {
+  let f = ctx_expect_object(v, "ItemProgressUpdate")?
+  Ok(
+    ItemProgressUpdate::{
+      id: ctx_de_flexible_i64(f)?,
+      status: ctx_de_opt_string(f, ["status"], "")?,
+      summary_update: ctx_de_opt_string(f, ["summary_update", "summary"], "")?,
+      action_needed: ctx_de_action_needed(f)?,
+      owner: ctx_de_opt_string(f, ["owner"], "")?,
+      due: ctx_de_opt_string(f, ["due"], "")?,
+    },
+  )
+}
+
+pub fn promise_progress_update_from_json(v : json::JsonValue) -> Result[PromiseProgressUpdate, String] {
+  let f = ctx_expect_object(v, "PromiseProgressUpdate")?
+  Ok(
+    PromiseProgressUpdate::{
+      id: ctx_de_flexible_i64(f)?,
+      status: ctx_de_opt_string(f, ["status"], "")?,
+      note: ctx_de_opt_string(f, ["note", "note_update", "resolution_note"], "")?,
+      due: ctx_de_opt_string(f, ["due"], "")?,
+    },
+  )
+}
+
+/// `DigestEntry` is an untagged enum: a bare string (=> title) or an object (title/detail/source_ref).
+pub fn digest_entry_from_json(v : json::JsonValue) -> Result[DigestEntry, String] {
+  match v {
+    json::JStr(s) => Ok(DigestEntry::{ title: s, detail: "", source_ref: "" })
+    json::JObj(f) => {
+      let title = match ctx_de_string(f, "title") {
+        Ok(s) => s
+        Err(_) => return Err("data did not match any variant of untagged enum Helper")
+      }
+      let detail = match ctx_de_string(f, "detail") {
+        Ok(s) => s
+        Err(_) => return Err("data did not match any variant of untagged enum Helper")
+      }
+      let source_ref = match ctx_de_string(f, "source_ref") {
+        Ok(s) => s
+        Err(_) => return Err("data did not match any variant of untagged enum Helper")
+      }
+      Ok(DigestEntry::{ title: title, detail: detail, source_ref: source_ref })
+    }
+    _ => Err("data did not match any variant of untagged enum Helper")
+  }
+}
+
+/// `de_promises_flexible`: non-array => empty; string => todo-style promise; object => parsed
+/// (parse failure silently skipped); everything else ignored.
+fn ctx_de_promises_flexible(fields : Array[json::JsonField]) -> Result[Array[ExtractedPromise], String] {
+  let out : Array[ExtractedPromise] = []
+  match ctx_lookup(fields, ["promises"])? {
+    Some(json::JArr(items)) => {
+      for elem in items {
+        match elem {
+          json::JStr(s) => {
+            let trimmed = ctx_trim(s)
+            if trimmed.length() > 0 {
+              out.push(
+                ExtractedPromise::{
+                  ..extracted_promise_default(),
+                  direction: ctx_default_promise_dir(),
+                  status: ctx_default_promise_status(),
+                  text: trimmed,
+                },
+              )
+            }
+          }
+          json::JObj(_) => {
+            match extracted_promise_from_json(elem) {
+              Ok(parsed) => {
+                if ctx_trim(parsed.direction).length() == 0 {
+                  parsed.direction = ctx_default_promise_dir()
+                }
+                if ctx_trim(parsed.status).length() == 0 {
+                  parsed.status = ctx_default_promise_status()
+                }
+                out.push(parsed)
+              }
+              Err(_) => ()
+            }
+          }
+          _ => ()
+        }
+      }
+      Ok(out)
+    }
+    _ => Ok(out)
+  }
+}
+
+pub fn triage_batch_output_from_json(v : json::JsonValue) -> Result[TriageBatchOutput, String] {
+  let f = ctx_expect_object(v, "TriageBatchOutput")?
+  Ok(
+    TriageBatchOutput::{
+      group: ctx_de_opt_string(f, ["group"], "")?,
+      items: ctx_de_vec(f, ["items"], triaged_item_from_json)?,
+      item_updates: ctx_de_vec_or_null(f, ["item_updates"], item_progress_update_from_json)?,
+      promises: ctx_de_promises_flexible(f)?,
+      promise_updates: ctx_de_vec_or_null(f, ["promise_updates"], promise_progress_update_from_json)?,
+      recurring_issues: ctx_de_vec(f, ["recurring_issues", "issues"], extracted_issue_from_json)?,
+      need_backfill: ctx_de_vec(f, ["need_backfill"], need_backfill_from_json)?,
+      urgent_p0: ctx_de_vec(f, ["urgent_p0"], digest_entry_from_json)?,
+      pending_p1: ctx_de_vec(f, ["pending_p1"], digest_entry_from_json)?,
+      risks: ctx_de_vec(f, ["risks"], ctx_string_elem)?,
+    },
+  )
+}
+
+pub fn triage_batch_output_from_str(text : String) -> Result[TriageBatchOutput, String] {
+  match json::parse(text) {
+    Ok(v) => triage_batch_output_from_json(v)
+    Err(e) => Err(e)
+  }
+}
+
+pub fn digest_group_summary_from_json(v : json::JsonValue) -> Result[DigestGroupSummary, String] {
+  let f = ctx_expect_object(v, "DigestGroupSummary")?
+  let group = match ctx_lookup(f, ["group"])? {
+    None => return Err("missing field `group`")
+    Some(json::JStr(s)) => s
+    Some(other) => return Err("invalid type: " + ctx_kind_name(other) + ", expected a string (field `group`)")
+  }
+  Ok(
+    DigestGroupSummary::{
+      group: group,
+      urgent_p0: ctx_de_vec(f, ["urgent_p0"], digest_entry_from_json)?,
+      pending_p1: ctx_de_vec(f, ["pending_p1"], digest_entry_from_json)?,
+      promises: ctx_de_vec(f, ["promises"], ctx_string_elem)?,
+      risks: ctx_de_vec(f, ["risks"], ctx_string_elem)?,
+    },
+  )
+}
+
+pub fn digest_group_summary_from_str(text : String) -> Result[DigestGroupSummary, String] {
+  match json::parse(text) {
+    Ok(v) => digest_group_summary_from_json(v)
+    Err(e) => Err(e)
+  }
+}
+
+pub fn digest_final_output_from_json(v : json::JsonValue) -> Result[DigestFinalOutput, String] {
+  let f = ctx_expect_object(v, "DigestFinalOutput")?
+  Ok(
+    DigestFinalOutput::{
+      headline: ctx_de_string(f, "headline")?,
+      p0_actions: ctx_de_vec(f, ["p0_actions"], digest_entry_from_json)?,
+      p1_followup: ctx_de_vec(f, ["p1_followup"], digest_entry_from_json)?,
+      rd_product: ctx_de_vec(f, ["rd_product"], digest_entry_from_json)?,
+      supply_chain: ctx_de_vec(f, ["supply_chain"], digest_entry_from_json)?,
+      clients_sales: ctx_de_vec(f, ["clients_sales"], digest_entry_from_json)?,
+      management_ops: ctx_de_vec(f, ["management_ops"], digest_entry_from_json)?,
+      calendar_agenda: ctx_de_vec(f, ["calendar_agenda"], ctx_string_elem)?,
+      calendar_conflicts: ctx_de_vec(f, ["calendar_conflicts"], ctx_string_elem)?,
+      health_notes: ctx_de_vec(f, ["health_notes"], ctx_string_elem)?,
+    },
+  )
+}
+
+pub fn digest_final_output_from_str(text : String) -> Result[DigestFinalOutput, String] {
+  match json::parse(text) {
+    Ok(v) => digest_final_output_from_json(v)
+    Err(e) => Err(e)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Serialization (serde `Serialize`: declaration order, all fields emitted)
+// ---------------------------------------------------------------------------
+
+fn ctx_jstrs(xs : Array[String]) -> json::JsonValue {
+  let out : Array[json::JsonValue] = []
+  for x in xs {
+    out.push(json::JStr(x))
+  }
+  json::JArr(out)
+}
+
+pub fn digest_entry_to_json(e : DigestEntry) -> json::JsonValue {
+  json::JObj(
+    [
+      json::field("title", json::JStr(e.title)),
+      json::field("detail", json::JStr(e.detail)),
+      json::field("source_ref", json::JStr(e.source_ref)),
+    ],
+  )
+}
+
+fn ctx_entries_to_json(xs : Array[DigestEntry]) -> json::JsonValue {
+  let out : Array[json::JsonValue] = []
+  for x in xs {
+    out.push(digest_entry_to_json(x))
+  }
+  json::JArr(out)
+}
+
+pub fn triaged_item_to_json(t : TriagedItem) -> json::JsonValue {
+  json::JObj(
+    [
+      json::field("priority", json::JStr(t.priority)),
+      json::field("kind", json::JStr(t.kind)),
+      json::field("relation", json::JStr(t.relation)),
+      json::field("entity", json::JStr(t.entity)),
+      json::field("title", json::JStr(t.title)),
+      json::field("summary", json::JStr(t.summary)),
+      json::field("action_needed", json::JStr(t.action_needed)),
+      json::field("owner", json::JStr(t.owner)),
+      json::field("due", json::JStr(t.due)),
+      json::field("source_ref", json::JStr(t.source_ref)),
+      json::field("channel", json::JStr(t.channel)),
+      json::field("chat_id", json::JStr(t.chat_id)),
+    ],
+  )
+}
+
+pub fn extracted_promise_to_json(p : ExtractedPromise) -> json::JsonValue {
+  json::JObj(
+    [
+      json::field("direction", json::JStr(p.direction)),
+      json::field("status", json::JStr(p.status)),
+      json::field("text", json::JStr(p.text)),
+      json::field("counterpart", json::JStr(p.counterpart)),
+      json::field("owner", json::JStr(p.owner)),
+      json::field("due", json::JStr(p.due)),
+      json::field("source_ref", json::JStr(p.source_ref)),
+    ],
+  )
+}
+
+pub fn extracted_issue_to_json(i : ExtractedIssue) -> json::JsonValue {
+  json::JObj(
+    [
+      json::field("bucket", json::JStr(i.bucket)),
+      json::field("model_or_vendor", json::JStr(i.model_or_vendor)),
+      json::field("symptom", json::JStr(i.symptom)),
+      json::field("root_cause_or_fix", json::JStr(i.root_cause_or_fix)),
+      json::field("source_ref", json::JStr(i.source_ref)),
+    ],
+  )
+}
+
+pub fn need_backfill_to_json(n : NeedBackfill) -> json::JsonValue {
+  json::JObj(
+    [
+      json::field("chat_id", json::JStr(n.chat_id)),
+      json::field("keyword", json::JStr(n.keyword)),
+      json::field("reason", json::JStr(n.reason)),
+    ],
+  )
+}
+
+pub fn item_progress_update_to_json(u : ItemProgressUpdate) -> json::JsonValue {
+  json::JObj(
+    [
+      json::field("id", json::JInt(u.id)),
+      json::field("status", json::JStr(u.status)),
+      json::field("summary_update", json::JStr(u.summary_update)),
+      json::field("action_needed", json::JStr(u.action_needed)),
+      json::field("owner", json::JStr(u.owner)),
+      json::field("due", json::JStr(u.due)),
+    ],
+  )
+}
+
+pub fn promise_progress_update_to_json(u : PromiseProgressUpdate) -> json::JsonValue {
+  json::JObj(
+    [
+      json::field("id", json::JInt(u.id)),
+      json::field("status", json::JStr(u.status)),
+      json::field("note", json::JStr(u.note)),
+      json::field("due", json::JStr(u.due)),
+    ],
+  )
+}
+
+pub fn triage_batch_output_to_json(o : TriageBatchOutput) -> json::JsonValue {
+  let items : Array[json::JsonValue] = []
+  for x in o.items {
+    items.push(triaged_item_to_json(x))
+  }
+  let item_updates : Array[json::JsonValue] = []
+  for x in o.item_updates {
+    item_updates.push(item_progress_update_to_json(x))
+  }
+  let promises : Array[json::JsonValue] = []
+  for x in o.promises {
+    promises.push(extracted_promise_to_json(x))
+  }
+  let promise_updates : Array[json::JsonValue] = []
+  for x in o.promise_updates {
+    promise_updates.push(promise_progress_update_to_json(x))
+  }
+  let issues : Array[json::JsonValue] = []
+  for x in o.recurring_issues {
+    issues.push(extracted_issue_to_json(x))
+  }
+  let backfill : Array[json::JsonValue] = []
+  for x in o.need_backfill {
+    backfill.push(need_backfill_to_json(x))
+  }
+  json::JObj(
+    [
+      json::field("group", json::JStr(o.group)),
+      json::field("items", json::JArr(items)),
+      json::field("item_updates", json::JArr(item_updates)),
+      json::field("promises", json::JArr(promises)),
+      json::field("promise_updates", json::JArr(promise_updates)),
+      json::field("recurring_issues", json::JArr(issues)),
+      json::field("need_backfill", json::JArr(backfill)),
+      json::field("urgent_p0", ctx_entries_to_json(o.urgent_p0)),
+      json::field("pending_p1", ctx_entries_to_json(o.pending_p1)),
+      json::field("risks", ctx_jstrs(o.risks)),
+    ],
+  )
+}
+
+pub fn digest_group_summary_to_json(s : DigestGroupSummary) -> json::JsonValue {
+  json::JObj(
+    [
+      json::field("group", json::JStr(s.group)),
+      json::field("urgent_p0", ctx_entries_to_json(s.urgent_p0)),
+      json::field("pending_p1", ctx_entries_to_json(s.pending_p1)),
+      json::field("promises", ctx_jstrs(s.promises)),
+      json::field("risks", ctx_jstrs(s.risks)),
+    ],
+  )
+}
+
+pub fn digest_final_output_to_json(o : DigestFinalOutput) -> json::JsonValue {
+  json::JObj(
+    [
+      json::field("headline", json::JStr(o.headline)),
+      json::field("p0_actions", ctx_entries_to_json(o.p0_actions)),
+      json::field("p1_followup", ctx_entries_to_json(o.p1_followup)),
+      json::field("rd_product", ctx_entries_to_json(o.rd_product)),
+      json::field("supply_chain", ctx_entries_to_json(o.supply_chain)),
+      json::field("clients_sales", ctx_entries_to_json(o.clients_sales)),
+      json::field("management_ops", ctx_entries_to_json(o.management_ops)),
+      json::field("calendar_agenda", ctx_jstrs(o.calendar_agenda)),
+      json::field("calendar_conflicts", ctx_jstrs(o.calendar_conflicts)),
+      json::field("health_notes", ctx_jstrs(o.health_notes)),
+    ],
+  )
+}

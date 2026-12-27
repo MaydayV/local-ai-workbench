@@ -1,0 +1,222 @@
+import "regex"
+import "xml"
+import "wb_core"
+
+pub struct ParsedInvoiceCandidate {
+  pub mut item_index : Int64
+  pub mut doc_kind : String
+  pub mut invoice_code : String
+  pub mut invoice_number : String
+  pub mut invoice_date : String
+  pub mut buyer_name : String
+  pub mut buyer_tax_id : String
+  pub mut seller_name : String
+  pub mut seller_tax_id : String
+  pub mut item_content : String
+  pub mut amount_cents : Option[Int64]
+  pub mut currency : String
+  pub mut has_invoice : Bool
+  pub mut needs_manual_amount : Bool
+  pub mut buyer_mismatch : Bool
+  pub mut uncertain_split : Bool
+  pub mut remarks : String
+}
+
+pub fn invoice_candidate_default() -> ParsedInvoiceCandidate {
+  ParsedInvoiceCandidate::{
+    item_index:0L, doc_kind:"", invoice_code:"", invoice_number:"", invoice_date:"",
+    buyer_name:"", buyer_tax_id:"", seller_name:"", seller_tax_id:"", item_content:"",
+    amount_cents:None, currency:"", has_invoice:false, needs_manual_amount:false,
+    buyer_mismatch:false, uncertain_split:false, remarks:"",
+  }
+}
+
+fn inv_re(pattern : String) -> regex::Regex {
+  match regex::compile(pattern) {
+    Ok(r) => r
+    Err(e) => panic("invoice regex: "+e)
+  }
+}
+
+fn inv_upper(s : String) -> String {
+  let out = StringBuilder::with_capacity(s.length())
+  for i in 0..s.length() {
+    let b = s[i]
+    out.write_byte((if b >= 97 && b <= 122 { b-32 } else { b }).to_byte())
+  }
+  out.to_string()
+}
+
+fn inv_compact(s : String) -> String {
+  regex::replace_all(inv_re("[\\s\u{85}\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}]+"),s,"")
+}
+
+pub fn normalize_uscc(raw : String) -> String {
+  inv_upper(inv_compact(raw).replace("l","1")).replace("O","0").replace("I","1").replace("Z","2").replace("S","5")
+}
+
+pub fn validate_uscc(raw : String) -> Option[String] {
+  let s = normalize_uscc(raw)
+  if s.length() != 18 { return None }
+  let alphabet = "0123456789ABCDEFGHJKLMNPQRTUWXY"
+  let weights = [1,3,9,27,19,26,16,17,20,29,25,13,8,24,10,30,28]
+  let mut sum = 0
+  for i in 0..17 {
+    if s[i] > 127 || (i >= 2 && i < 8 && (s[i] < 48 || s[i] > 57)) { return None }
+    let pos = alphabet.index_of(s.slice(i,i+1))
+    if pos < 0 { return None }
+    sum += weights[i]*pos
+  }
+  if alphabet[(31-sum%31)%31] == s[17] { Some(s) } else { None }
+}
+
+fn inv_clean_buyer(s : String) -> String {
+  wb_core::ascii_lower(inv_compact(s).replace("（","(").replace("）",")"))
+}
+
+pub fn buyer_matches_expected(buyer_name : String, expected : String) -> Bool {
+  let actual = inv_clean_buyer(buyer_name)
+  !actual.is_empty() && actual == inv_clean_buyer(expected)
+}
+
+pub fn buyer_matches_expected_with_uscc(buyer_name : String, buyer_tax_id : String, expected_name : String, expected_tax_id : String) -> Bool {
+  if !expected_name.trim().is_empty() && buyer_matches_expected(buyer_name,expected_name) { return true }
+  if !expected_tax_id.trim().is_empty() {
+    if validate_uscc(expected_tax_id) is Some(expected) {
+      return validate_uscc(buyer_tax_id) == Some(expected)
+    }
+  }
+  false
+}
+
+pub fn apply_buyer_title_gate_with_uscc(c : ParsedInvoiceCandidate, expected_buyer : String, expected_tax_id : String) -> Unit {
+  if c.doc_kind == "etc_trans" || !c.has_invoice { return }
+  if !buyer_matches_expected_with_uscc(c.buyer_name,c.buyer_tax_id,expected_buyer,expected_tax_id) {
+    c.buyer_mismatch = true
+    c.needs_manual_amount = true
+    if !c.remarks.contains("购买方抬头不匹配或缺失") {
+      if !c.remarks.is_empty() { c.remarks = c.remarks+"; " }
+      c.remarks = c.remarks+"购买方抬头不匹配或缺失，需卡片确认"
+    }
+  }
+}
+
+pub fn apply_buyer_title_gate(c : ParsedInvoiceCandidate, expected_buyer : String) -> Unit {
+  apply_buyer_title_gate_with_uscc(c,expected_buyer,"")
+}
+
+fn inv_currency(text : String) -> String {
+  let upper = inv_upper(text)
+  for code in ["USD","EUR","HKD","GBP","JPY","SGD","BRL"] {
+    if upper.contains(code) { return code }
+  }
+  if text.contains("€") { return "EUR" }
+  if text.contains("£") { return "GBP" }
+  if text.contains("$") { return "USD" }
+  "CNY"
+}
+
+pub fn is_english_or_foreign_screenshot(kind : String, currency : String, text : String) -> Bool {
+  if kind != "image_ocr" && kind != "receipt_screenshot" { return false }
+  if !["CNY","RMB"].contains(inv_upper(currency)) || inv_currency(text) != "CNY" { return true }
+  col_any(inv_upper(text),["INVOICE","RECEIPT","SUBTOTAL","TOTAL","AMOUNT DUE"]) &&
+    !col_any(text,["发票号码","价税合计","购买方","纳税人识别号"])
+}
+
+// Work in integer cents throughout. Keep the first two fractional digits without rounding.
+pub fn parse_amount_to_cents(raw : String) -> Option[Int64] {
+  let mut s = raw.trim()
+  for symbol in [",","¥","￥","$","€","£"," "] { s = s.replace(symbol,"") }
+  let neg = s.starts_with("-")
+  if neg || s.starts_with("+") { s = s.slice(1,s.length()) }
+  let parts = s.split(".")
+  if parts.is_empty() || parts.length() > 2 || parts[0].is_empty() { return None }
+  let mut n = 0L
+  let frac = if parts.length() == 2 { parts[1] } else { "" }
+  let digits = parts[0]+(frac+"00").slice(0,2)
+  for i in 0..digits.length() {
+    let d = (digits[i]-48).to_int64()
+    if d < 0L || d > 9L || n > (9223372036854775807L-d)/10L { return None }
+    n = n*10L+d
+  }
+  Some(if neg { -n } else { n })
+}
+
+fn inv_date(text : String) -> String {
+  if regex::find(inv_re("\\d{4}\\s*年\\s*\\d{1,2}\\s*月\\s*\\d{1,2}\\s*日"),text) is Some(m) {
+    let nums = regex::find_all(inv_re("\\d+"),m.text)
+    let month = "0"+nums[1].text
+    let day = "0"+nums[2].text
+    return nums[0].text+"-"+month.slice(month.length()-2,month.length())+"-"+day.slice(day.length()-2,day.length())
+  }
+  if regex::find(inv_re("\\d{4}[-/]\\d{2}[-/]\\d{2}"),text) is Some(m) {
+    return m.text.replace("/","-")
+  }
+  ""
+}
+
+fn normalize_invoice_date(raw : String) -> String {
+  let parsed = inv_date(raw)
+  if parsed.is_empty() { wb_core::notify_take_chars(raw.trim(),10).replace("/","-") } else { parsed }
+}
+
+// Amount priority: tax inclusive > total > first unqualified amount.
+fn inv_xml_value(c : ParsedInvoiceCandidate, parent : String, tag : String, s : String, priority : Int) -> Int {
+  match tag {
+    "invoicecode" | "fpdm" => if c.invoice_code.is_empty() { c.invoice_code = s }
+    "invoicenumber" | "einvoicenumber" | "eiid" | "fphm" => if c.invoice_number.is_empty() { c.invoice_number = s }
+    "issuetime" | "issuedate" | "kprq" => if c.invoice_date.is_empty() { c.invoice_date = normalize_invoice_date(s) }
+    "buyername" | "gmfmc" => if c.buyer_name.is_empty() { c.buyer_name = s }
+    "buyeridnum" | "buyertaxid" | "gmfnsrsbh" => if c.buyer_tax_id.is_empty() { c.buyer_tax_id = normalize_uscc(s) }
+    "sellername" | "xsfmc" => if c.seller_name.is_empty() { c.seller_name = s }
+    "selleridnum" | "sellertaxid" | "xsfnsrsbh" => if c.seller_tax_id.is_empty() { c.seller_tax_id = normalize_uscc(s) }
+    "name" => {
+      if parent.contains("buyer") && c.buyer_name.is_empty() { c.buyer_name = s }
+      if parent.contains("seller") && c.seller_name.is_empty() { c.seller_name = s }
+    }
+    "idnum" | "taxid" => {
+      if parent.contains("buyer") && c.buyer_tax_id.is_empty() { c.buyer_tax_id = normalize_uscc(s) }
+      if parent.contains("seller") && c.seller_tax_id.is_empty() { c.seller_tax_id = normalize_uscc(s) }
+    }
+    "totaltax-includedamount" | "taxinclusivetotalamount" | "taxincludedtotalamount" |
+    "totalamountwithtax" | "totalamtn" | "jshj" | "totalamount" | "amount" => {
+      let rank = match tag { "amount" => 1, "totalamount" => 2, _ => 3 }
+      if rank > priority || (rank == priority && rank != 1) {
+        if parse_amount_to_cents(s) is Some(n) { c.amount_cents = Some(n); return rank }
+      }
+    }
+    "currency" | "currencycode" | "bz" => c.currency = inv_upper(s)
+    "itemname" | "goodsname" | "xmmc" | "hwmc" => if c.item_content.is_empty() { c.item_content = s }
+    _ => ()
+  }
+  priority
+}
+
+pub fn parse_xml_invoice(xml_content : String) -> Result[ParsedInvoiceCandidate,wb_core::CoreError] {
+  let reader = xml::Reader::new(xml_content)
+  let c = ParsedInvoiceCandidate::{..invoice_candidate_default(), doc_kind:"xml", has_invoice:true, currency:"CNY"}
+  let stack : Array[String] = []
+  let mut priority = 0
+  let mut root = false
+  while true {
+    match reader.next_event() {
+      Err(e) => return Err(wb_core::InvalidInput("invalid invoice XML: "+e.to_string()))
+      Ok(xml::StartElement(el)) => { root = true; stack.push(wb_core::ascii_lower(el.local_name())) }
+      Ok(xml::EmptyElement(_)) => root = true
+      Ok(xml::EndElement(_)) => { let _ = stack.pop() }
+      Ok(xml::Text(value)) | Ok(xml::CData(value)) => {
+        let s = value.trim()
+        let n = stack.length()
+        if n > 0 && !s.is_empty() {
+          priority = inv_xml_value(c,if n >= 2 { stack[n-2] } else { "" },stack[n-1],s,priority)
+        }
+      }
+      Ok(xml::DocType(_)) => return Err(wb_core::InvalidInput("invoice XML must not contain DTD"))
+      Ok(xml::Eof) => break
+      _ => ()
+    }
+  }
+  if !root || !stack.is_empty() { return Err(wb_core::InvalidInput("invalid or truncated invoice XML")) }
+  c.needs_manual_amount = c.amount_cents.is_none()
+  Ok(c)
+}

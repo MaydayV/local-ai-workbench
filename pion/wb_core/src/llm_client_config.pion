@@ -1,0 +1,27 @@
+///| Bridge from the validated `Config` to the LLM client settings (Rust: `LlmClient::new(&Config, ..)`).
+
+pub fn llm_settings_from_config(cfg : Config) -> LlmSettings {
+  LlmSettings::{
+    base_url: cfg.llm.base_url,
+    default_model: cfg.llm.default_model,
+    daily_call_cap: cfg.llm.daily_call_cap,
+    monthly_call_cap: cfg.llm.monthly_call_cap,
+    max_response_bytes: cfg.llm.max_response_bytes,
+    max_output_tokens: cfg.llm.max_output_tokens,
+    timeout_sec: cfg.llm.timeout_sec,
+    allow_insecure_local_test: cfg.llm.allow_insecure_local_test,
+    redact_outbound: cfg.global.redact_outbound,
+  }
+}
+
+test "llm_settings_from_config_maps_defaults_and_flags" {
+  let cfg = config_fallback_default()
+  let s = llm_settings_from_config(cfg)
+  assert(s.redact_outbound, "redact_outbound defaults to true")
+  assert(s.timeout_sec == 180 && s.max_response_bytes == 8388608, "defaults mapped")
+  assert(!s.allow_insecure_local_test, "insecure test mode off by default")
+  cfg.llm.base_url = "http://127.0.0.1:1/v1"
+  cfg.llm.allow_insecure_local_test = true
+  let s2 = llm_settings_from_config(cfg)
+  assert(s2.base_url == "http://127.0.0.1:1/v1" && s2.allow_insecure_local_test, "overrides mapped")
+}

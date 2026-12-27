@@ -1,0 +1,559 @@
+///| persona_learner.rs lines 141-715: entities.json loading, departed matchers, display-name
+///| resolution and the 5-bucket audience classifier (fail-closed privacy guard).
+
+import "json"
+import "wb_core"
+
+pub fn map_hint_to_bucket(raw : String) -> Option[String] {
+  let lower = wb_core::ascii_lower(pla_trim(raw))
+  if lower.length() == 0 {
+    return None
+  }
+  if canonical_bucket(lower) is Some(exact) {
+    return Some(exact)
+  }
+  if pla_contains_any(lower, ["管理", "高管", "领导", "老板", "management", "exec", "executive", "boss"]) {
+    return Some("management")
+  }
+  if pla_contains_any(
+    lower,
+    [
+      "供应", "工厂", "打样", "采购", "报价", "下单", "物料", "认证", "模具", "钣金", "外协", "加工",
+      "喷涂", "包材", "货代", "物流", "supplier", "vendor", "factory", "procurement", "mold", "tooling",
+      "certification",
+    ],
+  ) {
+    return Some("supplier")
+  }
+  if pla_contains_any(
+    lower,
+    [
+      "海外", "埃及", "俄罗斯", "欧美", "欧洲", "北美", "中东", "印度", "越南", "巴西", "意大利",
+      "overseas", "global", "export", "international", "intl", "overseas_client", "egypt", "russia",
+      "europe",
+    ],
+  ) {
+    return Some("overseas_client")
+  }
+  if pla_contains_any(
+    lower,
+    ["客户", "商务", "销售", "渠道", "client", "customer", "sales", "channel", "domestic"],
+  ) {
+    return Some("domestic_client_sales")
+  }
+  if pla_contains_any(lower, ["内部", "团队", "研发", "工程", "internal", "team", "staff", "colleague"]) {
+    return Some("internal_team")
+  }
+  None
+}
+
+pub fn pla_contains_any(haystack : String, needles : Array[String]) -> Bool {
+  for kw in needles {
+    if haystack.contains(kw) {
+      return true
+    }
+  }
+  false
+}
+
+/// Safely loads `$ASSISTANT_HOME/entities.json` (refuses symlinks / non-regular files, caps size at
+/// 2 MiB). Delegates to the hardened core reader.
+pub fn load_entities_json(w : World, assistant_home : String) -> Option[json::JsonValue] {
+  wb_core::entities_load_json(w, assistant_home)
+}
+
+pub fn is_departed_object(map : json::JsonValue) -> Bool {
+  if pla_as_bool(pla_get(map, "departed")) is Some(true) {
+    return true
+  }
+  match pla_as_str(pla_get(map, "status")) {
+    Some(s) => {
+      let st = wb_core::ascii_lower(pla_trim(s))
+      st == "departed" || st == "offboarded" || st == "resigned" || st == "inactive"
+    }
+    None => false
+  }
+}
+
+pub fn push_departed_object(map : json::JsonValue, ids : Map[String, Bool], names : Map[String, Bool]) -> Unit {
+  for key in ["wechat_id", "id", "chat_id", "open_id"] {
+    if pla_as_str(pla_get(map, key)) is Some(s) {
+      let norm = wb_core::ascii_lower(pla_trim(s))
+      if norm.length() > 0 {
+        ids.set(norm, true)
+      }
+    }
+  }
+  for key in ["name", "display_name"] {
+    if pla_as_str(pla_get(map, key)) is Some(s) {
+      let norm = wb_core::ascii_lower(pla_trim(s))
+      if norm.length() > 0 {
+        names.set(norm, true)
+      }
+    }
+  }
+  let aliases : Array[String] = []
+  push_json_strings(pla_get(map, "aliases"), aliases)
+  push_json_strings(pla_get(map, "alias"), aliases)
+  for a in aliases {
+    let norm = wb_core::ascii_lower(a)
+    if norm.length() > 0 {
+      names.set(norm, true)
+    }
+  }
+}
+
+/// Extracts lowercased `(ids, names)` of departed staff from `entities.json`'s
+/// `departed`, `contacts`, and `members` arrays. Sets are `Map[String, Bool]` (`m.contains(k)`).
+pub fn collect_departed_matchers(entities : Option[json::JsonValue]) -> (Map[String, Bool], Map[String, Bool]) {
+  let ids : Map[String, Bool] = Map::new()
+  let names : Map[String, Bool] = Map::new()
+  let root = match entities {
+    Some(r) => r
+    None => return (ids, names)
+  }
+  match pla_get(root, "departed") {
+    Some(json::JArr(arr)) => {
+      for entry in arr {
+        match entry {
+          json::JStr(s) => {
+            let norm = wb_core::ascii_lower(pla_trim(s))
+            if norm.length() > 0 {
+              ids.set(norm, true)
+              names.set(norm, true)
+            }
+          }
+          json::JObj(_) => push_departed_object(entry, ids, names)
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  for section in ["contacts", "members"] {
+    match pla_get(root, section) {
+      Some(json::JArr(arr)) => {
+        for entry in arr {
+          if pla_is_object(entry) && is_departed_object(entry) {
+            push_departed_object(entry, ids, names)
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  (ids, names)
+}
+
+pub fn entity_entry_matches(
+  map : json::JsonValue,
+  map_key : Option[String],
+  chat_id_lower : String,
+  chat_name_lower : String,
+  sender_lower : String,
+) -> Bool {
+  let id_candidates : Array[String] = []
+  if map_key is Some(k) {
+    let trimmed = pla_trim(k)
+    if trimmed.length() > 0 {
+      id_candidates.push(trimmed)
+    }
+  }
+  for key in ["id", "chat_id", "wechat_id", "open_id", "name", "display_name"] {
+    if pla_as_str(pla_get(map, key)) is Some(s) {
+      let trimmed = pla_trim(s)
+      if trimmed.length() > 0 {
+        id_candidates.push(trimmed)
+      }
+    }
+  }
+  push_json_strings(pla_get(map, "aliases"), id_candidates)
+  push_json_strings(pla_get(map, "alias"), id_candidates)
+
+  for cand in id_candidates {
+    let c = wb_core::ascii_lower(cand)
+    if (chat_id_lower.length() > 0 && c == chat_id_lower) ||
+    (chat_name_lower.length() > 0 && c == chat_name_lower) ||
+    (sender_lower.length() > 0 && c == sender_lower) {
+      return true
+    }
+  }
+  false
+}
+
+/// Returns `(is_private, bucket)` for one entity object.
+pub fn inspect_entity_object(map : json::JsonValue, section_hint : Option[String]) -> (Bool, Option[String]) {
+  let descriptors : Array[String] = []
+  push_json_strings(pla_get(map, "audience_bucket"), descriptors)
+  push_json_strings(pla_get(map, "role"), descriptors)
+  push_json_strings(pla_get(map, "category"), descriptors)
+  push_json_strings(pla_get(map, "tags"), descriptors)
+  push_json_strings(pla_get(map, "labels"), descriptors)
+  for d in descriptors {
+    if contains_private_keyword(d) {
+      return (true, None)
+    }
+  }
+  if pla_as_str(pla_get(map, "audience_bucket")) is Some(raw_bucket) {
+    if canonical_bucket(raw_bucket) is Some(explicit) {
+      return (false, Some(explicit))
+    }
+  }
+  for d in descriptors {
+    if map_hint_to_bucket(d) is Some(bucket) {
+      return (false, Some(bucket))
+    }
+  }
+  if section_hint is Some(hint_raw) {
+    if map_hint_to_bucket(hint_raw) is Some(hint) {
+      return (false, Some(hint))
+    }
+  }
+  (false, None)
+}
+
+/// The directory sections shared by bucket lookup and display-name lookup, with their bucket hints.
+fn pla_bucket_sections() -> Array[(String, Option[String])] {
+  [
+    ("groups", None),
+    ("contacts", None),
+    ("entities", None),
+    ("suppliers", Some("supplier")),
+    ("clients", Some("domestic_client_sales")),
+    ("customers", Some("domestic_client_sales")),
+    ("overseas_clients", Some("overseas_client")),
+    ("team", Some("internal_team")),
+  ]
+}
+
+pub fn lookup_entities_bucket(
+  entities : json::JsonValue,
+  chat_id : String,
+  chat_name : String,
+  sender : String,
+) -> (Bool, Option[String]) {
+  if !pla_is_object(entities) {
+    return (false, None)
+  }
+  let cid_l = wb_core::ascii_lower(pla_trim(chat_id))
+  let cname_l = wb_core::ascii_lower(pla_trim(chat_name))
+  let sender_l = wb_core::ascii_lower(pla_trim(sender))
+
+  // Scan ALL matching entries first so privacy exclusion always wins over any bucket match.
+  let mut first_bucket : Option[String] = None
+  for entry in pla_bucket_sections() {
+    let (section, section_hint) = entry
+    let section_val = match pla_get(entities, section) {
+      Some(sv) => sv
+      None => continue
+    }
+    match section_val {
+      json::JArr(arr) => {
+        for item in arr {
+          if pla_is_object(item) {
+            if entity_entry_matches(item, None, cid_l, cname_l, sender_l) {
+              let (is_priv, bucket) = inspect_entity_object(item, section_hint)
+              if is_priv {
+                return (true, None)
+              }
+              if first_bucket.is_none() {
+                first_bucket = bucket
+              }
+            }
+          }
+        }
+      }
+      json::JObj(_) => {
+        let entries = match pla_obj_entries(section_val) {
+          Some(es) => es
+          None => []
+        }
+        for e in entries {
+          let k = e.key
+          let v = e.value
+          if pla_is_object(v) {
+            if entity_entry_matches(v, Some(k), cid_l, cname_l, sender_l) {
+              let (is_priv, bucket) = inspect_entity_object(v, section_hint)
+              if is_priv {
+                return (true, None)
+              }
+              if first_bucket.is_none() {
+                first_bucket = bucket
+              }
+            }
+          } else if v is json::JStr(s) {
+            let kl = wb_core::ascii_lower(pla_trim(k))
+            if (cid_l.length() > 0 && kl == cid_l) || (cname_l.length() > 0 && kl == cname_l) ||
+            (sender_l.length() > 0 && kl == sender_l) {
+              if contains_private_keyword(s) {
+                return (true, None)
+              }
+              if first_bucket.is_none() {
+                first_bucket = map_hint_to_bucket(s)
+              }
+            }
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  (false, first_bucket)
+}
+
+pub fn is_opaque_id_value(s : String) -> Bool {
+  let lower = wb_core::ascii_lower(pla_trim(s))
+  lower.starts_with("oc_") || lower.starts_with("ou_") || lower.starts_with("wxid_") ||
+  lower.ends_with("@chatroom") || lower.ends_with("@g.us") || lower.ends_with("@s.whatsapp.net") ||
+  lower.ends_with("@lid")
+}
+
+pub fn clean_display_name(raw : String) -> Option[String] {
+  let trimmed = pla_trim(raw)
+  if trimmed.length() == 0 || is_opaque_id_value(trimmed) {
+    None
+  } else {
+    Some(trimmed)
+  }
+}
+
+pub fn entry_matches_chat_id(
+  map : json::JsonValue,
+  map_key : Option[String],
+  cid_lower : String,
+  scoped_lower : String,
+) -> Bool {
+  if map_key is Some(k) {
+    if pla_key_matches_chat(k, cid_lower, scoped_lower) {
+      return true
+    }
+  }
+  for key in ["id", "chat_id", "wechat_id", "open_id"] {
+    if pla_as_str(pla_get(map, key)) is Some(s) {
+      if pla_key_matches_chat(s, cid_lower, scoped_lower) {
+        return true
+      }
+    }
+  }
+  false
+}
+
+fn pla_key_matches_chat(raw : String, cid_lower : String, scoped_lower : String) -> Bool {
+  let lower = wb_core::ascii_lower(pla_trim(raw))
+  lower.length() > 0 && (lower == cid_lower || (scoped_lower.length() > 0 && lower == scoped_lower))
+}
+
+pub fn extract_entry_display_name(map : json::JsonValue) -> Option[String] {
+  for key in ["name", "display_name"] {
+    if pla_as_str(pla_get(map, key)) is Some(raw) {
+      if clean_display_name(raw) is Some(name) {
+        return Some(name)
+      }
+    }
+  }
+  None
+}
+
+/// Resolves a chat/group display name from `entities.json` (`chat_names`, `group_names`,
+/// and entity/group directory sections). Returns `None` when no non-opaque name is found.
+pub fn resolve_chat_display_name(
+  _config : wb_core::Config,
+  entities : Option[json::JsonValue],
+  channel : String,
+  chat_id : String,
+) -> Option[String] {
+  let cid = pla_trim(chat_id)
+  if cid.length() == 0 {
+    return None
+  }
+  let ch = wb_core::ascii_lower(pla_trim(channel))
+  let scoped = if ch.length() == 0 { "" } else { ch + ":" + cid }
+  let cid_lower = wb_core::ascii_lower(cid)
+  let scoped_lower = wb_core::ascii_lower(scoped)
+
+  let root = match entities {
+    Some(r) => r
+    None => return None
+  }
+  if !pla_is_object(root) {
+    return None
+  }
+
+  for map_name in ["chat_names", "group_names"] {
+    let obj = match pla_get(root, map_name) {
+      Some(o) => o
+      None => continue
+    }
+    let entries = match pla_obj_entries(obj) {
+      Some(es) => es
+      None => continue
+    }
+    if pla_as_str(pla_get(obj, cid)) is Some(raw) {
+      if clean_display_name(raw) is Some(v) {
+        return Some(v)
+      }
+    }
+    if scoped.length() > 0 {
+      if pla_as_str(pla_get(obj, scoped)) is Some(raw) {
+        if clean_display_name(raw) is Some(v) {
+          return Some(v)
+        }
+      }
+    }
+    for e in entries {
+      let kl = wb_core::ascii_lower(pla_trim(e.key))
+      if kl == cid_lower || (scoped_lower.length() > 0 && kl == scoped_lower) {
+        match e.value {
+          json::JStr(raw) => {
+            if clean_display_name(raw) is Some(v) {
+              return Some(v)
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+  }
+
+  for section in [
+    "groups",
+    "contacts",
+    "entities",
+    "suppliers",
+    "clients",
+    "customers",
+    "overseas_clients",
+    "team",
+  ] {
+    let section_val = match pla_get(root, section) {
+      Some(sv) => sv
+      None => continue
+    }
+    match section_val {
+      json::JArr(arr) => {
+        for item in arr {
+          if pla_is_object(item) {
+            if entry_matches_chat_id(item, None, cid_lower, scoped_lower) {
+              if extract_entry_display_name(item) is Some(name) {
+                return Some(name)
+              }
+            }
+          }
+        }
+      }
+      json::JObj(_) => {
+        let entries = match pla_obj_entries(section_val) {
+          Some(es) => es
+          None => []
+        }
+        for e in entries {
+          if pla_is_object(e.value) {
+            if entry_matches_chat_id(e.value, Some(e.key), cid_lower, scoped_lower) {
+              if extract_entry_display_name(e.value) is Some(name) {
+                return Some(name)
+              }
+            }
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  None
+}
+
+pub fn lookup_override_bucket(config : wb_core::Config, chat_id : String, chat_name : String) -> Option[String] {
+  let cid = pla_trim(chat_id)
+  if cid.length() > 0 {
+    if config.persona.audience_overrides.get(cid) is Some(v) {
+      if canonical_bucket(v) is Some(b) {
+        return Some(b)
+      }
+    }
+  }
+  let cname = pla_trim(chat_name)
+  if cname.length() > 0 {
+    if config.persona.audience_overrides.get(cname) is Some(v) {
+      if canonical_bucket(v) is Some(b) {
+        return Some(b)
+      }
+    }
+  }
+  None
+}
+
+/// Classifies a conversation/contact into one of the 5 strict `AUDIENCE_BUCKETS`.
+/// Returns `None` for private/family/entertainment chats (fail-closed privacy guard).
+pub fn classify_audience_bucket(
+  config : wb_core::Config,
+  entities : Option[json::JsonValue],
+  channel : String,
+  chat_id : String,
+  chat_name : String,
+  sender : String,
+) -> Option[String] {
+  let resolved_from_entities = resolve_chat_display_name(config, entities, channel, chat_id)
+  if resolved_from_entities is Some(resolved) {
+    if contains_private_keyword(resolved) {
+      return None
+    }
+  }
+  let resolved_name = if pla_trim(chat_name).length() == 0 || pla_trim(chat_name) == pla_trim(chat_id) {
+    match resolved_from_entities {
+      Some(r) => r
+      None => pla_trim(chat_name)
+    }
+  } else {
+    pla_trim(chat_name)
+  }
+  let effective_name = resolved_name
+
+  if contains_private_keyword(effective_name) || contains_private_keyword(chat_id) ||
+  contains_private_keyword(sender) {
+    return None
+  }
+
+  match entities {
+    Some(ent) => {
+      let (is_priv, ent_bucket) = lookup_entities_bucket(ent, chat_id, effective_name, sender)
+      if is_priv {
+        return None
+      }
+      // Check config overrides BEFORE entity bucket match (Priority 1 > Priority 2),
+      // while still honoring entity privacy exclusion above.
+      if lookup_override_bucket(config, chat_id, effective_name) is Some(over) {
+        return Some(over)
+      }
+      if ent_bucket is Some(b) {
+        return Some(b)
+      }
+    }
+    None => {
+      if lookup_override_bucket(config, chat_id, effective_name) is Some(over) {
+        return Some(over)
+      }
+    }
+  }
+
+  // Priority 3: deterministic heuristics.
+  let chan = wb_core::ascii_lower(pla_trim(channel))
+  let cid = wb_core::ascii_lower(pla_trim(chat_id))
+  if chan == "whatsapp" || cid.ends_with("@g.us") {
+    return Some("overseas_client")
+  }
+  if map_hint_to_bucket(effective_name) is Some(by_name) {
+    return Some(by_name)
+  }
+  let cname_l = wb_core::ascii_lower(pla_trim(effective_name))
+  let has_cjk = contains_cjk(effective_name)
+  if !has_cjk &&
+  (cname_l.contains("technical chat") || cname_l.contains("support") || cname_l.contains("client") ||
+    cname_l.contains("customer") || cname_l.contains("overseas") || cname_l.contains("international") ||
+    cname_l.contains("business") || cname_l.contains("tech.") || cname_l.contains(" & ")) {
+    return Some("overseas_client")
+  }
+  if chan.starts_with("feishu") || chan == "wechat" {
+    return Some("internal_team")
+  }
+  None
+}

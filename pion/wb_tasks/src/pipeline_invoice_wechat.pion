@@ -1,0 +1,234 @@
+import "json"
+import "wb_core"
+import "fs"
+import "time"
+import "regex"
+
+pub struct WechatCacheRejectedItem {
+  pub kv_key : String
+  pub dedup_id : String
+  pub file_hint : String
+  pub msg_id : String
+}
+
+pub struct WechatPollResult {
+  pub saved : Array[(String,String)]
+  pub warnings : Array[String]
+  pub cache_rejected : Array[WechatCacheRejectedItem]
+}
+
+fn inv_msg_id(raw : String) -> String {
+  let s = regex::replace_all(inv_re("[^a-zA-Z0-9_-]+"),raw,"")
+  if s.is_empty() { inv_sha(raw).slice(0,16) } else { wb_core::notify_take_chars(s,64) }
+}
+
+fn inv_attachment_name(raw : String, fallback : String) -> String {
+  let base = wb_core::path_basename(raw.replace("\\","/"))
+  let safe = wb_core::entities_sanitize_chat_name(base,base.length())
+  let sb = StringBuilder::with_capacity(safe.length())
+  for i in 0..safe.length() {
+    let c = safe[i]
+    if c >= 128 || col_alnum(c) || c == 46 || c == 95 || c == 45 { sb.write_byte(c.to_byte()) }
+    else { sb.write_byte(95.to_byte()) }
+  }
+  let clean = regex::replace_all(inv_re("^[._]+|_+$"),sb.to_string().replace("..","_"),"")
+  if clean.is_empty() { return fallback }
+  if clean.length() <= 120 { return clean }
+  let (stem,suffix) = inv_split_name(clean)
+  let ext = if suffix.length() > 1 && suffix.length() <= 17 { suffix } else { "" }
+  let part = if ext.is_empty() { clean } else { stem }
+  let prefix = regex::replace_all(inv_re("[._]+$"),wb_core::truncate_utf8_bytes(part,120-ext.length()).0,"")
+  if prefix.is_empty() { fallback } else { prefix+ext }
+}
+
+fn inv_is_image(att : json::JsonValue, name : String) -> Bool {
+  match wb_core::ascii_lower(col_str(att,"read_tool").trim()) {
+    "messages.read_media" => true
+    "messages.read_file" => false
+    _ => ["image","photo","picture"].contains(wb_core::ascii_lower(col_str(att,"type").trim())) ||
+      ["jpg","jpeg","png","webp"].contains(inv_extension(name))
+  }
+}
+
+fn inv_mime_ext(mime : String) -> String {
+  match wb_core::ascii_lower(mime.trim()) {
+    "image/webp" => "webp"
+    "image/jpeg" | "image/jpg" => "jpg"
+    _ => "png"
+  }
+}
+
+fn inv_from_now_skip(ts : String, cutoff : Option[time::Timestamp]) -> Bool {
+  if cutoff is Some(limit) {
+    if time::Timestamp::parse_rfc3339(ts.trim()) is Ok(t) { return t.cmp(limit) < 0 }
+    if ts.trim().to_int64() is Some(n) {
+      if n > 10000000000L {
+        if time::Timestamp::from_millisecond(n) is Ok(t) { return t.cmp(limit) < 0 }
+      } else if n > 0L {
+        // Second-precision messages in the cutoff second may be newer than the cursor.
+        return n < limit.as_second()
+      }
+    }
+  }
+  false
+}
+
+struct InvSeen {
+  store : Option[wb_core::Store]
+  kv : String
+  keys : Array[String]
+  set : Map[String,Bool]
+}
+
+fn inv_seen_push(seen : InvSeen, key : String) -> Bool {
+  if seen.set.get(key).is_some() { return false }
+  seen.set.set(key,true)
+  seen.keys.push(key)
+  if seen.keys.length() > 500 {
+    seen.set.remove(seen.keys[0])
+    let _ = seen.keys.remove(0)
+  }
+  true
+}
+
+fn inv_seen_load(store : Option[wb_core::Store], chat : String) -> Result[InvSeen,wb_core::CoreError] {
+  let seen = InvSeen::{store,kv:"inv_wechat_seen:"+chat,keys:[],set:Map::new()}
+  if store is Some(st) {
+    if wb_core::get_kv(st,seen.kv)? is Some(raw) {
+      for key in col_arr(col_json(raw)) {
+        if col_arr(key).length() == 3 { let _ = inv_seen_push(seen,json::stringify(key)) }
+      }
+    }
+  }
+  Ok(seen)
+}
+
+fn inv_saved(seen : InvSeen, key : String, out : WechatPollResult, dir : String, file : String, id : String) -> Result[Unit,wb_core::CoreError] {
+  out.saved.push((wb_core::path_join(dir,file),id))
+  if inv_seen_push(seen,key) {
+    if seen.store is Some(st) { wb_core::set_kv(st,seen.kv,"["+seen.keys.join(",")+"]")? }
+  }
+  Ok(())
+}
+
+fn inv_wx_staged(w : World, dir : fs::Dir, file : String) -> Result[Bool,wb_core::CoreError] {
+  if file.contains("/") || file.contains("\\") || file.contains("\x00") || file == "." || file == ".." {
+    return Err(wb_core::InvalidInput("wechat attachment destination escaped staging_dir"))
+  }
+  if inv_io(fs::dir_try_symlink_metadata_at(w,dir,file))? is Some(meta) {
+    if meta.kind != fs::File { return Err(wb_core::InvalidInput("refusing symlink or non-regular file in staging_dir")) }
+    return Ok(true)
+  }
+  Ok(false)
+}
+
+fn inv_staged_unnamed(w : World, dir : fs::Dir, prefix : String, idx : String) -> Result[Option[String],wb_core::CoreError] {
+  for f in inv_io(fs::dir_read_dir_meta(w,dir))? {
+    if f.kind == fs::File && (f.name.starts_with(prefix+"receipt_"+idx+".") || f.name.starts_with(prefix+"attachment_"+idx+".")) {
+      return Ok(Some(f.name))
+    }
+  }
+  Ok(None)
+}
+
+fn inv_poll_files(w : World, mcp : InvMcp, root : String, dir : fs::Dir, store : Option[wb_core::Store],
+  out : WechatPollResult) -> Result[Unit,wb_core::CoreError] {
+  let seen = inv_seen_load(store,mcp.conversation)?
+  let mut cutoff : Option[time::Timestamp] = None
+  if store is Some(st) {
+    if wb_core::get_cursor(st,"pipeline_invoice")? is Some(c) {
+      if c.writeback_status == "from_now" {
+        if time::Timestamp::parse_rfc3339(c.last_ok_fetched_at.trim()) is Ok(t) { cutoff = Some(t) }
+      }
+    }
+  }
+  let mode = if mcp.download { "dl" } else { "nodl" }
+  for msg in inv_mcp_messages(w,mcp)? {
+    if inv_from_now_skip(col_scalar(col_alias(msg,["created_at","occurred_at","timestamp"])),cutoff) { continue }
+    let id = col_scalar(col_alias(msg,["message_ref","msg_id","message_id","id"]))
+    let safe = inv_msg_id(id)
+    let atts = match col_get(msg,"attachments") {
+      json::JArr(xs) => xs
+      json::JNull => []
+      _ => return Err(wb_core::Proc("invalid wechat attachments list"))
+    }
+    let single = col_scalar(col_get(msg,"media_ref")).trim()
+    if atts.is_empty() && !single.is_empty() {
+      atts.push(json::JObj([json::field("media_ref",json::JStr(single)),
+        json::field("file_name",col_alias(msg,["attachment_name","file_name"]))]))
+    }
+    for i in 0..atts.length() {
+      let att = atts[i]
+      let idx = i.to_string()
+      let media_ref = col_str(att,"media_ref").trim()
+      if media_ref.is_empty() { continue }
+      let name = col_scalar(col_alias(att,["file_name","name","filename"])).trim()
+      let image = inv_is_image(att,name)
+      let fallback = if image { "receipt_"+idx+".png" } else { "attachment_"+idx+".bin" }
+      // opaque1.* refs rotate every query, so they cannot identify a seen attachment.
+      let stable = if media_ref.starts_with("opaque1.") || !name.is_empty() { "att:"+idx+":"+name } else { media_ref }
+      let key = json::stringify(json::JArr([json::JStr(mcp.conversation),json::JStr(id.trim()),json::JStr(stable)]))
+      if !name.is_empty() {
+        let dest = safe+"_"+inv_attachment_name(name,fallback)
+        if inv_wx_staged(w,dir,dest)? {
+          inv_saved(seen,key,out,root,dest,id)?
+          continue
+        }
+      }
+      if seen.set.get(key).is_some() {
+        if name.is_empty() {
+          if inv_staged_unnamed(w,dir,safe+"_",idx)? is Some(existing) {
+            out.saved.push((wb_core::path_join(root,existing),id))
+          }
+        }
+        continue
+      }
+      let hash = inv_sha(mcp.conversation+"\x00"+id.trim()+"\x00"+stable).slice(0,12)
+      let rejected = "inv_wechat_rej:"+hash+":"+mode
+      if store is Some(st) { if wb_core::get_kv(st,rejected)?.is_some() { continue } }
+      let media = match inv_mcp_read(w,mcp,media_ref,image) {
+        Ok(data) => data
+        Err(e) => {
+          let red = wb_core::redact(name).text
+          let hint = if name.is_empty() { "附件#"+idx+" ("+wb_core::notify_take_chars(safe,10)+")" }
+            else if wb_core::notify_char_count(red) > 60 { wb_core::notify_take_chars(red,60)+"…" } else { red }
+          let reason = wb_core::redact(wb_core::core_error_message(e)).text
+          if reason.contains("cache_path_rejected") {
+            out.cache_rejected.push(WechatCacheRejectedItem::{kv_key:rejected,dedup_id:"inv-cache-rej-"+hash+"-"+mode,file_hint:hint,msg_id:safe})
+          } else { out.warnings.push("msg="+safe+" file="+hint+" ref="+hash+": "+reason) }
+          continue
+        }
+      }
+      let ext = inv_mime_ext(media.mime)
+      let default_name = if image { "receipt_"+idx+"."+ext } else { fallback }
+      let mut filename = inv_attachment_name(col_first([name,media.name]),default_name)
+      if image && inv_extension(filename).is_empty() { filename = inv_attachment_name(filename+"."+ext,default_name) }
+      let destination = safe+"_"+filename
+      if !inv_wx_staged(w,dir,destination)? {
+        let _ = inv_publish(w,dir,destination,media.data,false)?
+      }
+      inv_saved(seen,key,out,root,destination,id)?
+    }
+  }
+  Ok(())
+}
+
+pub fn poll_wechat_invoice_attachments_with_store(w : World, ctx : TaskContext, staging_dir : String,
+  store : Option[wb_core::Store]) -> Result[WechatPollResult,wb_core::CoreError] {
+  let out = WechatPollResult::{saved:[],warnings:[],cache_rejected:[]}
+  let endpoint = ctx.config.channels.wechat.mcp_url.trim()
+  let cfg = ctx.config.channels.invoice
+  if endpoint.is_empty() || cfg.chat_id.trim().is_empty() || inv_dry(ctx) { return Ok(out) }
+  let mcp = inv_mcp_start(w,endpoint,cfg.chat_id.trim(),cfg.allow_wechat_download)?
+  let dir = inv_dir(w,staging_dir,true)?
+  let result = inv_poll_files(w,mcp,staging_dir,dir,store,out)
+  inv_io(fs::dir_close(w,dir))?
+  result?
+  Ok(out)
+}
+
+pub fn poll_wechat_invoice_attachments(w : World, ctx : TaskContext, staging_dir : String) -> Result[Array[(String,String)],wb_core::CoreError] {
+  let result = poll_wechat_invoice_attachments_with_store(w,ctx,staging_dir,None)?
+  if !result.warnings.is_empty() { return Err(wb_core::Proc(result.warnings.join("; "))) }
+  Ok(result.saved)
+}

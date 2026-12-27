@@ -1,0 +1,237 @@
+import "fs"
+
+/// Only the path crosses thread boundaries. Handles and statements stay in their owning operation.
+pub struct Store {
+  pub db_path : String
+}
+
+extern "C" fn store_sleep(ms : Int) -> Int = "sqlite3_sleep"
+extern "C" fn store_errcode(db : Ptr) -> Int = "sqlite3_errcode"
+extern "C" fn store_lchmod(path : Ptr, mode : Int) -> Int = "lchmod"
+
+fn store_private(path : String) -> Result[Unit, CoreError] {
+  if unsafe { store_lchmod(path.as_cstr(), 384) } != 0 {
+    return Err(Io("cannot set 0600 on " + path))
+  }
+  Ok(())
+}
+
+fn store_configure(db : SqliteDb, path : String) -> Result[Unit, CoreError] {
+  sqlite_busy_timeout(db, 5000)?
+  store_private(path)?
+  for i in 1..=10 {
+    match sqlite_query_text(db, "PRAGMA journal_mode=WAL") {
+      Ok("wal") => break
+      Ok(_) => return Err(Db("WAL unavailable"))
+      Err(e) => {
+        let rc = unsafe { store_errcode(db.handle) }
+        if i == 10 || (rc != SQLITE_BUSY && rc != SQLITE_LOCKED) { return Err(e) }
+        let _ = unsafe { store_sleep(i * 20) }
+      }
+    }
+  }
+  sqlite_exec(db, "PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA journal_size_limit=67108864;")?
+  for suffix in ["-wal", "-shm"] {
+    let side = path + suffix
+    if file_mode_bits(side) is Ok(mode) {
+      if mode != 384 { store_private(side)? }
+    }
+  }
+  Ok(())
+}
+
+fn with_db[T](store : Store, op : (SqliteDb) -> Result[T, CoreError]) -> Result[T, CoreError] {
+  // SQLITE_OPEN_NOFOLLOW. Never silently recreate a database that vanished after initialization.
+  let db = sqlite_open_flags(store.db_path, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX | 16777216)?
+  let result = match store_configure(db, store.db_path) {
+    Ok(_) => op(db)
+    Err(e) => Err(e)
+  }
+  sqlite_close(db)?
+  result
+}
+
+fn immediate[T](db : SqliteDb, op : (SqliteDb) -> Result[T, CoreError]) -> Result[T, CoreError] {
+  sqlite_exec(db, "BEGIN IMMEDIATE")?
+  match op(db) {
+    Ok(v) => {
+      sqlite_exec(db, "COMMIT")?
+      Ok(v)
+    }
+    Err(e) => {
+      sqlite_exec(db, "ROLLBACK")?
+      Err(e)
+    }
+  }
+}
+
+fn write_store[T](store : Store, op : (SqliteDb) -> Result[T, CoreError]) -> Result[T, CoreError] {
+  with_db(store, fn(db : SqliteDb) -> Result[T, CoreError] { immediate(db, op) })
+}
+
+pub fn store_open(w : World, path : String) -> Result[Store, CoreError] {
+  store_init(w, path, true)
+}
+
+pub fn store_open_runtime(w : World, path : String) -> Result[Store, CoreError] {
+  store_init(w, path, false)
+}
+
+fn store_init(w : World, path : String, full : Bool) -> Result[Store, CoreError] {
+  if path.is_empty() || path.contains("\x00") || path == ":memory:" {
+    return Err(InvalidInput("Store requires a database file"))
+  }
+  match fs::create_dir_all(w, path_parent(path)) {
+    Err(e) => return Err(Io(e.message))
+    Ok(_) => ()
+  }
+  let opts = fs::OpenOptions::{ ..fs::open_options(), write: true, create_new: true, nofollow: true, mode: 384 }
+  match fs::open(w, path, opts) {
+    Ok(f) => if fs::close(w, f) is Err(e) { return Err(Io(e.message)) }
+    Err(e) => if !fs_exists(w, path) { return Err(Io(e.message)) }
+  }
+  let parent = match fs::canonicalize_existing(w, path_parent(path)) {
+    Ok(p) => p
+    Err(e) => return Err(Io(e.message))
+  }
+  let store = Store::{ db_path: path_join(parent, path_basename(path)) }
+  with_db(store, fn(db : SqliteDb) -> Result[Unit, CoreError] {
+    let version = sqlite_query_int64(db, "PRAGMA user_version")?
+    if version > SCHEMA_VERSION { return Err(Db("unsupported newer schema")) }
+    if !full && version == SCHEMA_VERSION { return Ok(()) }
+    if full && sqlite_query_text(db, "PRAGMA integrity_check")? != "ok" {
+      return Err(Db("SQLite integrity_check failed"))
+    }
+    immediate(db, fn(tx : SqliteDb) -> Result[Unit, CoreError] {
+      migrate_store(tx)?
+      if full { verify_store_fts(tx)? }
+      Ok(())
+    })
+  })?
+  Ok(store)
+}
+
+enum SqlArg {
+  Txt(String)
+  Num(Int64)
+  RealNum(Double)
+  OptTxt(Option[String])
+  OptNum(Option[Int64])
+  Flag(Bool)
+}
+
+fn bind_args(st : SqliteStmt, args : Array[SqlArg]) -> Result[Unit, CoreError] {
+  for i, v in args {
+    let n = i + 1
+    match v {
+      Txt(s) => stmt_bind_text(st, n, s)?
+      Num(x) => stmt_bind_int64(st, n, x)?
+      RealNum(x) => stmt_bind_double(st, n, x)?
+      OptTxt(s) => stmt_bind_opt_text(st, n, s)?
+      OptNum(x) => stmt_bind_opt_int64(st, n, x)?
+      Flag(b) => stmt_bind_int64(st, n, if b { 1L } else { 0L })?
+    }
+  }
+  Ok(())
+}
+
+fn statement[T](db : SqliteDb, sql : String, args : Array[SqlArg], op : (SqliteStmt) -> Result[T, CoreError]) -> Result[T, CoreError] {
+  let st = sqlite_prepare(db, sql)?
+  let result = match bind_args(st, args) {
+    Ok(_) => op(st)
+    Err(e) => Err(e)
+  }
+  stmt_finalize(st)
+  result
+}
+
+fn execute(db : SqliteDb, sql : String, args : Array[SqlArg]) -> Result[Int, CoreError] {
+  statement(db, sql, args, fn(st : SqliteStmt) -> Result[Int, CoreError] {
+    if stmt_step(st)? { return Err(Db("unexpected result row")) }
+    Ok(sqlite_changes(db))
+  })
+}
+
+fn change(store : Store, sql : String, args : Array[SqlArg]) -> Result[Bool, CoreError] {
+  write_store(store, fn(db : SqliteDb) -> Result[Bool, CoreError] {
+    Ok(execute(db, sql, args)? > 0)
+  })
+}
+
+fn insert_row(db : SqliteDb, sql : String, args : Array[SqlArg]) -> Result[Int64, CoreError] {
+  if execute(db, sql, args)? != 1 { return Err(Db("expected one inserted row")) }
+  Ok(sqlite_last_insert_rowid(db))
+}
+
+fn insert_store(store : Store, sql : String, args : Array[SqlArg]) -> Result[Int64, CoreError] {
+  write_store(store, fn(db : SqliteDb) -> Result[Int64, CoreError] { insert_row(db, sql, args) })
+}
+
+fn query[T](db : SqliteDb, sql : String, args : Array[SqlArg], read : (SqliteStmt) -> T) -> Result[Array[T], CoreError] {
+  statement(db, sql, args, fn(st : SqliteStmt) -> Result[Array[T], CoreError] {
+    let rows : Array[T] = []
+    while stmt_step(st)? { rows.push(read(st)) }
+    Ok(rows)
+  })
+}
+
+fn select_store[T](store : Store, sql : String, args : Array[SqlArg], read : (SqliteStmt) -> T) -> Result[Array[T], CoreError] {
+  with_db(store, fn(db : SqliteDb) -> Result[Array[T], CoreError] { query(db, sql, args, read) })
+}
+
+fn first_row[T](rows : Array[T]) -> Option[T] {
+  if rows.is_empty() { None } else { Some(rows[0]) }
+}
+
+fn required_row[T](rows : Array[T]) -> Result[T, CoreError] {
+  if rows.length() != 1 { return Err(NotFound("expected one matching row")) }
+  Ok(rows[0])
+}
+
+fn read_string(s : SqliteStmt) -> String { stmt_col_text(s, 0) }
+
+fn read_id(s : SqliteStmt) -> Int64 { stmt_col_int64(s, 0) }
+
+fn filter_text(s : Option[String]) -> SqlArg {
+  let clean = s.unwrap_or("").trim()
+  if clean.is_empty() { OptTxt(None) } else { Txt(clean) }
+}
+
+fn row_limit(n : Int) -> SqlArg {
+  Num(if n < 1 { 1L } else if n > 500 { 500L } else { n.to_int64() })
+}
+
+fn valid_time(s : String) -> Result[Unit, CoreError] {
+  if parse_rfc3339_epoch_secs(s).is_none() { return Err(InvalidInput("invalid RFC3339 timestamp")) }
+  Ok(())
+}
+
+pub fn backup_db(w : World, store : Store, dest : String) -> Result[Unit, CoreError] {
+  if fs::canonicalize_existing(w, dest).unwrap_or(dest) == store.db_path || dest.contains("\x00") { return Err(InvalidInput("invalid backup destination")) }
+  let parent = path_parent(dest)
+  if fs::create_dir_all(w, parent) is Err(e) { return Err(Io(e.message)) }
+  let real_dir = match fs::canonicalize_existing(w, parent) {
+    Ok(p) => p
+    Err(e) => return Err(Io(e.message))
+  }
+  let temp = match fs::create_temp_dir(w, real_dir, ".wb-backup-*") {
+    Ok(f) => f
+    Err(e) => return Err(Io(e.message))
+  }
+  let copy = path_join(temp, "snapshot")
+  let result = with_db(store, fn(db : SqliteDb) -> Result[Unit, CoreError] {
+    let _ = execute(db, "VACUUM INTO ?1", [Txt(copy)])?
+    store_private(copy)
+  })
+  if result is Err(e) {
+    let _ = fs::remove_all(w, temp)
+    return Err(e)
+  }
+  if fs::rename(w, copy, dest) is Err(e) {
+    let _ = fs::remove_all(w, temp)
+    return Err(Io(e.message))
+  }
+  if fs::remove_dir(w, temp) is Err(e) { return Err(Io(e.message)) }
+  if fs::sync_dir(w, parent) is Err(e) { return Err(Io(e.message)) }
+  Ok(())
+}

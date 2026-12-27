@@ -1,0 +1,309 @@
+/// R20: only the TCC-authorized helper may access ChatStorage, including its WAL.
+import "wb_core"
+import "json"
+import "fs"
+import "ioerr"
+import "time"
+
+fn col_dry(ctx : TaskContext, key : String) -> Bool {
+  ctx.dry_run || ctx.config.global.dry_run || match ctx.config.tasks.get(key) {
+    Some(t) => t.dry_run
+    None => false
+  }
+}
+
+fn col_empty_cursor(key : String, initial : String) -> wb_core::CursorRow {
+  wb_core::CursorRow::{
+    source_key:key, latest_event_at:"", source_updated_at:"", last_ok_fetched_at:"",
+    last_ok_cursor:initial, processed_cursor:initial, writeback_status:"", last_err:"",
+    consecutive_fails:0L, meta_json:"{}",
+  }
+}
+
+fn col_counts(batch : wb_core::InsertBatchResult) -> Array[(String,String,Int)] {
+  let rows : Array[(String,String,Int)] = []
+  for ch in batch.inserted_by_chat.keys() {
+    if batch.inserted_by_chat.get(ch) is Some(chats) {
+      for id in chats.keys() { rows.push((ch,id,chats.get(id).unwrap_or(0))) }
+    }
+  }
+  rows
+}
+
+fn col_json(raw : String) -> json::JsonValue {
+  match json::parse(raw) { Ok(x) => x, Err(_) => json::JNull }
+}
+
+fn col_get(obj : json::JsonValue, k : String) -> json::JsonValue {
+  json::obj_get(obj,k).unwrap_or(json::JNull)
+}
+
+fn col_str(obj : json::JsonValue, k : String) -> String {
+  wb_core::json_opt_str(obj,k,"")
+}
+
+fn col_num(obj : json::JsonValue, k : String) -> Int64 {
+  wb_core::json_opt_int64(obj,k,0L)
+}
+
+fn col_bool(obj : json::JsonValue, k : String) -> Bool {
+  wb_core::json_opt_bool(obj,k,false)
+}
+
+fn col_error(e : wb_core::CoreError) -> String {
+  wb_core::redact(wb_core::core_error_message(e)).text
+}
+
+fn col_utc(sec : Int64, fallback : String) -> String {
+  match time::Timestamp::from_second(sec) {
+    Ok(t) => t.to_rfc3339().replace("Z","+00:00")
+    Err(_) => fallback
+  }
+}
+
+// Bound reads on the open descriptor, including files that grow after lstat.
+fn col_read_bounded(w : World, path : String, limit : Int) -> Option[String] {
+  let f = match fs::open_read_nofollow(w,path) { Ok(x) => x, Err(_) => return None }
+  let result = col_read_file(w,f,limit)
+  let _ = fs::close(w,f)
+  result
+}
+
+fn col_read_file(w : World, f : fs::File, limit : Int) -> Option[String] {
+  let meta = match fs::file_metadata(w,f) { Ok(m) => m, Err(_) => return None }
+  if !(meta.kind is fs::FileKind::File) || meta.size > limit.to_int64() { return None }
+  let bytes = Bytes::new(meta.size.to_int()+1)
+  let mut n = 0
+  while n < bytes.length() {
+    match fs::read_into(w,f,bytes,n,bytes.length()-n) {
+      Ok(0) => break
+      Ok(r) => n += r
+      Err(_) => return None
+    }
+  }
+  if n.to_int64() != meta.size { return None }
+  let text = bytes.slice(0,n).to_string()
+  if wb_core::llm_is_valid_utf8(text) { Some(text) } else { None }
+}
+
+fn wa_names(w : World, home : String, observed : Map[String,String], persist : Bool) -> Map[String,String] {
+  let names : Map[String,String] = Map::new()
+  let path = wb_core::entities_path(home)
+  if wb_core::flock_acquire(w,wb_core::resolve_lock_path(w,home,"entities.lock"),false) is Ok(lock) {
+    let root = match fs::try_lstat(w,path) {
+      Ok(None) => json::JObj([])
+      Ok(Some(m)) => if m.kind is fs::FileKind::File {
+        col_json(col_read_bounded(w,path,2097152).unwrap_or(""))
+      } else { json::JNull }
+      _ => json::JNull
+    }
+    let mut obj = col_get(root,"chat_names")
+    if obj is json::JNull { obj = json::JObj([]) }
+    if obj is json::JObj(fields) {
+      for f in fields {
+        if f.value is json::JStr(s) { names.set(f.key.trim(),s.trim()) }
+      }
+      if persist && (root is json::JObj(_)) {
+        let mut changed = false
+        for id in json::sorted_keys(observed) {
+          let clean = observed.get(id).unwrap_or("")
+          if !clean.is_empty() && col_str(obj,id) != clean {
+            obj = wb_core::cfg_obj_set(obj,id,json::JStr(clean))
+            changed = true
+          }
+        }
+        if changed {
+          let text = wb_core::cfg_json_pretty(wb_core::cfg_obj_set(root,"chat_names",obj)) + "\n"
+          let _ = wb_core::atomic_write_private_str(w,path,text,384)
+        }
+      }
+    }
+    wb_core::flock_release(lock)
+  }
+  for id in observed.keys() { names.set(id,observed.get(id).unwrap_or("")) }
+  names
+}
+
+fn wa_name(raw : String) -> String {
+  let clean = wb_core::entities_sanitize_chat_name(raw,raw.length())
+  wb_core::entities_sanitize_chat_name(wb_core::redact(clean).text,120)
+}
+
+fn wa_group(id : String) -> Bool {
+  id.length() > 5 && wb_core::ascii_lower(id).ends_with("@g.us") &&
+  !id.contains(",") && !wb_core::cfg_has_control_char(id) && !id.slice(0,id.length()-5).contains("@")
+}
+
+fn col_fields_ok(obj : json::JsonValue, strs : Array[String], nums : Array[String], flags : Array[String]) -> Bool {
+  if !(obj is json::JObj(_)) { return false }
+  for k in strs { if json::obj_get(obj,k) is Some(x) { if !(x is json::JStr(_)) { return false } } }
+  for k in nums { if json::obj_get(obj,k) is Some(x) { if !(x is json::JInt(_)) { return false } } }
+  for k in flags { if json::obj_get(obj,k) is Some(x) { if !(x is json::JBool(_)) { return false } } }
+  true
+}
+
+fn wa_page_valid(p : json::JsonValue) -> Bool {
+  if !(col_get(p,"ok") is json::JBool(_)) ||
+  !col_fields_ok(p,[],["max_pk","scanned_count"],["unchanged","whatsapp_running","has_more"]) ||
+  col_num(p,"scanned_count") < 0L { return false }
+  for k in ["db_stat","wal_stat"] {
+    if json::obj_get(p,k) is Some(x) {
+      if !col_fields_ok(x,[],["size","mtime_ns"],[]) || col_num(x,"size") < 0L || col_num(x,"mtime_ns") < 0L { return false }
+    }
+  }
+  if json::obj_get(p,"messages") is Some(ms) {
+    if ms is json::JArr(rows) {
+      for m in rows {
+        if !(col_get(m,"jid") is json::JStr(_)) || !(col_get(m,"pk") is json::JInt(_)) ||
+        !col_fields_ok(m,["chat_name","sender","text"],["message_date_unix"],["media_missing","is_from_me","isFromMe"]) ||
+        (json::obj_get(m,"is_from_me").is_some() && json::obj_get(m,"isFromMe").is_some()) { return false }
+        match col_get(m,"media_path") { json::JNull => (), json::JStr(_) => (), _ => return false }
+      }
+    } else { return false }
+  }
+  true
+}
+
+fn wa_page(w : World, bin : String, args : Array[String]) -> Result[json::JsonValue,wb_core::CoreError] {
+  let out = wb_core::run_command(w,wb_core::ProcRequest::{..wb_core::proc_request(bin,args),timeout_ms:30000})?
+  if out.timed_out || out.output_truncated { return Err(wb_core::Proc("workbench-helper whatsapp-read timed out or overflowed")) }
+  let text = wb_core::proc_stdout_str(out)
+  let p = if wb_core::llm_is_valid_utf8(text) { col_json(text) } else { json::JNull }
+  if !wa_page_valid(p) { return Err(wb_core::Proc("invalid whatsapp-read JSON (exit="+out.exit_code.to_string()+")")) }
+  if !col_bool(p,"ok") {
+    return Err(wb_core::Proc("whatsapp-read error: "+wb_core::redact(wb_core::json_opt_str(p,"error_code","whatsapp_read_failed")).text))
+  }
+  if out.exit_code != 0 { return Err(wb_core::Proc("whatsapp-read exited with status "+out.exit_code.to_string())) }
+  Ok(p)
+}
+
+fn wa_stat(obj : json::JsonValue) -> json::JsonValue {
+  json::JObj([json::field("mtime_ns",json::JInt(col_num(obj,"mtime_ns"))),json::field("size",json::JInt(col_num(obj,"size")))])
+}
+
+pub fn run_collect_whatsapp(w : World, ctx : TaskContext) -> Result[TaskOutcome,wb_core::CoreError] {
+  let cfg = ctx.config.channels.whatsapp
+  let db = wb_core::resolve_path_template(w,cfg.db_path,ctx.assistant_home)
+  if cfg.db_path.trim().is_empty() || db.trim().is_empty() {
+    return Ok(task_outcome_skipped(CollectWhatsapp,"whatsapp db_path not configured"))
+  }
+  let ids : Array[String] = []
+  let allowed : Map[String,Bool] = Map::new()
+  for raw in cfg.whitelist_jids {
+    let id = raw.trim()
+    if wa_group(id) { ids.push(id); allowed.set(wb_core::ascii_lower(id),true) }
+  }
+  if ids.is_empty() {
+    return Ok(task_outcome_skipped(CollectWhatsapp,"whatsapp whitelist_jids empty or has no @g.us group JIDs (fail-closed)"))
+  }
+  let dry = col_dry(ctx,"collect_whatsapp")
+  let saved = wb_core::get_cursor(ctx.store,"collect_whatsapp")?
+  let prev = saved.unwrap_or(col_empty_cursor("collect_whatsapp","0"))
+  let meta = col_json(prev.meta_json)
+  let limit = if cfg.max_batch_rows < 1 { 1 } else if cfg.max_batch_rows > 2000 { 2000 } else { cfg.max_batch_rows }
+  let now = wb_core::now_rfc3339_local(w)
+  let mut pk = prev.last_ok_cursor.to_int64().unwrap_or(0L)
+  let mut latest = prev.latest_event_at
+  let mut pages = 0
+  let mut caught = false
+  let mut last = json::JNull
+  let mut failure : Option[wb_core::CoreError] = None
+  let events : Array[wb_core::NewEvent] = []
+  let observed : Map[String,String] = Map::new()
+  // F14: Side-effect-free read (never quarantine outside `health.lock`); fail-safe to `false`
+  // on corrupt/unreadable health so we bypass the stat cache and prove real SQLite read access.
+  let tcc_currently_ok = match fs::read_to_string(w, wb_core::path_join(ctx.assistant_home, "health.json")) {
+    Ok(raw) => match json::parse(raw) {
+      Ok(jv) => match json::obj_get(jv, "checks") {
+        Some(chk) => col_bool(chk, "tcc_whatsapp_ok")
+        None => false
+      }
+      Err(_) => false
+    }
+    Err(e) => ioerr::is_not_found(e)
+  }
+  for page in 0..50 {
+    let args = ["whatsapp-read","--db",db,"--after-pk",pk.to_string(),"--limit",limit.to_string(),"--jids",ids.join(",")]
+    // F14: When TCC is currently red (`tcc_whatsapp_ok == false`), bypass the metadata-only unchanged
+    // shortcut so `workbench-helper` actually opens SQLite and proves real read permission recovery.
+    if page == 0 && tcc_currently_ok && col_num(col_get(meta,"db_stat"),"size") > 0L {
+      for part in ["db","wal"] {
+        let stat = col_get(meta,part+"_stat")
+        args.push("--"+part+"-mtime-ns")
+        args.push(col_num(stat,"mtime_ns").to_string())
+        args.push("--"+part+"-size")
+        args.push(col_num(stat,"size").to_string())
+      }
+    }
+    let p = match wa_page(w,ctx.config.channels.integrations.swift_helper_bin,args) {
+      Ok(x) => x
+      Err(e) => { failure = Some(e); break }
+    }
+    let rows = match col_get(p,"messages") { json::JArr(xs) => xs, _ => [] }
+    let more = col_bool(p,"has_more")
+    let next = col_num(p,"max_pk")
+    if page == 0 && col_bool(p,"unchanged") && rows.is_empty() && next <= pk && !more {
+      if saved.is_some() && (prev.consecutive_fails > 0L || prev.writeback_status != "ok") {
+        let _ = wb_core::insert_events_with_cursor(ctx.store,[],Some(wb_core::CursorRow::{..prev,
+          last_ok_fetched_at:now,writeback_status:"ok",last_err:"",consecutive_fails:0L}))?
+      }
+      let o = task_outcome_ok(CollectWhatsapp,"whatsapp unchanged (0 writes)")
+      if dry { o.status = "dry_run" }
+      return Ok(o)
+    }
+    if more && next <= pk {
+      failure = Some(wb_core::Proc("whatsapp-read pagination stalled: has_more=true without advancing max_pk"))
+      break
+    }
+    pages += 1
+    last = p
+    for m in rows {
+      let jid = col_str(m,"jid")
+      let id = jid.trim()
+      if !wa_group(id) || !allowed.get(wb_core::ascii_lower(id)).unwrap_or(false) { continue }
+      let name = wa_name(col_str(m,"chat_name"))
+      if !name.is_empty() { observed.set(id,name) }
+      let occurred = col_utc(col_num(m,"message_date_unix"),now)
+      latest = wb_core::max_rfc3339(latest,occurred)
+      let mine = col_bool(m,"is_from_me") || col_bool(m,"isFromMe")
+      let mut body = col_str(m,"text")
+      let media = col_str(m,"media_path")
+      if col_bool(m,"media_missing") || !media.is_empty() {
+        if !body.is_empty() { body += " " }
+        body += if col_bool(m,"media_missing") { "[media_missing]" } else { "[media: "+media+"]" }
+      }
+      events.push(wb_core::NewEvent::{channel:"whatsapp",chat_id:jid,msg_id:col_num(m,"pk").to_string(),
+        sender:if mine { "me" } else { col_str(m,"sender") },occurred_at:occurred,source_updated_at:now,
+        fetched_at:now,provenance:if mine { "user_direct" } else { "external_untrusted" },
+        body:wb_core::sanitize_untrusted_tags(body),source_ref:"whatsapp:"+jid,group_id:"",is_self:mine})
+    }
+    if next > pk { pk = next }
+    if !more { caught = true; break }
+  }
+  let err = match failure { Some(e) => col_error(e), None => "" }
+  if pages == 0 {
+    let _ = wb_core::insert_events_with_cursor(ctx.store,[],Some(wb_core::CursorRow::{..prev,
+      writeback_status:"fail",last_err:err,consecutive_fails:prev.consecutive_fails+1L}))
+    return Err(failure.unwrap_or(wb_core::Proc("whatsapp-read failed without returning a page")))
+  }
+  // Never use stats from an unfinished page sequence to short-circuit the next run.
+  let stats = if caught { last } else { json::JNull }
+  let running = col_bool(last,"whatsapp_running")
+  let next_meta = json::JObj([json::field("db_stat",wa_stat(col_get(stats,"db_stat"))),
+    json::field("wal_stat",wa_stat(col_get(stats,"wal_stat"))),json::field("whatsapp_running",json::JBool(running)),
+    json::field("stale_alert_suppressed",json::JBool(!running))])
+  let partial = failure.is_some()
+  let cursor = wb_core::CursorRow::{source_key:prev.source_key,latest_event_at:latest,source_updated_at:latest,
+    last_ok_fetched_at:now,last_ok_cursor:pk.to_string(),processed_cursor:pk.to_string(),
+    writeback_status:if partial { "partial" } else { "ok" },last_err:err,
+    consecutive_fails:if partial { prev.consecutive_fails+1L } else { 0L },meta_json:json::stringify(next_meta)}
+  let batch = wb_core::insert_events_with_cursor(ctx.store,events,Some(cursor))?
+  let names = wa_names(w,ctx.assistant_home,observed,!dry)
+  let label = "白名单监控 "+ids.length().to_string()+" 个群"+if partial { "（部分成功）" } else { "" }
+  let tail = if partial { " across "+pages.to_string()+" pages (partial: more pending)" }
+  else if !caught { " ("+pages.to_string()+" pages, more pending)" } else { "" }
+  Ok(TaskOutcome::{..task_outcome_ok(CollectWhatsapp,"max_pk="+pk.to_string()+", "+batch.inserted.to_string()+" messages inserted"+tail),
+    status:if partial { "partial" } else if dry { "dry_run" } else { "ok" },fetched_count:events.length(),
+    inserted_count:batch.inserted,skipped_count:batch.skipped,redacted_count:batch.redacted_count,
+    coverage_range:format_coverage_range(label,col_counts(batch),names,[]),error_summary:err})
+}

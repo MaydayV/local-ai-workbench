@@ -1,0 +1,852 @@
+///| Test support: a strict loopback MCP (Streamable HTTP) mock server on blocking TCP primitives,
+///| port of `spawn_strict_mcp_server` / `StrictMcpState` from tasks/tests/batch1_wechat_tests.rs.
+///| State lives in `Mutex`-guarded maps (string keys, JSON-string values) so the server thread and
+///| the test body can both touch it; every request is recorded in `calls` as `tool \t args-json`.
+
+import "dial"
+import "json"
+import "wb_core"
+
+pub let CW_T_SESSION : String = "sess_strict_001"
+
+pub struct CwMock {
+  pub port : Int
+  pub cfg : Mutex[Map[String, String]]
+  pub files : Mutex[Map[String, ImmBytes]]
+  pub calls : Mutex[Array[String]]
+}
+
+fn cw_t_must[T](r : Result[T, wb_core::CoreError]) -> T {
+  match r {
+    Ok(x) => x
+    Err(e) => panic(wb_core::core_error_message(e))
+  }
+}
+
+pub fn cw_t_q(s : String) -> String {
+  s
+}
+
+// ----------------------------- state accessors -----------------------------
+
+pub fn cw_t_set(mk : CwMock, key : String, value : String) -> Unit {
+  mk.cfg.with_lock(fn(m : Map[String, String]) -> Unit { m.set(key, value) })
+}
+
+pub fn cw_t_unset(mk : CwMock, key : String) -> Unit {
+  mk.cfg.with_lock(fn(m : Map[String, String]) -> Unit { m.remove(key) })
+}
+
+fn cw_t_get(cfg : Mutex[Map[String, String]], key : String) -> Option[String] {
+  cfg.with_lock(fn(m : Map[String, String]) -> Option[String] { m.get(key) })
+}
+
+fn cw_t_get_or(cfg : Mutex[Map[String, String]], key : String, def : String) -> String {
+  match cw_t_get(cfg, key) {
+    Some(v) => v
+    None => def
+  }
+}
+
+pub fn cw_t_conv(mk : CwMock, cursor : String, page_json : String) -> Unit {
+  cw_t_set(mk, "conv|" + cursor, page_json)
+}
+
+pub fn cw_t_tags(mk : CwMock, cursor : String, page_json : String) -> Unit {
+  cw_t_set(mk, "tags|" + cursor, page_json)
+}
+
+pub fn cw_t_members(mk : CwMock, tag_id : String, cursor : String, page_json : String) -> Unit {
+  cw_t_set(mk, "members|" + tag_id + "|" + cursor, page_json)
+}
+
+pub fn cw_t_msgs(mk : CwMock, cid : String, cursor : String, page_json : String) -> Unit {
+  cw_t_set(mk, "msgs|" + cid + "|" + cursor, page_json)
+}
+
+pub fn cw_t_count(mk : CwMock, cid : String, n : Int) -> Unit {
+  cw_t_set(mk, "count|" + cid, n.to_string())
+}
+
+pub fn cw_t_msg_error(mk : CwMock, cid : String, msg : String) -> Unit {
+  cw_t_set(mk, "msgerr|" + cid, msg)
+}
+
+pub fn cw_t_clear_msg_error(mk : CwMock, cid : String) -> Unit {
+  cw_t_unset(mk, "msgerr|" + cid)
+}
+
+/// Registers a downloadable file. `override_total` < 0 means "use the real length".
+pub fn cw_t_file(
+  mk : CwMock,
+  media_ref : String,
+  data : Bytes,
+  chunk_size : Int,
+  source_version : String,
+  use_resource_blob : Bool,
+  override_total : Int64,
+  mutate_on_second : Bool,
+) -> Unit {
+  let p = "file|" + media_ref + "|"
+  cw_t_set(mk, p + "chunk", chunk_size.to_string())
+  cw_t_set(mk, p + "sv", source_version)
+  cw_t_set(mk, p + "blob", if use_resource_blob { "1" } else { "0" })
+  cw_t_set(mk, p + "total", override_total.to_string())
+  cw_t_set(mk, p + "mutate", if mutate_on_second { "1" } else { "0" })
+  let imm = data.to_imm()
+  mk.files.with_lock(fn(m : Map[String, ImmBytes]) -> Unit { m.set(media_ref, imm) })
+}
+
+pub fn cw_t_calls_clear(mk : CwMock) -> Unit {
+  mk.calls.with_lock(fn(a : Array[String]) -> Unit { a.clear() })
+}
+
+pub fn cw_t_call_count(mk : CwMock) -> Int {
+  mk.calls.with_lock(fn(a : Array[String]) -> Int { a.length() })
+}
+
+fn cw_t_call_raw(mk : CwMock, i : Int) -> String {
+  mk.calls.with_lock(fn(a : Array[String]) -> String { a[i] })
+}
+
+pub fn cw_t_call_tool(mk : CwMock, i : Int) -> String {
+  let raw = cw_t_call_raw(mk, i)
+  let tab = raw.index_of("\t")
+  raw.slice(0, tab)
+}
+
+pub fn cw_t_call_args(mk : CwMock, i : Int) -> json::JsonValue {
+  let raw = cw_t_call_raw(mk, i)
+  let tab = raw.index_of("\t")
+  match json::parse(raw.slice(tab + 1, raw.length())) {
+    Ok(v) => v
+    Err(e) => panic("bad recorded args: " + e)
+  }
+}
+
+/// Tool names of all recorded calls, in order.
+pub fn cw_t_tools(mk : CwMock) -> Array[String] {
+  let out : Array[String] = []
+  for i in 0..cw_t_call_count(mk) {
+    out.push(cw_t_call_tool(mk, i))
+  }
+  out
+}
+
+pub fn cw_t_count_tool(mk : CwMock, tool : String) -> Int {
+  let mut n = 0
+  for t in cw_t_tools(mk) {
+    if t == tool {
+      n += 1
+    }
+  }
+  n
+}
+
+/// Indexes of recorded calls of `tool`.
+pub fn cw_t_calls_of(mk : CwMock, tool : String) -> Array[Int] {
+  let out : Array[Int] = []
+  for i in 0..cw_t_call_count(mk) {
+    if cw_t_call_tool(mk, i) == tool {
+      out.push(i)
+    }
+  }
+  out
+}
+
+/// Distinct `conversation_id`s seen in calls of `tool`.
+pub fn cw_t_queried(mk : CwMock, tool : String) -> Array[String] {
+  let out : Array[String] = []
+  for i in cw_t_calls_of(mk, tool) {
+    match json::obj_get(cw_t_call_args(mk, i), "conversation_id") {
+      Some(json::JStr(s)) => {
+        if !out.contains(s) {
+          out.push(s)
+        }
+      }
+      _ => ()
+    }
+  }
+  out
+}
+
+pub fn cw_t_arg_str(args : json::JsonValue, key : String) -> Option[String] {
+  match json::obj_get(args, key) {
+    Some(json::JStr(s)) => Some(s)
+    _ => None
+  }
+}
+
+// ----------------------------- base64 / http helpers -----------------------------
+
+pub fn cw_t_b64(data : Bytes) -> String {
+  let table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+  let sb = StringBuilder::with_capacity(data.length() * 4 / 3 + 4)
+  let n = data.length()
+  let mut i = 0
+  while i < n {
+    let b0 = data[i].to_int()
+    let b1 = if i + 1 < n { data[i + 1].to_int() } else { 0 }
+    let b2 = if i + 2 < n { data[i + 2].to_int() } else { 0 }
+    sb.write_byte(table[(b0 >> 2) & 63].to_byte())
+    sb.write_byte(table[((b0 & 3) << 4) | (b1 >> 4)].to_byte())
+    if i + 1 < n {
+      sb.write_byte(table[((b1 & 15) << 2) | (b2 >> 6)].to_byte())
+    } else {
+      sb.write_string("=")
+    }
+    if i + 2 < n {
+      sb.write_byte(table[b2 & 63].to_byte())
+    } else {
+      sb.write_string("=")
+    }
+    i += 3
+  }
+  sb.to_string()
+}
+
+/// 0,1,..,255,0,1,.. repeated, `len` bytes (the Rust tests' `(0u8..=255).cycle().take(len)`).
+pub fn cw_t_cycle_bytes(len : Int) -> Bytes {
+  let sb = StringBuilder::with_capacity(len)
+  for i in 0..len {
+    sb.write_byte((i % 256).to_byte())
+  }
+  sb.to_bytes()
+}
+
+pub fn cw_t_repeat_bytes(b : Int, len : Int) -> Bytes {
+  let sb = StringBuilder::with_capacity(len)
+  for _ in 0..len {
+    sb.write_byte(b.to_byte())
+  }
+  sb.to_bytes()
+}
+
+fn cw_t_header_end(s : String) -> Int {
+  s.index_of("\r\n\r\n")
+}
+
+fn cw_t_content_length(headers : String) -> Int {
+  for line in headers.split("\r\n") {
+    let colon = line.index_of(":")
+    if colon > 0 {
+      let k = wb_core::ascii_lower(line.slice(0, colon).trim())
+      if k == "content-length" {
+        match line.slice(colon + 1, line.length()).trim().to_int() {
+          Some(n) => return n
+          None => return 0
+        }
+      }
+    }
+  }
+  0
+}
+
+/// Reads one HTTP request: `(raw headers, body)`; `("", "")` when the peer sent nothing usable.
+fn cw_t_read_request(w : World, fd : Int) -> (String, String) {
+  let sb = StringBuilder::new()
+  let mut hend = -1
+  let mut clen = 0
+  while true {
+    let chunk = tcp_read(w, fd, 65536)
+    if chunk.length() == 0 {
+      break
+    }
+    sb.write_string(chunk)
+    let cur = sb.to_string()
+    if hend < 0 {
+      let idx = cw_t_header_end(cur)
+      if idx >= 0 {
+        hend = idx + 4
+        clen = cw_t_content_length(cur.slice(0, idx))
+      }
+    }
+    if hend >= 0 && cur.length() >= hend + clen {
+      break
+    }
+  }
+  let raw = sb.to_string()
+  if hend < 0 {
+    return ("", "")
+  }
+  let end = if raw.length() < hend + clen { raw.length() } else { hend + clen }
+  (raw.slice(0, hend), raw.slice(hend, end))
+}
+
+fn cw_t_http(status_line : String, content_type : String, extra : String, body : String) -> String {
+  let ct = if content_type.length() > 0 { "Content-Type: " + content_type + "\r\n" } else { "" }
+  "HTTP/1.1 " + status_line + "\r\n" + ct + extra + "Content-Length: " + body.length().to_string() + "\r\nConnection: close\r\n\r\n" + body
+}
+
+// ----------------------------- tool validation -----------------------------
+
+fn cw_t_validate_keys(args : json::JsonValue, allowed : Array[String]) -> Option[String] {
+  match args {
+    json::JObj(fs) => {
+      for f in fs {
+        if !allowed.contains(f.key) {
+          return Some("unexpected argument key '" + f.key + "'")
+        }
+      }
+      None
+    }
+    _ => Some("arguments must be a JSON object")
+  }
+}
+
+fn cw_t_require_str(args : json::JsonValue, key : String) -> Result[String, String] {
+  match json::obj_get(args, key) {
+    Some(json::JStr(s)) => {
+      let t = s.trim()
+      if t.length() > 0 {
+        return Ok(t)
+      }
+    }
+    _ => ()
+  }
+  Err("missing or empty required string argument '" + key + "'")
+}
+
+fn cw_t_validate_page_size(args : json::JsonValue) -> Option[String] {
+  match json::obj_get(args, "page_size") {
+    None => None
+    Some(json::JInt(n)) => {
+      if n <= 0L || n > 500L {
+        Some("page_size " + n.to_string() + " out of allowed 1..=500 range")
+      } else {
+        None
+      }
+    }
+    Some(_) => Some("page_size must be a positive integer")
+  }
+}
+
+fn cw_t_is_some_nonempty_str(args : json::JsonValue, key : String) -> Bool {
+  match json::obj_get(args, key) {
+    Some(json::JStr(s)) => s.length() > 0
+    _ => false
+  }
+}
+
+fn cw_t_parse_or_null(s : String) -> json::JsonValue {
+  match json::parse(s) {
+    Ok(v) => v
+    Err(_) => json::JNull
+  }
+}
+
+fn cw_t_wrap_sc(page : json::JsonValue) -> json::JsonValue {
+  json::JObj([json::field("structuredContent", page)])
+}
+
+fn cw_t_empty_page(key : String) -> json::JsonValue {
+  json::JObj([json::field(key, json::JArr([])), json::field("has_more", json::JBool(false))])
+}
+
+fn cw_t_cfg_page(cfg : Mutex[Map[String, String]], key : String, fallback : json::JsonValue) -> json::JsonValue {
+  match cw_t_get(cfg, key) {
+    Some(s) => cw_t_wrap_sc(cw_t_parse_or_null(s))
+    None => cw_t_wrap_sc(fallback)
+  }
+}
+
+fn cw_t_u64(args : json::JsonValue, key : String, def : Int) -> Int {
+  match json::obj_get(args, key) {
+    Some(json::JInt(n)) => if n >= 0L { n.to_int() } else { def }
+    _ => def
+  }
+}
+
+fn cw_t_min(a : Int, b : Int) -> Int {
+  if a < b { a } else { b }
+}
+
+/// Mirrors the Rust `outcome` match: `Ok(result)` or `Err((code, message))`.
+fn cw_t_dispatch(
+  cfg : Mutex[Map[String, String]],
+  files : Mutex[Map[String, ImmBytes]],
+  tool : String,
+  args : json::JsonValue,
+) -> Result[json::JsonValue, (Int, String)] {
+  let account_id = cw_t_get_or(cfg, "account_id", "")
+  let instance_id = cw_t_get_or(cfg, "instance_id", "")
+  let login_gen = cw_t_get_or(cfg, "login_generation", "1")
+  let gen_json = match login_gen.to_int() {
+    Some(n) => json::JInt(n.to_int64())
+    None => json::JStr(login_gen)
+  }
+
+  if tool == "accounts.list" {
+    match cw_t_validate_keys(args, []) {
+      Some(e) => return Err((-32602, e))
+      None => ()
+    }
+    match cw_t_get(cfg, "err|accounts") {
+      Some(e) => return Err((-32000, e))
+      None => ()
+    }
+    return Ok(cw_t_wrap_sc(json::JObj([json::field("accounts", json::JArr([json::JObj([
+      json::field("account_id", json::JStr(account_id)),
+      json::field("instance_id", json::JStr(instance_id)),
+      json::field("login_generation", gen_json),
+    ])]))])))
+  }
+
+  if tool == "tags.list" || tool == "conversations.list" {
+    match cw_t_validate_keys(args, ["account_id", "cursor", "page_size", "instance_id", "login_generation"]) {
+      Some(e) => return Err((-32602, e))
+      None => ()
+    }
+    match cw_t_require_str(args, "account_id") {
+      Ok(acct) => {
+        if acct != account_id {
+          return Err((-32602, "unknown account_id " + acct))
+        }
+      }
+      Err(e) => return Err((-32602, e))
+    }
+    match cw_t_validate_page_size(args) {
+      Some(e) => return Err((-32602, e))
+      None => ()
+    }
+    let cursor = cw_t_arg_str(args, "cursor").unwrap_or("")
+    if tool == "tags.list" {
+      match cw_t_get(cfg, "err|tags_list") {
+        Some(e) => return Err((-32000, e))
+        None => ()
+      }
+      return Ok(cw_t_cfg_page(cfg, "tags|" + cursor, cw_t_empty_page("tags")))
+    }
+    match cw_t_get(cfg, "err|conversations") {
+      Some(e) => return Err((-32000, e))
+      None => ()
+    }
+    let fallback = json::JObj([
+      json::field("instance_id", json::JStr(instance_id)),
+      json::field("login_generation", gen_json),
+      json::field("conversations", json::JArr([])),
+      json::field("has_more", json::JBool(false)),
+    ])
+    return Ok(cw_t_cfg_page(cfg, "conv|" + cursor, fallback))
+  }
+
+  if tool == "tags.members" {
+    match cw_t_validate_keys(args, ["account_id", "tag_id", "cursor", "page_size", "instance_id", "login_generation"]) {
+      Some(e) => return Err((-32602, e))
+      None => ()
+    }
+    match cw_t_require_str(args, "account_id") {
+      Ok(acct) => {
+        if acct != account_id {
+          return Err((-32602, "unknown account_id " + acct))
+        }
+      }
+      Err(e) => return Err((-32602, e))
+    }
+    match cw_t_require_str(args, "tag_id") {
+      Ok(_) => ()
+      Err(e) => return Err((-32602, e))
+    }
+    match cw_t_validate_page_size(args) {
+      Some(e) => return Err((-32602, e))
+      None => ()
+    }
+    match cw_t_get(cfg, "err|tags_members") {
+      Some(e) => return Err((-32000, e))
+      None => ()
+    }
+    let tag_id = cw_t_arg_str(args, "tag_id").unwrap_or("")
+    let cursor = cw_t_arg_str(args, "cursor").unwrap_or("")
+    return Ok(cw_t_cfg_page(cfg, "members|" + tag_id + "|" + cursor, cw_t_empty_page("members")))
+  }
+
+  if tool == "messages.count" {
+    match cw_t_validate_keys(args, ["account_id", "conversation_id", "instance_id", "login_generation"]) {
+      Some(e) => return Err((-32602, e))
+      None => ()
+    }
+    match cw_t_require_str(args, "account_id") {
+      Ok(acct) => {
+        if acct != account_id {
+          return Err((-32602, "unknown account_id " + acct))
+        }
+      }
+      Err(e) => return Err((-32602, e))
+    }
+    let cid = match cw_t_require_str(args, "conversation_id") {
+      Ok(c) => c
+      Err(e) => return Err((-32602, e))
+    }
+    let cnt = match cw_t_get(cfg, "count|" + cid) {
+      Some(s) => s.to_int().unwrap_or(0)
+      None => 0
+    }
+    return Ok(cw_t_wrap_sc(json::JObj([json::field("count", json::JInt(cnt.to_int64()))])))
+  }
+
+  if tool == "messages.query" {
+    match cw_t_validate_keys(args, [
+      "account_id",
+      "conversation_id",
+      "cursor",
+      "recent_count",
+      "start_time",
+      "end_time",
+      "page_size",
+      "order",
+      "instance_id",
+      "login_generation",
+    ]) {
+      Some(e) => return Err((-32602, e))
+      None => ()
+    }
+    match cw_t_require_str(args, "account_id") {
+      Ok(acct) => {
+        if acct != account_id {
+          return Err((-32602, "unknown account_id " + acct))
+        }
+      }
+      Err(e) => return Err((-32602, e))
+    }
+    let cid = match cw_t_require_str(args, "conversation_id") {
+      Ok(c) => c
+      Err(e) => return Err((-32602, e))
+    }
+    match cw_t_validate_page_size(args) {
+      Some(e) => return Err((-32602, e))
+      None => ()
+    }
+    let has_cursor = cw_t_is_some_nonempty_str(args, "cursor")
+    let has_recent = match json::obj_get(args, "recent_count") {
+      Some(json::JInt(n)) => n > 0L
+      _ => false
+    }
+    let has_range = json::obj_get(args, "start_time") is Some(_) && json::obj_get(args, "end_time") is Some(_)
+    let mode_count = (if has_cursor { 1 } else { 0 }) + (if has_recent { 1 } else { 0 }) + (if has_range { 1 } else { 0 })
+    if mode_count != 1 {
+      return Err((-32602, "messages.query requires exactly one of cursor | recent_count | start_time+end_time"))
+    }
+    match cw_t_arg_str(args, "order") {
+      Some(ord) => {
+        if ord != "asc" && ord != "desc" {
+          return Err((-32602, "invalid order '" + ord + "'"))
+        }
+      }
+      None => ()
+    }
+    match cw_t_get(cfg, "msgerr|" + cid) {
+      Some(e) => return Err((-32000, e))
+      None => ()
+    }
+    let cursor = cw_t_arg_str(args, "cursor").unwrap_or("")
+    return Ok(cw_t_cfg_page(cfg, "msgs|" + cid + "|" + cursor, cw_t_empty_page("messages")))
+  }
+
+  if tool == "messages.read_file" {
+    match cw_t_validate_keys(args, [
+      "account_id",
+      "conversation_id",
+      "media_ref",
+      "byte_offset",
+      "byte_length",
+      "allow_download",
+      "source_version",
+      "instance_id",
+      "login_generation",
+    ]) {
+      Some(e) => return Err((-32602, e))
+      None => ()
+    }
+    match cw_t_require_str(args, "account_id") {
+      Ok(acct) => {
+        if acct != account_id {
+          return Err((-32602, "unknown account_id " + acct))
+        }
+      }
+      Err(e) => return Err((-32602, e))
+    }
+    match cw_t_require_str(args, "conversation_id") {
+      Ok(_) => ()
+      Err(e) => return Err((-32602, e))
+    }
+    let media_ref = match cw_t_require_str(args, "media_ref") {
+      Ok(m) => m
+      Err(e) => return Err((-32602, e))
+    }
+    match json::obj_get(args, "byte_length") {
+      Some(json::JInt(bl)) => {
+        if bl == 0L || bl > 786432L {
+          return Err((-32602, "byte_length " + bl.to_string() + " exceeds 786432"))
+        }
+      }
+      _ => ()
+    }
+    match json::obj_get(args, "allow_download") {
+      Some(json::JBool(true)) => return Err((-32602, "allow_download must be false"))
+      _ => ()
+    }
+    let p = "file|" + media_ref + "|"
+    let sv = match cw_t_get(cfg, p + "sv") {
+      Some(s) => s
+      None => return Err((-32004, "media_ref '" + media_ref + "' not found"))
+    }
+    let data = match files.with_lock(fn(m : Map[String, ImmBytes]) -> Option[ImmBytes] { m.get(media_ref) }) {
+      Some(b) => b.to_bytes()
+      None => return Err((-32004, "media_ref '" + media_ref + "' not found"))
+    }
+    let chunk_size = cw_t_get_or(cfg, p + "chunk", "512").to_int().unwrap_or(512)
+    let use_blob = cw_t_get_or(cfg, p + "blob", "0") == "1"
+    let mutate = cw_t_get_or(cfg, p + "mutate", "0") == "1"
+    let total_override = cw_t_get_or(cfg, p + "total", "-1").to_int().unwrap_or(-1)
+    let offset = cw_t_u64(args, "byte_offset", 0)
+    let req_len = cw_t_u64(args, "byte_length", 786432)
+    let len = data.length()
+    if offset > 0 {
+      let sent_sv = cw_t_arg_str(args, "source_version").unwrap_or("")
+      if sent_sv != sv {
+        return Err((-32602, "subsequent chunk missing matching source_version: got '" + sent_sv + "', expected '" + sv + "'"))
+      }
+    }
+    if cw_t_get(cfg, "empty2|" + media_ref) is Some(_) {
+      if offset > 0 {
+        return Ok(cw_t_wrap_sc(json::JObj([
+          json::field("content_base64", json::JStr("")),
+          json::field("next_offset", json::JInt(offset.to_int64())),
+          json::field("eof", json::JBool(false)),
+          json::field("has_more", json::JBool(true)),
+          json::field("source_version", json::JStr(sv)),
+        ])))
+      }
+      let end = cw_t_min(cw_t_min(chunk_size, req_len), len)
+      return Ok(cw_t_wrap_sc(json::JObj([
+        json::field("content_base64", json::JStr(cw_t_b64(data.slice(0, end)))),
+        json::field("next_offset", json::JInt(end.to_int64())),
+        json::field("eof", json::JBool(false)),
+        json::field("has_more", json::JBool(true)),
+        json::field("source_version", json::JStr(sv)),
+      ])))
+    }
+    let end = cw_t_min(offset + cw_t_min(chunk_size, req_len), len)
+    let b64 = if offset < len { cw_t_b64(data.slice(offset, end)) } else { "" }
+    let eof = end >= len
+    let sv_out = if offset > 0 && mutate { sv + "_mutated" } else { sv }
+    let total = if total_override >= 0 { total_override } else { len }
+    if use_blob {
+      return Ok(json::JObj([
+        json::field("structuredContent", json::JObj([
+          json::field("next_offset", json::JInt(end.to_int64())),
+          json::field("eof", json::JBool(eof)),
+          json::field("has_more", json::JBool(!eof)),
+          json::field("source_version", json::JStr(sv_out)),
+          json::field("total_size", json::JInt(total.to_int64())),
+        ])),
+        json::field("content", json::JArr([json::JObj([
+          json::field("type", json::JStr("resource")),
+          json::field("resource", json::JObj([
+            json::field("blob", json::JStr(b64)),
+            json::field("mimeType", json::JStr("application/pdf")),
+          ])),
+        ])])),
+      ]))
+    }
+    return Ok(cw_t_wrap_sc(json::JObj([
+      json::field("content_base64", json::JStr(b64)),
+      json::field("next_offset", json::JInt(end.to_int64())),
+      json::field("eof", json::JBool(eof)),
+      json::field("has_more", json::JBool(!eof)),
+      json::field("source_version", json::JStr(sv_out)),
+      json::field("total_size", json::JInt(total.to_int64())),
+    ])))
+  }
+
+  Err((-32601, "fabricated/unknown tool '" + tool + "' rejected"))
+}
+
+// ----------------------------- server -----------------------------
+
+fn cw_t_rpc(rpc_id : json::JsonValue, outcome : Result[json::JsonValue, (Int, String)]) -> String {
+  match outcome {
+    Ok(result) => cw_json_to_string(json::JObj([
+      json::field("jsonrpc", json::JStr("2.0")),
+      json::field("id", rpc_id),
+      json::field("result", result),
+    ]))
+    Err(e) => {
+      let (code, message) = e
+      cw_json_to_string(json::JObj([
+        json::field("jsonrpc", json::JStr("2.0")),
+        json::field("id", rpc_id),
+        json::field("error", json::JObj([
+          json::field("code", json::JInt(code.to_int64())),
+          json::field("message", json::JStr(message)),
+        ])),
+      ]))
+    }
+  }
+}
+
+fn cw_t_write_oversize(w : World, fd : Int) -> Unit {
+  let header = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+  if tcp_write(w, fd, header) < 0 {
+    return
+  }
+  let prefix = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"pad\":\""
+  if tcp_write(w, fd, prefix.length().to_string() + "\r\n" + prefix + "\r\n") < 0 {
+    return
+  }
+  let bsb = StringBuilder::with_capacity(65536)
+  for _ in 0..65536 {
+    bsb.write_byte(65.to_byte())
+  }
+  let block = bsb.to_string()
+  let framed = "10000\r\n" + block + "\r\n"
+  // 130 * 64 KiB = 8.125 MiB > the 8 MiB cap
+  for _ in 0..130 {
+    if tcp_write(w, fd, framed) < 0 {
+      return
+    }
+  }
+  let _ = tcp_write(w, fd, "4\r\n\"}}\n\r\n0\r\n\r\n")
+}
+
+fn cw_t_handle(
+  w : World,
+  fd : Int,
+  cfg : Mutex[Map[String, String]],
+  files : Mutex[Map[String, ImmBytes]],
+  calls : Mutex[Array[String]],
+) -> Unit {
+  let (headers, body) = cw_t_read_request(w, fd)
+  if body.length() == 0 {
+    return
+  }
+  let hl = wb_core::ascii_lower(headers)
+  if !hl.contains("application/json") || !hl.contains("text/event-stream") {
+    tcp_write(w, fd, "HTTP/1.1 406 Not Acceptable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    return
+  }
+  if !hl.contains("mcp-protocol-version: 2025-11-25") {
+    tcp_write(w, fd, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    return
+  }
+  let req = cw_t_parse_or_null(body)
+  let method = cw_t_arg_str(req, "method").unwrap_or("")
+  let rpc_id = match json::obj_get(req, "id") {
+    Some(v) => v
+    None => json::JInt(1L)
+  }
+
+  if method == "initialize" {
+    let init_rpc = cw_json_to_string(json::JObj([
+      json::field("jsonrpc", json::JStr("2.0")),
+      json::field("id", rpc_id),
+      json::field("result", json::JObj([
+        json::field("protocolVersion", json::JStr("2025-11-25")),
+        json::field("capabilities", json::JObj([json::field("tools", json::JObj([]))])),
+        json::field("serverInfo", json::JObj([
+          json::field("name", json::JStr("strict-wechat-mcp")),
+          json::field("version", json::JStr("1.0")),
+        ])),
+      ])),
+    ]))
+    let sse = "event: message\ndata: " + init_rpc + "\n\n"
+    tcp_write(w, fd, cw_t_http("200 OK", "text/event-stream", "Mcp-Session-Id: " + CW_T_SESSION + "\r\n", sse))
+    return
+  }
+  if !hl.contains("mcp-session-id: " + CW_T_SESSION) {
+    let err_rpc = cw_t_rpc(rpc_id, Err((-32001, "missing Mcp-Session-Id")))
+    tcp_write(w, fd, cw_t_http("200 OK", "application/json", "", err_rpc))
+    return
+  }
+  if method == "notifications/initialized" {
+    tcp_write(w, fd, "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    return
+  }
+  if method != "tools/call" {
+    let err_rpc = cw_t_rpc(rpc_id, Err((-32601, "unsupported method " + method)))
+    tcp_write(w, fd, cw_t_http("200 OK", "application/json", "", err_rpc))
+    return
+  }
+
+  let params = match json::obj_get(req, "params") {
+    Some(p) => p
+    None => json::JNull
+  }
+  let tool = cw_t_arg_str(params, "name").unwrap_or("")
+  let args = match json::obj_get(params, "arguments") {
+    Some(a) => a
+    None => json::JObj([])
+  }
+  let record = tool + "\t" + cw_json_to_string(args)
+  calls.with_lock(fn(a : Array[String]) -> Unit { a.push(record) })
+  let plain = cw_t_get(cfg, "plain_json") is Some(_)
+  if cw_t_get(cfg, "oversize_tool") == Some(tool) {
+    cw_t_write_oversize(w, fd)
+    return
+  }
+  let rpc_payload = cw_t_rpc(rpc_id, cw_t_dispatch(cfg, files, tool, args))
+  if plain {
+    let _ = tcp_write(w, fd, cw_t_http("200 OK", "application/json", "", rpc_payload))
+  } else {
+    let sse = "event: message\ndata: " + rpc_payload + "\n\n"
+    let _ = tcp_write(w, fd, cw_t_http("200 OK", "text/event-stream", "", sse))
+  }
+}
+
+fn cw_t_serve(
+  w : World,
+  lfd : Int,
+  cfg : Mutex[Map[String, String]],
+  files : Mutex[Map[String, ImmBytes]],
+  calls : Mutex[Array[String]],
+  stop : AtomicInt,
+) -> Unit {
+  while stop.load() == 0 {
+    let fd = tcp_accept(w, lfd)
+    if fd < 0 {
+      break
+    }
+    if stop.load() != 0 {
+      tcp_close(w, fd)
+      break
+    }
+    cw_t_handle(w, fd, cfg, files, calls)
+    tcp_close(w, fd)
+  }
+}
+
+/// Runs `body(mock)` while the strict mock serves on an ephemeral 127.0.0.1 port.
+pub fn cw_t_with_mock(
+  w : World,
+  account_id : String,
+  instance_id : String,
+  login_generation : Int,
+  body : (CwMock) -> Unit,
+) -> Unit {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  assert(lfd >= 0, "listen failed")
+  let port = tcp_local_port(w, lfd)
+  let cfg : Mutex[Map[String, String]] = Mutex::new(Map::new())
+  let files : Mutex[Map[String, ImmBytes]] = Mutex::new(Map::new())
+  let calls : Mutex[Array[String]] = Mutex::new([])
+  let stop = AtomicInt::new(0)
+  let mk = CwMock::{ port: port, cfg: cfg, files: files, calls: calls }
+  cw_t_set(mk, "account_id", account_id)
+  cw_t_set(mk, "instance_id", instance_id)
+  cw_t_set(mk, "login_generation", login_generation.to_string())
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { cw_t_serve(w, lfd, cfg, files, calls, stop) })
+    body(mk)
+    stop.store(1)
+    // Wake the blocking accept() so the server thread observes `stop`.
+    match dial::tcp_connect_timeout(w, "127.0.0.1", port, 1000) {
+      Ok(cfd) => tcp_close(w, cfd)
+      Err(_) => ()
+    }
+  })
+  tcp_close(w, lfd)
+}
+
+pub fn cw_t_url(mk : CwMock) -> String {
+  "http://127.0.0.1:" + mk.port.to_string() + "/mcp"
+}

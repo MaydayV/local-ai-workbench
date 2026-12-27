@@ -1,0 +1,753 @@
+///| Notification dispatcher state machine (core/src/notify.rs `NotifyDispatcher`).
+///|
+///| The Rust implementation is bound to the SQLite `Store`. Here every persistence step is a
+///| method of the `NotifyStore` trait (one method per Rust `db_*` function, same transactional
+///| contract); the decision logic (pause, dry-run, quiet hours, flood, reserve -> send -> three-state
+///| booking, consecutive-failure circuit, stale `sending` reaper) lives in this file and only calls
+///| that trait. `NotifyMemStore` (notify_memstore.pion) is the reference in-memory implementation.
+///|
+///| Dedup-lock rule (fail closed): `sending`, `sent` and `uncertain_timeout` rows block a key;
+///| an uncertain delivery never releases the lock and a late confirmed failure can never downgrade
+///| `uncertain_timeout`.
+
+import "json"
+import "time"
+
+/// A `sending` row older than this is reaped to `uncertain_timeout` (crashed sender).
+pub let NOTIFY_STALE_SENDING_REAP_SECS : Int64 = 600L
+/// Time-based flood collapsing additionally needs at least this many text rows.
+pub let NOTIFY_FLOOD_HOURS_MIN_MSGS : Int = 10
+/// Callback tokens of flushed interactive cards are valid again for this long after the flush.
+pub let NOTIFY_CALLBACK_REFRESH_SECS : Int64 = 259200L
+
+pub struct NotifyRequest {
+  pub dedup_key : String
+  pub channel : String
+  pub priority : String
+  pub title : String
+  pub body_summary : String
+  pub is_hard_p0 : Bool
+  pub dry_run : Bool
+}
+
+#derive(Eq)
+pub enum NotifyOutcome {
+  Sent(String)
+  DryRunPreview
+  Paused
+  DeferredQuietHours
+  Deduplicated
+  FloodCollapsed(Int)
+  FailedFallbackTriggered
+  Failed
+  UncertainTimeout
+}
+
+pub struct FlushedDelivery {
+  pub dedup_key : String
+  pub open_message_id : String
+  pub is_interactive : Bool
+}
+
+pub struct FlushOutcome {
+  pub flushed_count : Int
+  pub collapsed : Bool
+  pub skipped_outside_window : Bool
+  pub sent_deliveries : Array[FlushedDelivery]
+}
+
+pub fn flush_outcome_default() -> FlushOutcome {
+  FlushOutcome::{ flushed_count: 0, collapsed: false, skipped_outside_window: false, sent_deliveries: [] }
+}
+
+/// One `pending_queue` row in the `queued` state.
+pub struct NotifyPendingRow {
+  pub id : Int64
+  pub dedup_key : String
+  pub priority : String
+  pub title : String
+  pub payload_json : String
+  pub created_at : String
+}
+
+/// One `notifications` row in the `sending` state (input of the stale reaper).
+pub struct NotifySendingRow {
+  pub dedup_key : String
+  pub updated_at : String
+}
+
+/// Persistence interface of the dispatcher: one method per Rust `db_*` function.
+/// Every mutating method runs in ONE immediate (write-locked) transaction and must apply
+/// the exact status guards documented per method. Timestamps are RFC 3339 strings.
+pub trait NotifyStore {
+  /// `db_is_key_blocked`: true iff the row for `dedup_key` has status sending|sent|uncertain_timeout.
+  is_key_blocked(self : Self, dedup_key~ : String) -> Result[Bool, CoreError]
+  /// `db_count_queued_notifications`: COUNT(*) of `notifications` with status 'queued' (errors count as 0).
+  count_queued(self : Self) -> Int
+  /// `db_mark_dry_run`: record a preview without poisoning live keys. Existing sending|sent|uncertain_timeout
+  /// or any unknown status -> false; 'dry_run' -> refresh row; 'queued'|'failed' -> upsert the namespaced row
+  /// `dry_run:<dedup_key>` (only refreshing an existing row if it is itself 'dry_run'); absent -> insert 'dry_run'.
+  mark_dry_run(self : Self, req~ : NotifyRequest, title~ : String, body~ : String, now~ : String) -> Result[Bool, CoreError]
+  /// `db_defer_quiet_hours`: queued|failed|dry_run -> UPDATE (callback_update_count 0, status 'queued');
+  /// absent -> INSERT 'queued'; any other status -> false. Then upsert `pending_queue` by dedup_key
+  /// (priority/title/payload_json/available_after refreshed, status 'queued', created_at kept).
+  /// `callback_token` is "" and `callback_expires_at` None when there is no binding.
+  defer_quiet_hours(
+    self : Self,
+    req~ : NotifyRequest,
+    title~ : String,
+    body~ : String,
+    callback_token~ : String,
+    callback_expires_at~ : Option[String],
+    payload_json~ : String,
+    available_after~ : String,
+    now~ : String,
+  ) -> Result[Bool, CoreError]
+  /// `db_reserve_sending`: queued|failed|dry_run -> 'sending' (token/expiry stored, update_count 0);
+  /// absent -> INSERT 'sending'; any other status -> false (dedup).
+  reserve_sending(
+    self : Self,
+    req~ : NotifyRequest,
+    title~ : String,
+    body~ : String,
+    callback_token~ : String,
+    callback_expires_at~ : Option[String],
+    now~ : String,
+  ) -> Result[Bool, CoreError]
+  /// `db_record_sent`: status sending|uncertain_timeout -> 'sent' + open_message_id; when a row changed,
+  /// the persisted consecutive-failure counter is reset to 0. Returns whether a row changed.
+  record_sent(self : Self, dedup_key~ : String, open_message_id~ : String, done_at~ : String) -> Result[Bool, CoreError]
+  /// `db_record_confirmed_failure`: ONLY status 'sending' -> 'failed'; returns None when no row changed
+  /// (e.g. reaped to uncertain_timeout meanwhile), else Some(new persisted consecutive-failure count).
+  record_confirmed_failure(self : Self, dedup_key~ : String, done_at~ : String) -> Result[Option[Int], CoreError]
+  /// `db_record_uncertain_timeout`: ONLY status 'sending' -> 'uncertain_timeout' (never downgrades 'sent').
+  record_uncertain_timeout(self : Self, dedup_key~ : String, done_at~ : String) -> Result[Unit, CoreError]
+  /// Staleness input of `reap_stale_sending`: all rows with status 'sending'.
+  list_sending(self : Self) -> Result[Array[NotifySendingRow], CoreError]
+  /// Write half of `reap_stale_sending`: compare-and-set each (dedup_key, updated_at) row from 'sending'
+  /// (with that exact updated_at) to 'uncertain_timeout' (updated_at = now); if anything changed, cancel every
+  /// 'queued' pending_queue row whose notification is 'uncertain_timeout'. Returns the number reaped.
+  reap_stale_sending(self : Self, stale~ : Array[NotifySendingRow], now~ : String) -> Result[Int, CoreError]
+  /// `db_fetch_pending`: pending_queue rows with status 'queued'; unless `force`, only those with
+  /// available_after <= now (unparsable available_after counts as 0); optional `item_id` filter;
+  /// ordered by created_at epoch (unparsable = 0) then id.
+  fetch_pending(self : Self, now~ : String, force~ : Bool, item_id~ : Option[Int64]) -> Result[Array[NotifyPendingRow], CoreError]
+  /// `db_mark_flood_flushed`: for each row: pending 'queued' -> 'flushed'; notification status queued|failed -> 'sent'.
+  mark_flood_flushed(self : Self, rows~ : Array[NotifyPendingRow], now~ : String) -> Result[Unit, CoreError]
+  /// `db_reserve_pending_item`: notification queued|failed -> 'sending'; when `is_interactive` and the row has a
+  /// non-empty callback_token, callback_expires_at = refreshed_expires_at. If nothing changed: cancel the
+  /// pending row `id` and return false.
+  reserve_pending_item(
+    self : Self,
+    id~ : Int64,
+    dedup_key~ : String,
+    is_interactive~ : Bool,
+    refreshed_expires_at~ : String,
+    now~ : String,
+  ) -> Result[Bool, CoreError]
+  /// `db_mark_pending_flushed`: pending row `id` -> 'flushed'.
+  mark_pending_flushed(self : Self, id~ : Int64, now~ : String) -> Result[Unit, CoreError]
+  /// `db_mark_pending_cancelled`: pending row `id` -> 'cancelled'.
+  mark_pending_cancelled(self : Self, id~ : Int64, now~ : String) -> Result[Unit, CoreError]
+  /// `db_cancel_malformed_pending_item`: pending row `id` -> 'cancelled'; notification 'queued' -> 'failed'.
+  cancel_malformed_pending_item(self : Self, id~ : Int64, dedup_key~ : String, now~ : String) -> Result[Unit, CoreError]
+}
+
+pub struct NotifyDispatcher {
+  pub mut consecutive_failures : Int
+  pub send_timeout_ms : Int
+}
+
+pub fn notify_dispatcher_with_send_timeout(timeout_ms : Int) -> NotifyDispatcher {
+  NotifyDispatcher::{ consecutive_failures: 0, send_timeout_ms: timeout_ms }
+}
+
+pub fn notify_dispatcher_new() -> NotifyDispatcher {
+  notify_dispatcher_with_send_timeout(NOTIFY_DEFAULT_SEND_TIMEOUT_MS)
+}
+
+enum NotifyPrepDecision {
+  PrepPaused
+  PrepDeduplicated
+  PrepDryRun
+  PrepDeferredQuietHours
+  PrepFloodCheckNeeded
+  PrepReadyToSend
+}
+
+enum NotifyPendingDelivery {
+  PendingDryRunPreviewed
+  PendingSent(FlushedDelivery)
+  PendingNotDelivered
+}
+
+fn ntf_split_binding(binding : Option[(String, String)]) -> (String, Option[String]) {
+  match binding {
+    Some(b) => (b.0, Some(b.1))
+    None => ("", None)
+  }
+}
+
+/// `msg_type == "interactive"` in a queued payload.
+pub fn notify_pending_row_is_interactive(row : NotifyPendingRow) -> Bool {
+  match json::parse(row.payload_json) {
+    Ok(v) => match json::obj_get(v, "msg_type") {
+      Some(json::JStr(m)) => m == "interactive"
+      _ => false
+    }
+    Err(_) => false
+  }
+}
+
+/// Payload stored in `pending_queue.payload_json` when a notification is deferred.
+pub fn notify_deferred_payload_json(
+  req : NotifyRequest,
+  title : String,
+  body : String,
+  card : Option[json::JsonValue],
+) -> String {
+  let fields = [
+    json::field("channel", json::JStr(req.channel)),
+    json::field("priority", json::JStr(req.priority)),
+    json::field("title", json::JStr(title)),
+    json::field("body_summary", json::JStr(body)),
+  ]
+  match card {
+    Some(c) => {
+      fields.push(json::field("msg_type", json::JStr("interactive")))
+      fields.push(json::field("card", c))
+    }
+    None => ()
+  }
+  json::stringify(json::JObj(fields))
+}
+
+/// Fail-closed crash reaper: any `sending` row not touched for >= 10 minutes becomes
+/// `uncertain_timeout`, so a crashed send is never silently duplicated.
+pub fn notify_reap_stale_sending[S : NotifyStore](store : S, now : NotifyTime) -> Result[Int, CoreError] {
+  let rows = store.list_sending()?
+  let stale : Array[NotifySendingRow] = []
+  for r in rows {
+    match parse_rfc3339_epoch_secs(r.updated_at) {
+      Some(u) => {
+        if u <= now.epoch_secs - NOTIFY_STALE_SENDING_REAP_SECS {
+          stale.push(r)
+        }
+      }
+      None => ()
+    }
+  }
+  if stale.length() == 0 {
+    return Ok(0)
+  }
+  store.reap_stale_sending(stale=stale, now=notify_time_to_rfc3339(now))
+}
+
+fn ntf_prepare_dispatch[S : NotifyStore](
+  w : World,
+  store : S,
+  settings : NotifySettings,
+  assistant_home : String,
+  req : NotifyRequest,
+  title : String,
+  body : String,
+  card : Option[json::JsonValue],
+  binding : Option[(String, String)],
+  now : NotifyTime,
+) -> Result[NotifyPrepDecision, CoreError] {
+  let now_str = notify_time_to_rfc3339(now)
+  if settings.paused {
+    return Ok(PrepPaused)
+  }
+  let _ = notify_reap_stale_sending(store, now)?
+
+  if settings.dry_run || req.dry_run {
+    if !store.mark_dry_run(req=req, title=title, body=body, now=now_str)? {
+      return Ok(PrepDeduplicated)
+    }
+    append_daily_preview(w, assistant_home, now, title, body)?
+    return Ok(PrepDryRun)
+  }
+
+  let (cb_tok, cb_exp) = ntf_split_binding(binding)
+  let in_window = is_within_notify_window(now, settings.notify_window)?
+  if !in_window && !(req.is_hard_p0 && settings.allow_hard_p0_night) {
+    let available_after = notify_time_to_rfc3339(next_window_start_local(w, now, settings.notify_window)?)
+    let payload_json = notify_deferred_payload_json(req, title, body, card)
+    if !store.defer_quiet_hours(
+      req=req,
+      title=title,
+      body=body,
+      callback_token=cb_tok,
+      callback_expires_at=cb_exp,
+      payload_json=payload_json,
+      available_after=available_after,
+      now=now_str,
+    )? {
+      return Ok(PrepDeduplicated)
+    }
+    return Ok(PrepDeferredQuietHours)
+  }
+
+  let queued_count = store.count_queued()
+  if queued_count > 0 && queued_count >= settings.flood_threshold_msgs {
+    return Ok(PrepFloodCheckNeeded)
+  }
+
+  if store.reserve_sending(
+    req=req,
+    title=title,
+    body=body,
+    callback_token=cb_tok,
+    callback_expires_at=cb_exp,
+    now=now_str,
+  )? {
+    Ok(PrepReadyToSend)
+  } else {
+    Ok(PrepDeduplicated)
+  }
+}
+
+fn ntf_dispatch_common[S : NotifyStore](
+  w : World,
+  d : NotifyDispatcher,
+  store : S,
+  settings : NotifySettings,
+  assistant_home : String,
+  req : NotifyRequest,
+  red_title : String,
+  red_body : String,
+  red_card : Option[json::JsonValue],
+  binding : Option[(String, String)],
+  now : NotifyTime,
+) -> Result[NotifyOutcome, CoreError] {
+  let decision = ntf_prepare_dispatch(w, store, settings, assistant_home, req, red_title, red_body, red_card, binding, now)?
+  match decision {
+    PrepPaused => return Ok(NotifyOutcome::Paused)
+    PrepDeduplicated => return Ok(NotifyOutcome::Deduplicated)
+    PrepDryRun => return Ok(NotifyOutcome::DryRunPreview)
+    PrepDeferredQuietHours => return Ok(NotifyOutcome::DeferredQuietHours)
+    PrepFloodCheckNeeded => {
+      let _ = flush_pending_queue_at(w, d, store, settings, assistant_home, now, false)?
+      let (cb_tok, cb_exp) = ntf_split_binding(binding)
+      if !store.reserve_sending(
+        req=req,
+        title=red_title,
+        body=red_body,
+        callback_token=cb_tok,
+        callback_expires_at=cb_exp,
+        now=notify_time_to_rfc3339(now),
+      )? {
+        return Ok(NotifyOutcome::Deduplicated)
+      }
+    }
+    PrepReadyToSend => ()
+  }
+  match red_card {
+    Some(c) => ntf_deliver_live_card(w, d, store, settings, assistant_home, req.dedup_key, red_title, red_body, c)
+    None => ntf_deliver_live(w, d, store, settings, assistant_home, req.dedup_key, red_title, red_body)
+  }
+}
+
+/// Dispatches a plain-text notification at the instant `now`.
+pub fn dispatch_at[S : NotifyStore](
+  w : World,
+  d : NotifyDispatcher,
+  store : S,
+  settings : NotifySettings,
+  assistant_home : String,
+  req : NotifyRequest,
+  now : NotifyTime,
+) -> Result[NotifyOutcome, CoreError] {
+  let red_title = redact(req.title).text
+  let red_body = redact(req.body_summary).text
+  ntf_dispatch_common(w, d, store, settings, assistant_home, req, red_title, red_body, None, None, now)
+}
+
+pub fn dispatch_card_at[S : NotifyStore](
+  w : World,
+  d : NotifyDispatcher,
+  store : S,
+  settings : NotifySettings,
+  assistant_home : String,
+  req : NotifyRequest,
+  card_json : json::JsonValue,
+  now : NotifyTime,
+) -> Result[NotifyOutcome, CoreError] {
+  dispatch_card_with_token_at(w, d, store, settings, assistant_home, req, card_json, None, now)
+}
+
+/// Dispatches a Feishu Card 2.0 while atomically persisting the optional `(callback_token, expires_at)`
+/// inside `reserve_sending` / `defer_quiet_hours` BEFORE invoking `lark-cli`.
+pub fn dispatch_card_with_token_at[S : NotifyStore](
+  w : World,
+  d : NotifyDispatcher,
+  store : S,
+  settings : NotifySettings,
+  assistant_home : String,
+  req : NotifyRequest,
+  card_json : json::JsonValue,
+  callback_binding : Option[(String, String)],
+  now : NotifyTime,
+) -> Result[NotifyOutcome, CoreError] {
+  if !notify_is_json_object(card_json) {
+    return Err(Notify("card_json must be a JSON object"))
+  }
+  let validated : Option[(String, String)] = match callback_binding {
+    Some(b) => {
+      let tok_clean = notify_trim(b.0)
+      let exp_clean = notify_trim(b.1)
+      if tok_clean.length() == 0 {
+        return Err(InvalidInput("callback_token must not be empty"))
+      }
+      match time::Timestamp::parse_rfc3339(exp_clean) {
+        Ok(_) => ()
+        Err(e) => return Err(InvalidInput("invalid RFC3339 callback_expires_at '" + b.1 + "': " + e.to_string()))
+      }
+      Some((tok_clean, exp_clean))
+    }
+    None => None
+  }
+  let red_title = redact(req.title).text
+  let red_body = redact(req.body_summary).text
+  let red_card = redact_card_json(card_json)
+  ntf_dispatch_common(w, d, store, settings, assistant_home, req, red_title, red_body, Some(red_card), validated, now)
+}
+
+/// Like `dispatch_at` at the current local time.
+pub fn dispatch[S : NotifyStore](
+  w : World,
+  d : NotifyDispatcher,
+  store : S,
+  settings : NotifySettings,
+  assistant_home : String,
+  req : NotifyRequest,
+) -> Result[NotifyOutcome, CoreError] {
+  dispatch_at(w, d, store, settings, assistant_home, req, notify_time_now(w))
+}
+
+fn ntf_deliver_live[S : NotifyStore](
+  w : World,
+  d : NotifyDispatcher,
+  store : S,
+  settings : NotifySettings,
+  assistant_home : String,
+  dedup_key : String,
+  red_title : String,
+  red_body : String,
+) -> Result[NotifyOutcome, CoreError] {
+  let send_res = send_feishu_dm(w, settings, dedup_key, red_title, red_body, d.send_timeout_ms)
+  ntf_finalize_delivery(w, d, store, settings, assistant_home, dedup_key, red_title, red_body, send_res)
+}
+
+fn ntf_deliver_live_card[S : NotifyStore](
+  w : World,
+  d : NotifyDispatcher,
+  store : S,
+  settings : NotifySettings,
+  assistant_home : String,
+  dedup_key : String,
+  red_title : String,
+  red_body : String,
+  red_card : json::JsonValue,
+) -> Result[NotifyOutcome, CoreError] {
+  let send_res = send_feishu_card_3state(w, settings, dedup_key, red_card, d.send_timeout_ms)
+  ntf_finalize_delivery(w, d, store, settings, assistant_home, dedup_key, red_title, red_body, send_res)
+}
+
+/// Books the three-state result: sent -> `record_sent` (resets the failure circuit);
+/// uncertain -> `uncertain_timeout` (lock kept); confirmed failure -> `failed`, and from the second
+/// consecutive confirmed failure on a local fallback banner is queued.
+fn ntf_finalize_delivery[S : NotifyStore](
+  w : World,
+  d : NotifyDispatcher,
+  store : S,
+  settings : NotifySettings,
+  assistant_home : String,
+  dedup_key : String,
+  red_title : String,
+  red_body : String,
+  send_res : FeishuSendResult,
+) -> Result[NotifyOutcome, CoreError] {
+  let done_at = now_rfc3339_local(w)
+  match send_res {
+    FeishuSent(open_msg_id) => {
+      if store.record_sent(dedup_key=dedup_key, open_message_id=open_msg_id, done_at=done_at)? {
+        d.consecutive_failures = 0
+      }
+      Ok(NotifyOutcome::Sent(open_msg_id))
+    }
+    FeishuUncertain(_) => {
+      store.record_uncertain_timeout(dedup_key=dedup_key, done_at=done_at)?
+      Ok(NotifyOutcome::UncertainTimeout)
+    }
+    FeishuConfirmedFailed(_) => {
+      match store.record_confirmed_failure(dedup_key=dedup_key, done_at=done_at)? {
+        None => Ok(NotifyOutcome::UncertainTimeout)
+        Some(fails) => {
+          d.consecutive_failures = fails
+          if fails >= 2 {
+            let _ = trigger_local_fallback(w, settings, assistant_home, red_title, red_body)
+            return Ok(NotifyOutcome::FailedFallbackTriggered)
+          }
+          Ok(NotifyOutcome::Failed)
+        }
+      }
+    }
+  }
+}
+
+fn ntf_deliver_pending_row[S : NotifyStore](
+  w : World,
+  d : NotifyDispatcher,
+  store : S,
+  settings : NotifySettings,
+  assistant_home : String,
+  now : NotifyTime,
+  is_dry : Bool,
+  row : NotifyPendingRow,
+) -> Result[NotifyPendingDelivery, CoreError] {
+  let now_rfc = notify_time_to_rfc3339(now)
+  let parsed = match json::parse(row.payload_json) {
+    Ok(v) => Some(v)
+    Err(_) => None
+  }
+  let mut body_summary = row.title
+  let mut is_interactive = false
+  let mut queued_card : Option[json::JsonValue] = None
+  match parsed {
+    Some(v) => {
+      match json::obj_get(v, "body_summary") {
+        Some(json::JStr(s)) => body_summary = s
+        _ => ()
+      }
+      match json::obj_get(v, "msg_type") {
+        Some(json::JStr(m)) => is_interactive = m == "interactive"
+        _ => ()
+      }
+      match json::obj_get(v, "card") {
+        Some(c) => {
+          if notify_is_json_object(c) {
+            queued_card = Some(redact_card_json(c))
+          }
+        }
+        None => ()
+      }
+    }
+    None => ()
+  }
+  let red_title = redact(row.title).text
+  let red_body = redact(body_summary).text
+
+  if is_dry {
+    // Dry-run preview only: never mutate live pending_queue or notifications rows.
+    append_daily_preview(w, assistant_home, now, red_title, red_body)?
+    return Ok(PendingDryRunPreviewed)
+  }
+
+  if is_interactive && queued_card.is_none() {
+    // Interactive card without a valid card object: cancel the malformed queue item.
+    store.cancel_malformed_pending_item(id=row.id, dedup_key=row.dedup_key, now=now_rfc3339_local(w))?
+    return Ok(PendingNotDelivered)
+  }
+
+  let refreshed_expires_at = notify_time_to_rfc3339(notify_time_add_secs(now, NOTIFY_CALLBACK_REFRESH_SECS))
+  if !store.reserve_pending_item(
+    id=row.id,
+    dedup_key=row.dedup_key,
+    is_interactive=is_interactive,
+    refreshed_expires_at=refreshed_expires_at,
+    now=now_rfc,
+  )? {
+    return Ok(PendingNotDelivered)
+  }
+
+  let outcome = match queued_card {
+    Some(c) => ntf_deliver_live_card(w, d, store, settings, assistant_home, row.dedup_key, red_title, red_body, c)?
+    None => ntf_deliver_live(w, d, store, settings, assistant_home, row.dedup_key, red_title, red_body)?
+  }
+  match outcome {
+    NotifyOutcome::Sent(open_message_id) => {
+      store.mark_pending_flushed(id=row.id, now=now_rfc3339_local(w))?
+      Ok(PendingSent(FlushedDelivery::{
+        dedup_key: row.dedup_key,
+        open_message_id: open_message_id,
+        is_interactive: is_interactive,
+      }))
+    }
+    NotifyOutcome::UncertainTimeout => {
+      store.mark_pending_cancelled(id=row.id, now=now_rfc3339_local(w))?
+      Ok(PendingNotDelivered)
+    }
+    _ => Ok(PendingNotDelivered)
+  }
+}
+
+pub fn flush_pending_queue_at[S : NotifyStore](
+  w : World,
+  d : NotifyDispatcher,
+  store : S,
+  settings : NotifySettings,
+  assistant_home : String,
+  now : NotifyTime,
+  dry_run_override : Bool,
+) -> Result[FlushOutcome, CoreError] {
+  flush_pending_queue_with_options_at(w, d, store, settings, assistant_home, now, dry_run_override, false, None)
+}
+
+/// Delivers (or collapses) the queued backlog. Interactive cards are never flood-collapsed into plain text.
+pub fn flush_pending_queue_with_options_at[S : NotifyStore](
+  w : World,
+  d : NotifyDispatcher,
+  store : S,
+  settings : NotifySettings,
+  assistant_home : String,
+  now : NotifyTime,
+  dry_run_override : Bool,
+  force : Bool,
+  item_id : Option[Int64],
+) -> Result[FlushOutcome, CoreError] {
+  match item_id {
+    Some(id) => {
+      if id <= 0L {
+        return Err(InvalidInput("pending_queue item_id must be positive, got " + id.to_string()))
+      }
+    }
+    None => ()
+  }
+  if settings.paused {
+    return Ok(flush_outcome_default())
+  }
+  if !force && !is_within_notify_window(now, settings.notify_window)? {
+    return Ok(FlushOutcome::{ ..flush_outcome_default(), skipped_outside_window: true })
+  }
+
+  let is_dry = settings.dry_run || dry_run_override
+  if !is_dry {
+    let _ = notify_reap_stale_sending(store, now)?
+  }
+
+  let now_rfc = notify_time_to_rfc3339(now)
+  let rows = store.fetch_pending(now=now_rfc, force=force, item_id=item_id)?
+  if rows.length() == 0 {
+    return Ok(flush_outcome_default())
+  }
+
+  let interactive_rows : Array[NotifyPendingRow] = []
+  let text_rows : Array[NotifyPendingRow] = []
+  for row in rows {
+    if notify_pending_row_is_interactive(row) {
+      interactive_rows.push(row)
+    } else {
+      text_rows.push(row)
+    }
+  }
+
+  let mut flushed_count = 0
+  let mut collapsed = false
+  let sent_deliveries : Array[FlushedDelivery] = []
+
+  for row in interactive_rows {
+    match ntf_deliver_pending_row(w, d, store, settings, assistant_home, now, is_dry, row)? {
+      PendingDryRunPreviewed => flushed_count += 1
+      PendingSent(delivery) => {
+        flushed_count += 1
+        sent_deliveries.push(delivery)
+      }
+      PendingNotDelivered => ()
+    }
+  }
+
+  if text_rows.length() > 0 {
+    let n = text_rows.length()
+    let exceeds_count = n >= settings.flood_threshold_msgs
+    let first = text_rows[0]
+    let last = text_rows[n - 1]
+    let exceeds_hours = match (parse_rfc3339_epoch_secs(first.created_at), parse_rfc3339_epoch_secs(last.created_at)) {
+      (Some(a), Some(b)) => (b - a) / 3600L >= settings.flood_threshold_hours.to_int64()
+      _ => false
+    }
+    let should_collapse = exceeds_count || (exceeds_hours && n >= NOTIFY_FLOOD_HOURS_MIN_MSGS)
+
+    if should_collapse {
+      let summary_key = "flood-summary-" + first.id.to_string() + "-" + last.id.to_string() + "-" + n.to_string()
+      // Avoid writing duplicate archive files if this batch summary is already in-flight, sent,
+      // or locked in `uncertain_timeout`.
+      if is_dry || !store.is_key_blocked(dedup_key=summary_key)? {
+        let sb = StringBuilder()
+        sb.write_string("# 静默/离线积压提醒汇总（" + notify_time_format_minute(now) + "）\n\n共积压：" + n.to_string() + " 条\n\n")
+        for row in text_rows {
+          let red_t = redact(row.title).text
+          let red_p = redact(row.payload_json).text
+          sb.write_string(
+            "- [" + row.priority + "] " + row.created_at + " (" + row.dedup_key + "): " + red_t + "\n  " + red_p + "\n",
+          )
+        }
+        let daily_dir = path_join(assistant_home, "daily")
+        let flood_prefix = if is_dry { "flood_dry_run" } else { "flood" }
+        let flood_filename = write_non_clobbering_flood_file(w, daily_dir, now, flood_prefix, redact(sb.to_string()).text)?
+
+        let summary_title = "积压汇总提醒（" + n.to_string() + " 条）"
+        let summary_body = "静默/离线期间累计 " + n.to_string() + " 条提醒已合并归档至 daily/" + flood_filename
+
+        if is_dry {
+          // Dry-run preview only: never mutate live pending_queue or notifications rows.
+          append_daily_preview(w, assistant_home, now, summary_title, summary_body)?
+          flushed_count += n
+          collapsed = true
+        } else {
+          let summary_req = NotifyRequest::{
+            dedup_key: summary_key,
+            channel: "system",
+            priority: "P1",
+            title: summary_title,
+            body_summary: summary_body,
+            is_hard_p0: false,
+            dry_run: false,
+          }
+          if store.reserve_sending(
+            req=summary_req,
+            title=summary_title,
+            body=summary_body,
+            callback_token="",
+            callback_expires_at=None,
+            now=now_rfc,
+          )? {
+            let outcome = ntf_deliver_live(w, d, store, settings, assistant_home, summary_req.dedup_key, summary_title, summary_body)?
+            match outcome {
+              NotifyOutcome::Sent(open_message_id) => {
+                store.mark_flood_flushed(rows=text_rows, now=now_rfc3339_local(w))?
+                sent_deliveries.push(FlushedDelivery::{
+                  dedup_key: summary_req.dedup_key,
+                  open_message_id: open_message_id,
+                  is_interactive: false,
+                })
+                flushed_count += n
+                collapsed = true
+              }
+              _ => ()
+            }
+          }
+        }
+      }
+    } else {
+      for row in text_rows {
+        match ntf_deliver_pending_row(w, d, store, settings, assistant_home, now, is_dry, row)? {
+          PendingDryRunPreviewed => flushed_count += 1
+          PendingSent(delivery) => {
+            flushed_count += 1
+            sent_deliveries.push(delivery)
+          }
+          PendingNotDelivered => ()
+        }
+      }
+    }
+  }
+
+  Ok(FlushOutcome::{
+    flushed_count: flushed_count,
+    collapsed: collapsed,
+    skipped_outside_window: false,
+    sent_deliveries: sent_deliveries,
+  })
+}

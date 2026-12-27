@@ -1,0 +1,673 @@
+///| Unit & loopback HTTP integration tests for Feishu Direct OpenAPI (F1–F7, F16, F17).
+
+import "fs"
+import "json"
+import "os"
+import "websocket"
+
+fn ft_mktemp(w : World, tag : String) -> String {
+  let p = "/tmp/wb-fs-" + tag + "-" + os::pid(w).to_string() + "-" + clock_now_ms(w).to_string()
+  let _ = fs::remove_all(w, p)
+  match fs::create_dir_all(w, p) {
+    Ok(_) => p
+    Err(e) => panic("ft_mktemp: " + e.message)
+  }
+}
+
+test "feishu_config_transport_mode_strict_validation_and_health_compat" (w : World) {
+  // Default omitted transport_mode => lark_cli (F15: start from full valid config JSON!)
+  let base_cfg = config_fallback_default()
+  assert(base_cfg.channels.feishu.transport_mode == FEISHU_MODE_LARK_CLI, "default lark_cli")
+  assert(!feishu_is_direct_api(base_cfg.channels.feishu), "not direct")
+
+  let valid_str = json::stringify(base_cfg.to_json())
+  assert(valid_str.contains("\"transport_mode\":\"lark_cli\""), "serialized transport_mode")
+
+  // Omitted transport_mode field on full valid config defaults to lark_cli
+  let omitted_str = valid_str.replace("\"transport_mode\":\"lark_cli\",", "")
+  let omitted_j = match json::parse(omitted_str) { Ok(v) => v; Err(e) => panic(e) }
+  let omitted_cfg = match Config::from_json(omitted_j) { Ok(c) => c; Err(e) => panic(e) }
+  assert(omitted_cfg.channels.feishu.transport_mode == FEISHU_MODE_LARK_CLI, "omitted defaults to lark_cli")
+
+  // Null transport_mode on full valid config MUST fail specifically on transport_mode (F15, F17)
+  let null_str = valid_str.replace("\"transport_mode\":\"lark_cli\"", "\"transport_mode\":null")
+  let bad_null = match json::parse(null_str) { Ok(v) => v; Err(e) => panic(e) }
+  match Config::from_json(bad_null) {
+    Ok(_) => panic("null transport_mode must fail")
+    Err(e) => assert(e.contains("transport_mode"), "expected transport_mode error, got: " + e)
+  }
+
+  // Invalid enum string on full valid config MUST fail specifically on transport_mode (F15)
+  let bad_str = valid_str.replace("\"transport_mode\":\"lark_cli\"", "\"transport_mode\":\"hybrid\"")
+  let bad_val = match json::parse(bad_str) { Ok(v) => v; Err(e) => panic(e) }
+  match Config::from_json(bad_val) {
+    Ok(_) => panic("unknown transport_mode must fail")
+    Err(e) => assert(e.contains("transport_mode"), "expected transport_mode error, got: " + e)
+  }
+
+  // direct_api requires non-empty bot_app_id and allows empty lark_cli_bin
+  let direct_no_app = config_fallback_default()
+  direct_no_app.channels.feishu.transport_mode = FEISHU_MODE_DIRECT_API
+  direct_no_app.channels.feishu.bot_app_id = ""
+  match direct_no_app.validate(w) {
+    Ok(_) => panic("direct_api without bot_app_id must fail validation")
+    Err(_) => ()
+  }
+
+  let direct_ok = config_fallback_default()
+  direct_ok.channels.feishu.transport_mode = FEISHU_MODE_DIRECT_API
+  direct_ok.channels.feishu.bot_app_id = "cli_demo_app"
+  direct_ok.channels.integrations.lark_cli_bin = ""
+  match direct_ok.validate(w) {
+    Ok(_) => ()
+    Err(e) => panic("direct_api with bot_app_id should pass: " + core_error_message(e))
+  }
+
+  // HealthChecks backward compat: legacy JSON without new feishu_* keys decodes cleanly
+  let legacy_h = match json::parse("{\"schema_version\":1,\"checks\":{\"lark_cli_ok\":true,\"db_integrity_ok\":true}}") {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+  let parsed_h = match health_state_from_json(legacy_h) {
+    Ok(h) => h
+    Err(e) => panic(core_error_message(e))
+  }
+  assert(parsed_h.checks.lark_cli_ok, "legacy lark_cli_ok preserved")
+  assert(parsed_h.checks.feishu_transport_mode == "", "legacy feishu_transport_mode empty")
+
+  parsed_h.checks.feishu_transport_mode = FEISHU_MODE_DIRECT_API
+  parsed_h.checks.feishu_bot_ok = true
+  parsed_h.checks.feishu_user_oauth_status = "ok"
+  let rt = match health_state_from_json(health_state_to_json(parsed_h)) {
+    Ok(h) => h
+    Err(e) => panic(core_error_message(e))
+  }
+  assert(health_state_semantically_eq(parsed_h, rt), "additive health fields round-trip")
+}
+
+test "feishu_http_host_allowlist_encoding_and_error_classification" (w : World) {
+  // Host allowlist rejects non-Feishu host and non-HTTPS in production mode
+  let bad_host = feishu_http_exchange(w, FeishuHttpRequest::{
+    method: "GET",
+    base_url: "https://evil.example.com",
+    path: "/open-apis/im/v1/chats",
+    query: [],
+    headers: [],
+    body: Bytes::new(0),
+    timeout_ms: 2000,
+    max_body_bytes: 4096,
+    allow_loopback_test: false,
+  })
+  match bad_host {
+    Ok(_) => panic("non-feishu host must be blocked")
+    Err(e) => assert(!e.request_sent, "blocked before transmit")
+  }
+
+  assert(feishu_url_encode("a b+c/d") == "a%20b%2Bc%2Fd", "url encode")
+  assert(feishu_base64_encode("cli_demo:sec".to_bytes()) == "Y2xpX2RlbW86c2Vj", "base64 encode")
+  assert(feishu_classify_api_error(401, 99991677L, "") == UserTokenExpired, "99991677")
+  assert(feishu_classify_api_error(401, 99991663L, "") == TenantTokenInvalid, "99991663")
+  assert(feishu_classify_api_error(403, 99991672L, "") == MissingAppScope, "99991672")
+  assert(feishu_classify_api_error(400, 20073L, "") == RefreshTokenExpired, "20073")
+  assert(feishu_classify_api_error(400, 20074L, "") == AppPublishRequired, "20074")
+  assert(feishu_classify_api_error(429, 0L, "") == RateLimited, "429")
+  assert(feishu_classify_api_error(503, 0L, "") == ApiTransient, "503")
+}
+
+test "feishu_oauth_device_flow_identity_check_and_three_state_refresh" (w : World) {
+  let home = ft_mktemp(w, "oauth")
+  let cred_dir = path_join(home, "creds")
+  let cs = feishu_cred_store_test_dir(cred_dir)
+  match feishu_set_app_secret_in(w, cs, "cli_demo_app", "demo-secret-val") {
+    Ok(_) => ()
+    Err(e) => { let _ = fs::remove_all(w, home); panic(core_error_message(e)) }
+  }
+
+  // Sequence:
+  // 1) device_authorization -> challenge
+  // 2) poll #1 -> HTTP 400 authorization_pending
+  // 3) poll #2 -> HTTP 400 slow_down
+  // 4) poll #3 -> HTTP 200 access + refresh
+  // 5) user_info mismatch -> must reject and leave creds empty!
+  // 6) user_info match -> must commit v1!
+  // 7) refresh #1 -> HTTP 200 rotated v2!
+  // 8) refresh #2 -> raw EOF mid-response -> must stay uncertain & refuse replay!
+  let responses = [
+    t_resp("200 OK", "", "{\"device_code\":\"dc_1\",\"user_code\":\"UC-1\",\"verification_uri\":\"https://accounts.feishu.cn/v\",\"verification_uri_complete\":\"https://accounts.feishu.cn/v?c=1\",\"expires_in\":240,\"interval\":5}"),
+    t_resp("400 Bad Request", "", "{\"error\":\"authorization_pending\"}"),
+    t_resp("400 Bad Request", "", "{\"error\":\"slow_down\"}"),
+    t_resp("200 OK", "", "{\"access_token\":\"u_tok_1\",\"refresh_token\":\"r_tok_1\",\"expires_in\":7200,\"refresh_token_expires_in\":2592000,\"scope\":\"offline_access im:message:readonly\"}"),
+    t_resp("200 OK", "", "{\"code\":0,\"data\":{\"open_id\":\"ou_demo_wrong\",\"tenant_key\":\"tk_1\"}}"),
+    t_resp("200 OK", "", "{\"code\":0,\"data\":{\"open_id\":\"ou_demo_owner\",\"tenant_key\":\"tk_1\"}}"),
+    t_resp("200 OK", "", "{\"code\":0,\"access_token\":\"u_tok_2\",\"refresh_token\":\"r_tok_2\",\"expires_in\":7200,\"refresh_token_expires_in\":2592000}"),
+    "", // abrupt EOF after request sent => uncertain!
+  ]
+
+  t_with_server(w, responses, 8, false, false, fn(port : Int, reqs : Channel[String]) -> Unit {
+    let ep = feishu_endpoints_loopback("http://127.0.0.1:" + port.to_string())
+
+    let ch = match feishu_device_auth_start_ex(w, ep, cs, "cli_demo_app", "im:message:readonly") {
+      Ok(c) => c
+      Err(e) => panic("start err: " + core_error_message(e))
+    }
+    assert(ch.device_code == "dc_1" && ch.verification_uri_complete.contains("c=1"), "challenge parsed")
+    let r1 = reqs.recv().unwrap_or("")
+    assert(r1.contains("POST /oauth/v1/device_authorization") && r1.contains("authorization: Basic ") && r1.contains("offline_access"), "F1 Basic auth + offline_access: " + r1)
+
+    match feishu_device_auth_poll_once_ex(w, ep, cs, "cli_demo_app", ch.device_code) {
+      Ok(DeviceAuthPending) => ()
+      _ => panic("expected DeviceAuthPending")
+    }
+    let r2 = reqs.recv().unwrap_or("")
+    assert(r2.contains("POST /oauth/v3/token") && !r2.contains("authorization:") && r2.contains("client_secret=demo-secret-val"), "F1 v3 token form without Basic: " + r2)
+
+    match feishu_device_auth_poll_once_ex(w, ep, cs, "cli_demo_app", ch.device_code) {
+      Ok(DeviceAuthSlowDown(5)) => ()
+      _ => panic("expected DeviceAuthSlowDown")
+    }
+    reqs.recv()
+
+    let (acc, ref_tok, exp, rexp, sc) = match feishu_device_auth_poll_once_ex(w, ep, cs, "cli_demo_app", ch.device_code) {
+      Ok(DeviceAuthAuthorized(a, r, e, re, s)) => (a, r, e, re, s)
+      _ => panic("expected DeviceAuthAuthorized")
+    }
+    reqs.recv()
+
+    // F5: mismatched user_open_id must fail closed
+    match feishu_commit_authorized_oauth_ex(w, ep, cs, home, "cli_demo_app", "ou_demo_owner", acc, ref_tok, exp, rexp, sc) {
+      Ok(_) => panic("mismatched open_id must fail")
+      Err(_) => ()
+    }
+    reqs.recv()
+
+    // Missing refresh_token must fail closed (F1)
+    match feishu_commit_authorized_oauth_ex(w, ep, cs, home, "cli_demo_app", "ou_demo_owner", acc, "", exp, rexp, sc) {
+      Ok(_) => panic("empty refresh_token must fail")
+      Err(_) => ()
+    }
+
+    // Matching user_open_id commits v1
+    let rec1 = match feishu_commit_authorized_oauth_ex(w, ep, cs, home, "cli_demo_app", "ou_demo_owner", acc, ref_tok, exp, rexp, sc) {
+      Ok(r) => r
+      Err(e) => panic("commit failed: " + core_error_message(e))
+    }
+    reqs.recv()
+    assert(rec1.version == 1L && rec1.access_token == "u_tok_1", "v1 committed")
+
+    // F3: force refresh rotates v1 -> v2 via /oauth/v3/token without Basic auth
+    let rec2 = match feishu_get_valid_user_access_token_ex(w, ep, cs, home, "cli_demo_app", "ou_demo_owner", true) {
+      Ok(r) => r
+      Err(e) => panic("refresh failed: " + feishu_user_token_error_message(e))
+    }
+    let r7 = reqs.recv().unwrap_or("")
+    assert(r7.contains("POST /oauth/v3/token") && !r7.contains("authorization:") && r7.contains("grant_type=refresh_token"), "F1 refresh v3 form: " + r7)
+    assert(rec2.version == 2L && rec2.access_token == "u_tok_2" && rec2.refresh_token == "r_tok_2", "v2 rotated")
+
+    // F3: abrupt EOF after send keeps uncertain marker & blocks replay!
+    match feishu_get_valid_user_access_token_ex(w, ep, cs, home, "cli_demo_app", "ou_demo_owner", true) {
+      Err(OAuthUncertainReauthRequired(_)) => ()
+      _ => panic("expected OAuthUncertainReauthRequired on post-send EOF")
+    }
+    reqs.recv()
+
+    // Second call must NOT hit the network again (still uncertain for v2!)
+    match feishu_get_valid_user_access_token_ex(w, ep, cs, home, "cli_demo_app", "ou_demo_owner", true) {
+      Err(OAuthUncertainReauthRequired(_)) => ()
+      _ => panic("expected cached OAuthUncertainReauthRequired without network replay")
+    }
+    let sum = feishu_oauth_status_summary_ex(w, cs, home, "cli_demo_app", "ou_demo_owner")
+    let sum_json = json::stringify(feishu_oauth_status_to_json(sum))
+    assert(sum.status == "uncertain_refresh" && !sum.authorized, "status reports uncertain_refresh")
+    assert(!sum_json.contains("u_tok_2") && !sum_json.contains("r_tok_2") && !sum_json.contains("demo-secret"), "status JSON must never leak secrets/tokens")
+  })
+  let _ = fs::remove_all(w, home)
+}
+
+test "feishu_direct_im_send_three_state_chats_pagination_and_99991677_refresh" (w : World) {
+  let home = ft_mktemp(w, "im")
+  let cred_dir = path_join(home, "creds")
+  let cs = feishu_cred_store_test_dir(cred_dir)
+  let _ = feishu_set_app_secret_in(w, cs, "cli_demo_im", "sec_im")
+
+  // Seed a valid v1 user oauth record directly in test cred store
+  let now_sec = clock_now_ms(w) / 1000L
+  let seed = FeishuUserOAuthRecord::{
+    version: 1L,
+    app_id: "cli_demo_im",
+    user_open_id: "ou_demo_owner",
+    tenant_key: "tk_1",
+    access_token: "u_old",
+    refresh_token: "r_old",
+    expires_at_epoch: now_sec + 3600L,
+    refresh_expires_at_epoch: now_sec + 864000L,
+    scopes: FEISHU_DEFAULT_USER_SCOPES,
+    updated_at: "2026-12-26T10:00:00+08:00",
+  }
+  let acct = feishu_user_oauth_account(home, "cli_demo_im", "ou_demo_owner")
+  let _ = feishu_cred_set(w, cs, acct, json::stringify(feishu_user_oauth_to_json(seed)))
+
+  // Responses:
+  // 1) tenant_access_token -> ok
+  // 2) send #1 -> 200 code=0 message_id -> FeishuSent
+  // 3) send #2 -> 400 code=230001 -> FeishuConfirmedFailed
+  // 4) send #3 -> 503 -> FeishuUncertain
+  // 5) send #4 -> 200 code=0 without message_id -> FeishuUncertain
+  // 6) im/v1/chats page 1 (has_more=true, page_token=p2)
+  // 7) im/v1/chats page 2 (has_more=false)
+  // 8) im/v1/messages -> 401 code=99991677 (expired user token)
+  // 9) /oauth/v3/token refresh -> new access_token u_fresh
+  // 10) im/v1/messages retry -> 200 items
+  let responses = [
+    t_resp("200 OK", "", "{\"code\":0,\"tenant_access_token\":\"t_bot_1\",\"expire\":7200}"),
+    t_resp("200 OK", "", "{\"code\":0,\"data\":{\"message_id\":\"om_direct_1\"}}"),
+    t_resp("400 Bad Request", "", "{\"code\":230001,\"msg\":\"invalid receive_id\"}"),
+    t_resp("503 Service Unavailable", "", "{\"code\":99991400,\"msg\":\"busy\"}"),
+    t_resp("200 OK", "", "{\"code\":0,\"data\":{}}"),
+    t_resp("200 OK", "", "{\"code\":0,\"data\":{\"has_more\":true,\"page_token\":\"p2\",\"items\":[{\"chat_id\":\"oc_demo_1\",\"name\":\"Group 1\",\"external\":false}]}}"),
+    t_resp("200 OK", "", "{\"code\":0,\"data\":{\"has_more\":false,\"items\":[{\"chat_id\":\"oc_demo_2\",\"name\":\"Group 2\",\"external\":true}]}}"),
+    t_resp("401 Unauthorized", "", "{\"code\":99991677,\"msg\":\"token expired\"}"),
+    t_resp("200 OK", "", "{\"code\":0,\"access_token\":\"u_fresh\",\"refresh_token\":\"r_fresh\",\"expires_in\":7200,\"refresh_token_expires_in\":2592000}"),
+    t_resp("200 OK", "", "{\"code\":0,\"data\":{\"has_more\":false,\"items\":[{\"message_id\":\"om_m1\",\"chat_id\":\"oc_demo_1\",\"msg_type\":\"text\",\"create_time\":\"1766714400000\",\"body\":{\"content\":\"{\\\"text\\\":\\\"hello direct\\\"}\"}}]}}"),
+  ]
+
+  t_with_server(w, responses, 10, false, false, fn(port : Int, reqs : Channel[String]) -> Unit {
+    let ep = feishu_endpoints_loopback("http://127.0.0.1:" + port.to_string())
+
+    // F6 three-state send checks
+    assert(
+      feishu_direct_send_message_ex(w, ep, cs, "cli_demo_im", "ou_demo_owner", "dk1", "text", "{\"text\":\"hi\"}", 5000) == FeishuSent("om_direct_1"),
+      "direct send ok",
+    )
+    match feishu_direct_send_message_ex(w, ep, cs, "cli_demo_im", "ou_demo_owner", "dk2", "text", "{\"text\":\"hi\"}", 5000) {
+      FeishuConfirmedFailed(_) => ()
+      _ => panic("400 code=230001 must be FeishuConfirmedFailed")
+    }
+    match feishu_direct_send_message_ex(w, ep, cs, "cli_demo_im", "ou_demo_owner", "dk3", "text", "{\"text\":\"hi\"}", 5000) {
+      FeishuUncertain(_) => ()
+      _ => panic("503 must be FeishuUncertain")
+    }
+    match feishu_direct_send_message_ex(w, ep, cs, "cli_demo_im", "ou_demo_owner", "dk4", "text", "{\"text\":\"hi\"}", 5000) {
+      FeishuUncertain(_) => ()
+      _ => panic("code=0 without message_id must be FeishuUncertain")
+    }
+
+    // F7 paginated chats
+    let chats = match feishu_direct_list_chats_ex(w, ep, cs, home, "cli_demo_im", "ou_demo_owner", false, "ByCreateTimeAsc") {
+      Ok(xs) => xs
+      Err(e) => panic("list chats failed: " + e)
+    }
+    assert(chats.length() == 2 && chats[0].chat_id == "oc_demo_1" && chats[1].external, "2 paginated chats")
+
+    // F7 messages with automatic single refresh on 99991677
+    let (items, has_more, _) = match feishu_direct_list_messages_page_ex(
+      w, ep, cs, home, "cli_demo_im", "ou_demo_owner", "oc_demo_1", Some(1766710000L), true, 50, "",
+    ) {
+      Ok(t) => t
+      Err(e) => panic("list messages failed: " + e)
+    }
+    assert(items.length() == 1 && !has_more, "1 message after automatic 99991677 refresh")
+    for _ in 0..10 { reqs.recv() }
+  })
+  let _ = fs::remove_all(w, home)
+}
+
+test "feishu_redteam_f1_f2_f3_f5_f7_f8_f14_regressions" (w : World) {
+  let home = ft_mktemp(w, "rt_regs")
+  let cs = feishu_cred_store_test_dir(path_join(home, "creds"))
+  let app_id = "cli_rt_app"
+  let uid = "ou_demo_rt_user"
+  let _ = feishu_set_app_secret_in(w, cs, app_id, "sec_rt_1")
+
+  // F8: OpenAPI envelope rejects HTTP 200 `{}` (missing code) and non-integer code
+  let empty_ok = FeishuHttpResponse::{ status: 200, header_names: [], header_values: [], body: "{}".to_bytes(), body_text: "{}" }
+  assert(feishu_parse_openapi_envelope(empty_ok).is_err(), "F8: missing code must fail")
+  let str_code = FeishuHttpResponse::{ status: 200, header_names: [], header_values: [], body: "{\"code\":\"0\"}".to_bytes(), body_text: "{\"code\":\"0\"}" }
+  assert(feishu_parse_openapi_envelope(str_code).is_err(), "F8: string code must fail")
+  let good_ok = FeishuHttpResponse::{ status: 200, header_names: ["retry-after"], header_values: ["12"], body: "{\"code\":0,\"data\":{}}".to_bytes(), body_text: "{\"code\":0,\"data\":{}}" }
+  assert(feishu_parse_openapi_envelope(good_ok).is_ok(), "F8: int code=0 must pass")
+  // F14: Retry-After header parsing (numeric & RFC 9110 HTTP-date)
+  assert(feishu_http_retry_after_secs(w, good_ok) == 12L, "F14: Retry-After=12")
+  let http_date_resp = FeishuHttpResponse::{ status: 429, header_names: ["retry-after"], header_values: ["Wed, 31 Dec 2036 23:59:59 GMT"], body: Bytes::new(0), body_text: "" }
+  assert(feishu_http_retry_after_secs(w, http_date_resp) > 0L, "F14: HTTP-date Retry-After > 0")
+
+  let now = clock_now_ms(w) / 1000L
+  let acct = feishu_user_oauth_account(home, app_id, uid)
+
+  // F5: dry_run (read_only=true) MUST NOT rotate expired token
+  let exp_rec = FeishuUserOAuthRecord::{
+    version: 1L, app_id: app_id, user_open_id: uid, tenant_key: "tk",
+    access_token: "u_old", refresh_token: "rt_1",
+    expires_at_epoch: now - 10L, refresh_expires_at_epoch: now + 864000L,
+    scopes: "offline_access", updated_at: "2026-12-26T00:00:00Z",
+  }
+  let _ = feishu_cred_set(w, cs, acct, json::stringify(feishu_user_oauth_to_json(exp_rec)))
+  let ep_unused = feishu_endpoints_loopback("http://127.0.0.1:1")
+  match feishu_get_valid_user_access_token_opts(w, ep_unused, cs, home, app_id, uid, 0L, true) {
+    Err(OAuthTransient(m)) => assert(m.contains("dry_run"), "F5: expected dry_run msg, got " + m)
+    _ => panic("F5: read_only must refuse refresh")
+  }
+
+  // F7: rejected_version=1 reuses newer version=2 without hitting network
+  let v2_rec = FeishuUserOAuthRecord::{ ..exp_rec, version: 2L, access_token: "u_v2", expires_at_epoch: now + 3600L }
+  let _ = feishu_cred_set(w, cs, acct, json::stringify(feishu_user_oauth_to_json(v2_rec)))
+  match feishu_get_valid_user_access_token_opts(w, ep_unused, cs, home, app_id, uid, 1L, false) {
+    Ok(r) => assert(r.version == 2L && r.access_token == "u_v2", "F7: must reuse v2")
+    Err(e) => panic("F7: expected reuse of v2, got " + feishu_user_token_error_message(e))
+  }
+
+  // F1: corrupt refresh state JSON (syntax error AND empty `{}` missing required fields) fails closed
+  let spath = feishu_refresh_state_path(home, app_id, uid)
+  let _ = atomic_write_private_str(w, spath, "{corrupt json", 384)
+  let v2_exp = FeishuUserOAuthRecord::{ ..v2_rec, expires_at_epoch: now - 5L }
+  let _ = feishu_cred_set(w, cs, acct, json::stringify(feishu_user_oauth_to_json(v2_exp)))
+  match feishu_get_valid_user_access_token_opts(w, ep_unused, cs, home, app_id, uid, 0L, false) {
+    Err(OAuthUncertainReauthRequired(m)) => assert(m.contains("corrupt"), "F1: expected corrupt msg")
+    _ => panic("F1: corrupt refresh state must fail closed")
+  }
+  let _ = atomic_write_private_str(w, spath, "{}", 384)
+  match feishu_get_valid_user_access_token_opts(w, ep_unused, cs, home, app_id, uid, 0L, false) {
+    Err(OAuthUncertainReauthRequired(m)) => assert(m.contains("missing"), "F1: {} state must fail closed")
+    _ => panic("F1: {} refresh state must fail closed without hitting network")
+  }
+  let _ = fs::remove_file(w, spath)
+
+  // F5: Identity mismatch in read_only fails immediately without acquiring lock or refreshing
+  let mismatch_rec = FeishuUserOAuthRecord::{ ..v2_exp, user_open_id: "ou_demo_other" }
+  let _ = feishu_cred_set(w, cs, acct, json::stringify(feishu_user_oauth_to_json(mismatch_rec)))
+  match feishu_get_valid_user_access_token_opts(w, ep_unused, cs, home, app_id, uid, 0L, true) {
+    Err(OAuthExpiredReauthRequired(m)) => assert(m.contains("mismatch"), "F5: mismatch must fail")
+    _ => panic("F5: identity mismatch must fail immediately in read_only")
+  }
+  let _ = feishu_cred_set(w, cs, acct, json::stringify(feishu_user_oauth_to_json(v2_exp)))
+
+  // F2 + F3 + F13a: Loopback server returning:
+  //   1) HTTP 429 empty body (F2: transient, clears uncertain!)
+  //   2) HTTP 502 empty body (F2: stays uncertain, blocks replay!)
+  //   3) HTTP 200 missing refresh_token (F3: stays uncertain, never reuses old refresh_token!)
+  //   4) user_info for F13a logout-invalidated session commit test
+  let responses = [
+    t_resp("429 Too Many Requests", "", ""),
+    t_resp("502 Bad Gateway", "", ""),
+    t_resp("200 OK", "", "{\"access_token\":\"u_no_rt\",\"expires_in\":7200}"),
+    t_resp("200 OK", "", "{\"code\":0,\"data\":{\"open_id\":\"ou_demo_rt_user\",\"tenant_key\":\"tk\"}}"),
+  ]
+  t_with_server(w, responses, 4, false, false, fn(port : Int, reqs : Channel[String]) -> Unit {
+    let ep = feishu_endpoints_loopback("http://127.0.0.1:" + port.to_string())
+
+    // F2a: Empty-body HTTP 429 is transient and clears uncertain marker so next call proceeds
+    match feishu_get_valid_user_access_token_opts(w, ep, cs, home, app_id, uid, 0L, false) {
+      Err(OAuthTransient(m)) => assert(m.contains("429"), "F2a: empty 429 must be transient")
+      _ => panic("F2a: empty-body 429 must return OAuthTransient")
+    }
+
+    // F2b: Empty-body HTTP 502 keeps uncertain=true and blocks replay!
+    match feishu_get_valid_user_access_token_opts(w, ep, cs, home, app_id, uid, 0L, false) {
+      Err(OAuthUncertainReauthRequired(_)) => ()
+      _ => panic("F2b: empty 502 must return OAuthUncertainReauthRequired")
+    }
+    match feishu_get_valid_user_access_token_opts(w, ep, cs, home, app_id, uid, 0L, false) {
+      Err(OAuthUncertainReauthRequired(_)) => ()
+      _ => panic("F2b: second call must remain blocked without replaying")
+    }
+
+    // Clear state & bump version to test F3 (missing rotated refresh_token)
+    let _ = fs::remove_file(w, spath)
+    let v3_exp = FeishuUserOAuthRecord::{ ..v2_exp, version: 3L, refresh_token: "rt_v3" }
+    let _ = feishu_cred_set(w, cs, acct, json::stringify(feishu_user_oauth_to_json(v3_exp)))
+    match feishu_get_valid_user_access_token_opts(w, ep, cs, home, app_id, uid, 0L, false) {
+      Err(OAuthUncertainReauthRequired(m)) => assert(m.contains("refresh_token"), "F3: expected missing refresh_token msg")
+      _ => panic("F3: missing rotated refresh_token must fail closed")
+    }
+    let after_v3 = feishu_load_oauth_record(w, cs, home, app_id, uid)
+    match after_v3 {
+      Ok(Some(r)) => assert(r.version == 3L, "F3: must NOT bump version or reuse old refresh_token")
+      _ => panic("F3: record missing")
+    }
+
+    // F13a: Logout clears saved device session -> stale session commit MUST be refused!
+    let ch = FeishuDeviceAuthChallenge::{
+      device_code: "dc_a", user_code: "UC-A", verification_uri: "https://accounts.feishu.cn/v",
+      verification_uri_complete: "https://accounts.feishu.cn/v?a", expires_in: 20, interval: 5,
+    }
+    let sid = match feishu_save_device_session_ex(w, home, app_id, uid, ch) { Ok(s) => s; Err(e) => panic(core_error_message(e)) }
+    let _ = feishu_logout_user_oauth_ex(w, cs, home, app_id, uid)
+    match feishu_commit_authorized_oauth_for_session_ex(w, ep, cs, home, app_id, uid, "u_stale", "rt_stale", 7200L, 86400L, "offline_access", sid) {
+      Err(InvalidInput(m)) => assert(m.contains("logout") || m.contains("cleared"), "F13a: expected cleared session error")
+      _ => panic("F13a: stale commit after logout MUST be rejected")
+    }
+    for _ in 0..4 { reqs.recv() }
+  })
+  let _ = fs::remove_all(w, home)
+}
+
+test "feishu_ws_pbbp2_fragments_b64url_multipart_and_loopback_ws_e2e" (w : World) {
+  // 1. Base64url decode (F8)
+  match feishu_base64url_decode("SGVsbG8g5rWL6K-V") {
+    Ok(b) => assert(b.to_string() == "Hello 测试", "b64url utf8 mismatch: " + b.to_string())
+    Err(e) => panic("b64url decode err: " + e)
+  }
+
+  // 2. pbbp2.Frame encode/decode round-trip (F14)
+  let f0 = Pbbp2Frame::{
+    seq_id: 42UL,
+    log_id: 9001UL,
+    service: 12345,
+    method: 1,
+    headers: [
+      Pbbp2Header::{ key: "type", value: "event" },
+      Pbbp2Header::{ key: "message_id", value: "m_1" },
+    ],
+    payload_encoding: "utf-8",
+    payload_type: "json",
+    payload: "{\"hello\":\"feishu\"}".to_bytes(),
+    log_id_new: "log_new_1",
+  }
+  let enc = pbbp2_encode_frame(f0)
+  let dec = match pbbp2_decode_frame(enc) {
+    Ok(d) => d
+    Err(e) => panic("pbbp2 decode err: " + e)
+  }
+  assert(dec.seq_id == 42UL && dec.log_id == 9001UL && dec.service == 12345 && dec.method == 1, "pbbp2 scalar fields")
+  assert(pbbp2_get_header(dec, "type") == "event" && pbbp2_get_header(dec, "message_id") == "m_1", "pbbp2 headers")
+  assert(dec.payload.to_string() == "{\"hello\":\"feishu\"}" && dec.log_id_new == "log_new_1", "pbbp2 payload")
+
+  // 3. Multi-part fragment reassembly (out-of-order + bounds) (F14)
+  let fc = feishu_fragment_cache_new()
+  assert(feishu_fragment_cache_push(fc, "msg1", 3, 2, "C".to_bytes(), 1000L).unwrap_or(None).is_none(), "part 2 pending")
+  assert(feishu_fragment_cache_push(fc, "msg1", 3, 0, "A".to_bytes(), 1010L).unwrap_or(None).is_none(), "part 0 pending")
+  match feishu_fragment_cache_push(fc, "msg1", 3, 1, "B".to_bytes(), 1020L) {
+    Ok(Some(full)) => assert(full.to_string() == "ABC", "reassembled ABC")
+    _ => panic("expected reassembled ABC")
+  }
+  assert(feishu_fragment_cache_push(fc, "bad", 99, 0, "x".to_bytes(), 1030L).is_err(), "reject sum > 64")
+
+  // 4. WSS URL strict allowlist & query redaction (F13)
+  assert(feishu_validate_ws_url("wss://msg-frontier.feishu.cn/ws/v2?ticket=SECRET&service_id=77", false).is_ok(), "valid feishu frontier")
+  assert(feishu_validate_ws_url("ws://msg-frontier.feishu.cn/ws/v2", false).is_err(), "reject plain ws in prod")
+  assert(feishu_validate_ws_url("wss://evil.example.com/ws/v2", false).is_err(), "reject non-feishu host")
+  assert(feishu_validate_ws_url("wss://user:pass@open.feishu.cn/ws/v2", false).is_err(), "reject userinfo")
+  assert(!feishu_redact_ws_url("wss://open.feishu.cn/ws/v2?ticket=SECRET_123").contains("SECRET_123"), "redact signed query")
+  assert(feishu_parse_query_int("/ws/v2?fpid=1&service_id=8899&device_id=2", "service_id") == 8899, "parse service_id")
+
+  // 5. Real loopback WebSocket E2E: fragmented event -> ACK 200, rejected event -> ACK 503, clean stop (F12, F14)
+  let home = ft_mktemp(w, "ws_e2e")
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  if lfd < 0 { panic("tcp_listen failed") }
+  let port = tcp_local_port(w, lfd)
+  let ack_codes : Channel[Int] = Channel::new(8)
+  let stop_flag = AtomicInt::new(0)
+  let got_events : Channel[String] = Channel::new(8)
+
+  scope(w, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      let cfd = tcp_accept(w, lfd)
+      if cfd < 0 { return }
+      let hs_raw = tcp_read(w, cfd, 8192)
+      let hreq = match websocket::parse_client_handshake(hs_raw) {
+        Ok(r) => r
+        Err(_) => { tcp_close(w, cfd); return }
+      }
+      let hresp = match websocket::try_build_server_handshake(hreq.key, None) {
+        Ok(s) => s
+        Err(_) => { tcp_close(w, cfd); return }
+      }
+      tcp_write(w, cfd, hresp)
+
+      // Send 2-part fragmented event (seq 1 then seq 0) -> expect ACK 200
+      let p1 = pbbp2_encode_frame(Pbbp2Frame::{
+        seq_id: 10UL, log_id: 100UL, service: 7, method: 1,
+        headers: [Pbbp2Header::{ key: "type", value: "event" }, Pbbp2Header::{ key: "message_id", value: "m_frag" }, Pbbp2Header::{ key: "sum", value: "2" }, Pbbp2Header::{ key: "seq", value: "1" }],
+        payload_encoding: "", payload_type: "", payload: "PART2\"}".to_bytes(), log_id_new: "",
+      })
+      let p0 = pbbp2_encode_frame(Pbbp2Frame::{
+        seq_id: 11UL, log_id: 100UL, service: 7, method: 1,
+        headers: [Pbbp2Header::{ key: "type", value: "event" }, Pbbp2Header::{ key: "message_id", value: "m_frag" }, Pbbp2Header::{ key: "sum", value: "2" }, Pbbp2Header::{ key: "seq", value: "0" }],
+        payload_encoding: "", payload_type: "", payload: "{\"msg\":\"PART1+".to_bytes(), log_id_new: "",
+      })
+      tcp_write(w, cfd, websocket::encode_message(websocket::Message::Binary(p1), None).to_string())
+      tcp_write(w, cfd, websocket::encode_message(websocket::Message::Binary(p0), None).to_string())
+
+      // Send second event that client rejects with 503 (full queue NACK test!)
+      let p_rej = pbbp2_encode_frame(Pbbp2Frame::{
+        seq_id: 12UL, log_id: 101UL, service: 7, method: 1,
+        headers: [Pbbp2Header::{ key: "type", value: "card" }, Pbbp2Header::{ key: "message_id", value: "m_full" }],
+        payload_encoding: "", payload_type: "", payload: "FULL_QUEUE".to_bytes(), log_id_new: "",
+      })
+      tcp_write(w, cfd, websocket::encode_message(websocket::Message::Binary(p_rej), None).to_string())
+
+      // Read 2 ACK frames back from client
+      let sdec = websocket::Decoder::new(websocket::Role::Server, 65536)
+      let mut got = 0
+      for _ in 0..32 {
+        if got >= 2 { break }
+        let chunk = tcp_read(w, cfd, 8192).to_bytes()
+        if chunk.length() == 0 { break }
+        sdec.feed(chunk)
+        while got < 2 {
+          match sdec.next_message() {
+            Ok(Some(websocket::Message::Binary(ab))) => {
+              if let Ok(af) = pbbp2_decode_frame(ab) {
+                if let Ok(aj) = json::parse(af.payload.to_string()) {
+                  let _ = ack_codes.send(json_opt_int(aj, "code", -1))
+                  got += 1
+                }
+              }
+            }
+            Ok(None) => break
+            _ => break
+          }
+        }
+      }
+      stop_flag.store(1)
+      tcp_close(w, cfd)
+    })
+
+    let connected = AtomicInt::new(0)
+    let ws_url = "ws://127.0.0.1:" + port.to_string() + "/ws/v2?service_id=7"
+    let _ = feishu_ws_run_connection_ex(
+      w, ws_url, 7, 30, true, stop_flag,
+      fn() -> Unit { connected.store(1) },
+      fn(_ftype : String, payload : String) -> Int {
+        let _ = got_events.send(payload)
+        if payload == "FULL_QUEUE" { 503 } else { 200 }
+      },
+    )
+    assert(connected.load() == 1, "WS connected callback ran")
+    assert(got_events.recv().unwrap_or("") == "{\"msg\":\"PART1+PART2\"}", "reassembled payload delivered")
+    assert(got_events.recv().unwrap_or("") == "FULL_QUEUE", "second payload delivered")
+    assert(ack_codes.recv().unwrap_or(0) == 200, "admitted event ACKed 200")
+    assert(ack_codes.recv().unwrap_or(0) == 503, "full-queue event NACKed 503 (never 200)")
+  })
+
+  tcp_close(w, lfd)
+  let _ = fs::remove_all(w, home)
+}
+
+test "feishu_redteam_r2_pbbp2_required_varint_frag_conflict_and_uri_vetting" (w : World) {
+  let _ = w
+  // A-F6: Ping frame with zero SeqID/LogID/method MUST still encode required tags 1..4 & Header key/value
+  let ping_b = pbbp2_encode_frame(pbbp2_make_ping(77))
+  assert(ping_b.length() >= 8 && ping_b[0].to_int() == 0x08 && ping_b[1].to_int() == 0x00, "Ping encodes required field 1=0")
+  assert(ping_b[2].to_int() == 0x10 && ping_b[3].to_int() == 0x00, "Ping encodes required field 2=0")
+  let ping_dec = match pbbp2_decode_frame(ping_b) {
+    Ok(f) => f
+    Err(e) => panic("valid ping decode failed: " + e)
+  }
+  assert(ping_dec.seq_id == 0UL && ping_dec.log_id == 0UL && ping_dec.service == 77 && ping_dec.method == 0, "ping roundtrip")
+
+  // A-F6: Empty Header value MUST still encode required field 2 (empty string)
+  let empty_hdr_b = pbbp2_encode_frame(Pbbp2Frame::{
+    seq_id: 0UL, log_id: 0UL, service: 0, method: 0,
+    headers: [Pbbp2Header::{ key: "k", value: "" }],
+    payload_encoding: "", payload_type: "", payload: Bytes::new(0), log_id_new: "",
+  })
+  assert(pbbp2_decode_frame(empty_hdr_b).is_ok(), "empty header value encodes required field 2")
+
+  // A-F6: Frame missing required fields MUST be rejected
+  let missing_req = Bytes::new(2)
+  missing_req[0] = 0x18.to_byte() // field 3 = 1, missing 1,2,4
+  missing_req[1] = 0x01.to_byte()
+  assert(pbbp2_decode_frame(missing_req).is_err(), "reject frame missing required fields")
+
+  // A-F11: 10th varint byte > 1 MUST be rejected (overflowing uint64)
+  let bad_v = Bytes::new(11)
+  bad_v[0] = 0x08.to_byte()
+  for i in 1..10 { bad_v[i] = 0x80.to_byte() }
+  bad_v[10] = 0x02.to_byte()
+  assert(pbbp2_decode_frame(bad_v).is_err(), "reject overflowing 10th varint byte")
+
+  // A-F11: Field number 0 MUST be rejected
+  let bad_fn0 = Bytes::new(2)
+  bad_fn0[0] = 0x00.to_byte()
+  bad_fn0[1] = 0x00.to_byte()
+  assert(pbbp2_decode_frame(bad_fn0).is_err(), "reject field number 0")
+
+  // A-F10: Conflicting duplicate fragment payload MUST error and drop group; malformed sum/seq rejected
+  let fc = feishu_fragment_cache_new()
+  assert(feishu_fragment_cache_push(fc, "m_conf", 2, 0, "ORIG".to_bytes(), 1000L).unwrap_or(None).is_none(), "part 0 accepted")
+  assert(feishu_fragment_cache_push(fc, "m_conf", 2, 0, "ORIG".to_bytes(), 1005L).unwrap_or(None).is_none(), "identical dup accepted")
+  assert(feishu_fragment_cache_push(fc, "m_conf", 2, 0, "EVIL".to_bytes(), 1010L).is_err(), "conflicting dup rejected")
+  assert(feishu_fragment_cache_push(fc, "m_conf", 2, 1, "PART1".to_bytes(), 1020L).unwrap_or(None).is_none(), "poisoned group dropped")
+  let bad_sum_f = Pbbp2Frame::{
+    seq_id: 1UL, log_id: 1UL, service: 1, method: 1,
+    headers: [Pbbp2Header::{ key: "sum", value: "not_int" }],
+    payload_encoding: "", payload_type: "", payload: Bytes::new(0), log_id_new: "",
+  }
+  assert(feishu_parse_frag_headers(bad_sum_f).is_err(), "malformed sum rejected")
+  let bad_seq_f = Pbbp2Frame::{
+    seq_id: 1UL, log_id: 1UL, service: 1, method: 1,
+    headers: [Pbbp2Header::{ key: "sum", value: "1" }, Pbbp2Header::{ key: "seq", value: "1" }],
+    payload_encoding: "", payload_type: "", payload: Bytes::new(0), log_id_new: "",
+  }
+  assert(feishu_parse_frag_headers(bad_seq_f).is_err(), "single-part non-zero seq rejected")
+
+  // R2-F10: sum=1 conflicting with an active multi-part group MUST drop poisoned group and error
+  assert(feishu_fragment_cache_push(fc, "m_mix", 2, 0, "PART0".to_bytes(), 2000L).unwrap_or(None).is_none(), "part 0 stored")
+  assert(feishu_fragment_cache_push(fc, "m_mix", 1, 0, "SINGLE".to_bytes(), 2005L).is_err(), "sum=1 conflicts with active sum=2 group")
+  assert(feishu_fragment_cache_push(fc, "m_mix", 2, 1, "PART1".to_bytes(), 2010L).unwrap_or(None).is_none(), "poisoned group dropped")
+
+  // R2-F1: feishu_verify_local_user_binding_ex distinguishes absent vs mismatched vs corrupt record
+  let bh = ft_mktemp(w, "bind_check")
+  let bcs = feishu_cred_store_test_dir(path_join(bh, "creds"))
+  assert(feishu_verify_local_user_binding_ex(w, bcs, bh, "cli_demo_bind", "ou_demo_alice").is_ok(), "absent OAuth record allowed for bot-only approval")
+  let _ = feishu_set_app_secret_in(w, bcs, "cli_demo_bind", "sec_demo_bind")
+  let alice_acct = feishu_user_oauth_account(bh, "cli_demo_bind", "ou_demo_alice")
+  let bob_json = json::stringify(feishu_user_oauth_to_json(FeishuUserOAuthRecord::{
+    version: 1L, app_id: "cli_demo_bind", user_open_id: "ou_demo_bob", tenant_key: "t1",
+    access_token: "at_1", refresh_token: "rt_1", expires_at_epoch: 9999999999L, refresh_expires_at_epoch: 9999999999L,
+    scopes: "offline_access", updated_at: "2026-12-26T00:00:00Z",
+  }))
+  let _ = feishu_cred_set(w, bcs, alice_acct, bob_json)
+  assert(feishu_verify_local_user_binding_ex(w, bcs, bh, "cli_demo_bind", "ou_demo_alice").is_err(), "mismatched OAuth record rejected")
+  assert(feishu_oauth_status_summary_ex(w, bcs, bh, "cli_demo_bind", "ou_demo_alice").status == "identity_mismatch", "status reports identity_mismatch")
+  let _ = feishu_cred_set(w, bcs, alice_acct, "{corrupt")
+  assert(feishu_verify_local_user_binding_ex(w, bcs, bh, "cli_demo_bind", "ou_demo_alice").is_err(), "corrupt OAuth record rejected")
+  let _ = fs::remove_all(w, bh)
+
+  // B-F2: Verification URI allowlist rejects spoofed host / userinfo / http
+  assert(feishu_is_trusted_verification_uri("https://accounts.feishu.cn/oauth/v1/device?code=1", false), "allow accounts.feishu.cn")
+  assert(feishu_is_trusted_verification_uri("https://accounts.larksuite.com/oauth/v1/device", false), "allow accounts.larksuite.com")
+  assert(!feishu_is_trusted_verification_uri("https://evil.example/phish", false), "reject evil host")
+  assert(!feishu_is_trusted_verification_uri("https://accounts.feishu.cn@evil.example/phish", false), "reject userinfo spoof")
+  assert(!feishu_is_trusted_verification_uri("http://accounts.feishu.cn/oauth", false), "reject http")
+}

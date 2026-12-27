@@ -1,0 +1,90 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true
+  },
+  "header": {
+    "template": "orange",
+    "title": {
+      "tag": "plain_text",
+      "content": "报销批次审批提交确认"
+    }
+  },
+  "body": {
+    "direction": "vertical",
+    "vertical_spacing": "8px",
+    "elements": [
+      {
+        "tag": "markdown",
+        "content": "**批次 ID**：{{batch_id}}\n**报销性质**：{{reimburse_mode}}\n**费用类型 / 内容**：{{expense_type}} / {{expense_content}}\n**凭证数量**：{{item_count}} 笔\n**合计金额**：{{total_amount}} ({{currency}})\n\n**明细清单**：\n{{details_markdown}}"
+      },
+      {
+        "tag": "hr"
+      },
+      {
+        "tag": "column_set",
+        "flex_mode": "none",
+        "horizontal_spacing": "8px",
+        "columns": [
+          {
+            "tag": "column",
+            "width": "weighted",
+            "weight": 1,
+            "elements": [
+              {
+                "tag": "button",
+                "text": {
+                  "tag": "plain_text",
+                  "content": "确认提交飞书审批"
+                },
+                "type": "primary_filled",
+                "width": "fill",
+                "behaviors": [
+                  {
+                    "type": "callback",
+                    "value": {
+                      "kind": "invoice_batch",
+                      "action": "confirm_submit_batch",
+                      "batch_id": "{{batch_id}}"
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "tag": "column",
+            "width": "weighted",
+            "weight": 1,
+            "elements": [
+              {
+                "tag": "button",
+                "text": {
+                  "tag": "plain_text",
+                  "content": "取消本次提单"
+                },
+                "type": "danger",
+                "width": "fill",
+                "behaviors": [
+                  {
+                    "type": "callback",
+                    "value": {
+                      "kind": "invoice_batch",
+                      "action": "cancel_batch",
+                      "batch_id": "{{batch_id}}"
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "tag": "markdown",
+        "text_size": "notation",
+        "content": "<font color='grey'>真实报销与抵票报销严格分单；仅在点击确认后调用飞书审批创建接口。</font>"
+      }
+    ]
+  }
+}

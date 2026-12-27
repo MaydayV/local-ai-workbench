@@ -1,0 +1,747 @@
+///| persona_learner.rs lines 716-1436: edit distance, source_ref parsing, reply-text cleaning,
+///| management routing, role context, topic keywords and item audience classification.
+
+import "json"
+import "wb_core"
+
+/// Unicode char-level normalized Wagner-Fischer Levenshtein distance in `[0.0, 1.0]`.
+pub fn normalized_edit_distance(a : String, b : String) -> Double {
+  let ta = pla_codepoints(pla_trim(a))
+  let tb = pla_codepoints(pla_trim(b))
+  let mut ca : Array[Int] = []
+  let mut cb : Array[Int] = []
+  for i in 0..(if ta.length() < MAX_EDIT_DISTANCE_CHARS { ta.length() } else { MAX_EDIT_DISTANCE_CHARS }) {
+    ca.push(ta[i])
+  }
+  for i in 0..(if tb.length() < MAX_EDIT_DISTANCE_CHARS { tb.length() } else { MAX_EDIT_DISTANCE_CHARS }) {
+    cb.push(tb[i])
+  }
+  if ca.length() == 0 && cb.length() == 0 {
+    return 0.0
+  }
+  if ca.length() == 0 || cb.length() == 0 {
+    return 1.0
+  }
+  if ca.length() > cb.length() {
+    let tmp = ca
+    ca = cb
+    cb = tmp
+  }
+  let n = ca.length()
+  let m = cb.length()
+  let max_len = m
+  let mut prev : Array[Int] = Array::make(n + 1, 0)
+  let mut curr : Array[Int] = Array::make(n + 1, 0)
+  for i in 0..=n {
+    prev[i] = i
+  }
+  for j in 1..=m {
+    curr[0] = j
+    let bj = cb[j - 1]
+    for i in 1..=n {
+      let cost = if ca[i - 1] != bj { 1 } else { 0 }
+      let del = prev[i] + 1
+      let ins = curr[i - 1] + 1
+      let sub = prev[i - 1] + cost
+      let mut best = del
+      if ins < best {
+        best = ins
+      }
+      if sub < best {
+        best = sub
+      }
+      curr[i] = best
+    }
+    let swap_tmp = prev
+    prev = curr
+    curr = swap_tmp
+  }
+  let ratio = prev[n].to_double() / max_len.to_double()
+  if ratio < 0.0 {
+    0.0
+  } else if ratio > 1.0 {
+    1.0
+  } else {
+    ratio
+  }
+}
+
+pub fn chat_name_from_source_ref(channel : String, chat_id : String, source_ref : String) -> String {
+  let ch = pla_trim(channel)
+  let cid = pla_trim(chat_id)
+  let sref = pla_trim(source_ref)
+  if sref.length() == 0 {
+    return ""
+  }
+  if cid.length() > 0 {
+    let prefix = ch + ":" + cid + ":"
+    if sref.starts_with(prefix) {
+      return pla_trim(sref.slice(prefix.length(), sref.length()))
+    }
+  }
+  if ch == "wechat" {
+    if sref.starts_with("wechat:") {
+      let rest = sref.slice(7, sref.length())
+      let colon = rest.index_of(":")
+      if colon >= 0 {
+        let second = rest.slice(colon + 1, rest.length())
+        if pla_trim(second).length() > 0 {
+          return pla_trim(second)
+        }
+      } else {
+        let first = pla_trim(rest)
+        if first.length() > 0 && first != cid {
+          return first
+        }
+      }
+    }
+  } else if sref.starts_with("audio:") {
+    return pla_trim(sref.slice(6, sref.length()))
+  } else if sref.starts_with("minutes:") {
+    let rest = sref.slice(8, sref.length())
+    let start = rest.index_of("(")
+    if start >= 0 {
+      let end = pla_rfind(rest, ")")
+      if end > start + 1 {
+        return pla_trim(rest.slice(start + 1, end))
+      }
+    }
+  }
+  ""
+}
+
+pub fn chat_id_from_item_source_ref(channel : String, source_ref : String) -> String {
+  let ch = pla_trim(channel)
+  let sref = pla_trim(source_ref)
+  for prefix in ["feishu:chat:", "wechat:", "wx:", "whatsapp:", "github:", "git:", "mdm:"] {
+    if sref.starts_with(prefix) {
+      let rest = sref.slice(prefix.length(), sref.length())
+      let candidate = pla_trim(pla_first_colon_segment(rest))
+      if candidate.length() > 0 {
+        return candidate
+      }
+    }
+  }
+  if ch.length() > 0 {
+    let prefix = ch + ":"
+    if sref.starts_with(prefix) {
+      let rest = sref.slice(prefix.length(), sref.length())
+      let candidate = pla_trim(pla_first_colon_segment(rest))
+      if candidate.length() > 0 {
+        return candidate
+      }
+    }
+  }
+  ""
+}
+
+/// `rest.split(':').next()`.
+pub fn pla_first_colon_segment(rest : String) -> String {
+  let idx = rest.index_of(":")
+  if idx < 0 {
+    rest
+  } else {
+    rest.slice(0, idx)
+  }
+}
+
+pub fn is_bare_attachment_filename(line : String) -> Bool {
+  let trimmed = pla_trim(line)
+  if trimmed.length() == 0 || pla_contains_whitespace(trimmed) || trimmed.contains("://") {
+    return false
+  }
+  let lower = wb_core::ascii_lower(trimmed)
+  for ext in ATTACHMENT_EXTENSIONS {
+    if lower.length() > ext.length() && lower.ends_with(ext) {
+      return true
+    }
+  }
+  false
+}
+
+pub fn strip_markdown_images(input : String) -> String {
+  let sb = StringBuilder()
+  let n = input.length()
+  let mut rest = 0
+  while true {
+    let start = pla_find_from(input, "![", rest)
+    if start < 0 {
+      break
+    }
+    sb.write_string(input.slice(rest, start))
+    let after_bang = start + 2
+    let mid = pla_find_from(input, "](", after_bang)
+    if mid >= 0 {
+      let after_open = mid + 2
+      let end_paren = pla_find_from(input, ")", after_open)
+      if end_paren >= 0 {
+        let alt = input.slice(after_bang, mid)
+        let target = input.slice(after_open, end_paren)
+        if !alt.contains("\n") && !alt.contains("]") && !target.contains("\n") {
+          rest = end_paren + 1
+          continue
+        }
+      }
+    }
+    sb.write_string("![")
+    rest = after_bang
+  }
+  sb.write_string(input.slice(rest, n))
+  sb.to_string()
+}
+
+fn pla_is_attachment_tag(candidate : String, is_closing : Bool) -> Bool {
+  for tag in XML_ATTACHMENT_TAGS {
+    if candidate.starts_with(tag) {
+      let after_tag = candidate.slice(tag.length(), candidate.length())
+      if after_tag.length() == 0 || (!is_closing && after_tag == "/") ||
+      (!is_closing && pla_ws_len_at(after_tag, 0) > 0) {
+        return true
+      }
+    }
+  }
+  false
+}
+
+/// `candidate.split(|c| c.is_whitespace() || c == '/').next()`.
+fn pla_tag_name(candidate : String) -> String {
+  let n = candidate.length()
+  let mut i = 0
+  while i < n {
+    if candidate[i] == 47 || pla_ws_len_at(candidate, i) > 0 {
+      return candidate.slice(0, i)
+    }
+    i += 1
+  }
+  candidate
+}
+
+pub fn strip_xml_attachment_tags(input : String) -> String {
+  let sb = StringBuilder()
+  let n = input.length()
+  let mut rest = 0
+  while true {
+    let lt = pla_find_from(input, "<", rest)
+    if lt < 0 {
+      break
+    }
+    sb.write_string(input.slice(rest, lt))
+    let after_lt = lt + 1
+    let gt = pla_find_from(input, ">", after_lt)
+    if gt >= 0 {
+      let inner = input.slice(after_lt, gt)
+      let lower = wb_core::ascii_lower(pla_trim(inner))
+      let is_closing = lower.starts_with("/")
+      let candidate = if is_closing { lower.slice(1, lower.length()) } else { lower }
+      let is_attach = !inner.contains("\n") && pla_ws_len_at(inner, 0) == 0 &&
+      pla_is_attachment_tag(candidate, is_closing)
+      if is_attach {
+        let tag_name = pla_tag_name(candidate)
+        if (is_closing && (tag_name == "p" || tag_name == "div")) || (!is_closing && tag_name == "br") {
+          sb.write_string("\n")
+        }
+        rest = gt + 1
+        continue
+      }
+    }
+    sb.write_string("<")
+    rest = after_lt
+  }
+  sb.write_string(input.slice(rest, n))
+  sb.to_string()
+}
+
+pub fn strip_system_bracket_tags(input : String) -> String {
+  let sb = StringBuilder()
+  let n = input.length()
+  let mut rest = 0
+  while true {
+    let open = pla_find_from(input, "[", rest)
+    if open < 0 {
+      break
+    }
+    sb.write_string(input.slice(rest, open))
+    let after_open = open + 1
+    let close = pla_find_from(input, "]", after_open)
+    if close >= 0 {
+      let inner = input.slice(after_open, close)
+      let lower = wb_core::ascii_lower(pla_trim(inner))
+      let is_sys = !inner.contains("\n") &&
+      (lower.starts_with("external_priority") || lower == "media_missing" || lower.starts_with("media:"))
+      if is_sys {
+        rest = close + 1
+        continue
+      }
+    }
+    sb.write_string("[")
+    rest = after_open
+  }
+  sb.write_string(input.slice(rest, n))
+  sb.to_string()
+}
+
+/// Collapses self-referential Markdown links (`[https://...](https://...)` -> `https://...`)
+/// and removes balanced `**` / `****` bold wrappers emitted by Feishu rich-text exports.
+pub fn strip_redundant_markdown(input : String) -> String {
+  // Pass 1: collapse `[url](url)` where both label and target are the same http(s) URL.
+  let link_sb = StringBuilder()
+  let n = input.length()
+  let mut rest = 0
+  while true {
+    let open = pla_find_from(input, "[", rest)
+    if open < 0 {
+      break
+    }
+    link_sb.write_string(input.slice(rest, open))
+    let after_open = open + 1
+    let mid = pla_find_from(input, "](", after_open)
+    if mid >= 0 {
+      let after_mid = mid + 2
+      let close = pla_find_from(input, ")", after_mid)
+      if close >= 0 {
+        let label = pla_trim(input.slice(after_open, mid))
+        let target = pla_trim(input.slice(after_mid, close))
+        let label_lower = wb_core::ascii_lower(label)
+        if !label.contains("\n") && !target.contains("\n") && !label.contains("]") &&
+        (label_lower.starts_with("http://") || label_lower.starts_with("https://")) && label == target {
+          link_sb.write_string(target)
+          rest = close + 1
+          continue
+        }
+      }
+    }
+    link_sb.write_string("[")
+    rest = after_open
+  }
+  link_sb.write_string(input.slice(rest, n))
+  let no_dup_links = link_sb.to_string()
+
+  // Pass 2: on each line that has >= 2 runs of `**` (balanced bold wrappers), strip those runs.
+  let out_lines : Array[String] = []
+  let lsb = StringBuilder()
+  for line in pla_lines(no_dup_links) {
+    let ln = line.length()
+    let mut star_runs = 0
+    let mut i = 0
+    while i < ln {
+      if line[i] == 42 {
+        let start = i
+        while i < ln && line[i] == 42 {
+          i += 1
+        }
+        if i - start >= 2 {
+          star_runs += 1
+        }
+      } else {
+        i += 1
+      }
+    }
+    if star_runs < 2 {
+      out_lines.push(line)
+      continue
+    }
+    lsb.reset()
+    let mut j = 0
+    while j < ln {
+      if line[j] == 42 {
+        let start = j
+        while j < ln && line[j] == 42 {
+          j += 1
+        }
+        if j - start < 2 {
+          lsb.write_string(line.slice(start, j))
+        }
+      } else {
+        lsb.write_byte(line[j].to_byte())
+        j += 1
+      }
+    }
+    out_lines.push(lsb.to_string())
+  }
+  out_lines.join("\n")
+}
+
+/// Removes transport/system prefixes, media placeholders, XML/Feishu attachment tags,
+/// Markdown images, redundant Feishu rich-text bold/link wrappers, and bare attachment lines.
+pub fn clean_episode_reply_text(raw : String) -> String {
+  let no_md_img = strip_markdown_images(raw)
+  let no_xml = strip_xml_attachment_tags(no_md_img)
+  let no_sys = strip_system_bracket_tags(no_xml)
+  let no_md = strip_redundant_markdown(no_sys)
+  let out : Array[String] = []
+  for line in pla_lines(no_md) {
+    let trimmed = pla_trim(line)
+    if trimmed.length() == 0 || is_bare_attachment_filename(trimmed) {
+      continue
+    }
+    out.push(pla_split_whitespace(trimmed).join(" "))
+  }
+  out.join("\n")
+}
+
+pub fn is_management_contact(map : json::JsonValue) -> Bool {
+  if is_departed_object(map) {
+    return false
+  }
+  let depts : Array[String] = []
+  push_json_strings(pla_get(map, "department"), depts)
+  push_json_strings(pla_get(map, "dept"), depts)
+  for d in depts {
+    let lower = wb_core::ascii_lower(d)
+    if d.contains("总经办") || d.contains("管理层") || d.contains("高层") || lower.contains("executive") ||
+    lower.contains("board") {
+      return true
+    }
+  }
+  let roles : Array[String] = []
+  push_json_strings(pla_get(map, "role"), roles)
+  push_json_strings(pla_get(map, "title"), roles)
+  for r in roles {
+    if r.contains("管理层") || r.contains("老板") || r.contains("高管") {
+      return true
+    }
+  }
+  false
+}
+
+pub fn collect_contact_names(map : json::JsonValue) -> Array[String] {
+  let names : Array[String] = []
+  for key in ["name", "display_name"] {
+    if pla_as_str(pla_get(map, key)) is Some(s) {
+      let trimmed = pla_trim(s)
+      if pla_char_count(trimmed) >= 2 {
+        names.push(trimmed)
+      }
+    }
+  }
+  let aliases : Array[String] = []
+  push_json_strings(pla_get(map, "aliases"), aliases)
+  push_json_strings(pla_get(map, "alias"), aliases)
+  for a in aliases {
+    if pla_char_count(a) >= 2 && !names.contains(a) {
+      names.push(a)
+    }
+  }
+  names
+}
+
+pub fn matches_with_ascii_word_boundary(haystack : String, needle : String) -> Bool {
+  if needle.length() == 0 {
+    return false
+  }
+  let needle_starts_ascii = pla_is_ascii_alnum_byte(needle[0])
+  let needle_ends_ascii = pla_is_ascii_alnum_byte(needle[needle.length() - 1])
+  let mut pos = 0
+  while true {
+    let idx = pla_find_from(haystack, needle, pos)
+    if idx < 0 {
+      break
+    }
+    pos = idx + needle.length()
+    if needle_starts_ascii && idx > 0 && pla_is_ascii_alnum_byte(haystack[idx - 1]) {
+      continue
+    }
+    if needle_ends_ascii && pos < haystack.length() && pla_is_ascii_alnum_byte(haystack[pos]) {
+      continue
+    }
+    return true
+  }
+  false
+}
+
+pub fn starts_with_ascii_word_boundary(haystack : String, needle : String) -> Bool {
+  if !haystack.starts_with(needle) {
+    return false
+  }
+  let needle_ends_ascii = needle.length() > 0 && pla_is_ascii_alnum_byte(needle[needle.length() - 1])
+  if needle_ends_ascii {
+    let pos = needle.length()
+    if pos < haystack.length() && pla_is_ascii_alnum_byte(haystack[pos]) {
+      return false
+    }
+  }
+  true
+}
+
+pub fn item_attributes_to_management(entities : Option[json::JsonValue], item : wb_core::ItemRow) -> Bool {
+  let root = match entities {
+    Some(r) => r
+    None => return false
+  }
+  let contacts = match pla_get(root, "contacts") {
+    Some(json::JArr(c)) => c
+    _ => return false
+  }
+  let fields = [pla_trim(item.title), pla_trim(item.summary)]
+  for entry in contacts {
+    if !pla_is_object(entry) {
+      continue
+    }
+    if !is_management_contact(entry) {
+      continue
+    }
+    for name in collect_contact_names(entry) {
+      let patterns = [name + "指出", name + "要求", name + "询问", name + ":", name + "："]
+      for field in fields {
+        if field.length() == 0 {
+          continue
+        }
+        if starts_with_ascii_word_boundary(field, name) {
+          return true
+        }
+        for p in patterns {
+          if matches_with_ascii_word_boundary(field, p) {
+            return true
+          }
+        }
+      }
+    }
+  }
+  false
+}
+
+/// First non-empty trimmed string among `keys` (`filter_map(as_str).map(trim).find(!empty)`).
+fn pla_first_str(map : json::JsonValue, keys : Array[String]) -> String {
+  for k in keys {
+    if pla_as_str(pla_get(map, k)) is Some(s) {
+      let t = pla_trim(s)
+      if t.length() > 0 {
+        return t
+      }
+    }
+  }
+  ""
+}
+
+pub fn build_role_context_from_entities(entities : Option[json::JsonValue]) -> String {
+  let root = match entities {
+    Some(r) => r
+    None => return ""
+  }
+  if !pla_is_object(root) {
+    return ""
+  }
+  let lines : Array[String] = []
+  match pla_get(root, "contacts") {
+    Some(json::JArr(contacts)) => {
+      let meta_parts : Array[String] = []
+      for entry in contacts {
+        if lines.length() >= MAX_ROLE_CONTEXT_CONTACTS {
+          break
+        }
+        if !pla_is_object(entry) {
+          continue
+        }
+        let (priv_flag, _) = inspect_entity_object(entry, None)
+        if is_departed_object(entry) || priv_flag {
+          continue
+        }
+        let name = pla_first_str(entry, ["name", "display_name"])
+        if name.length() == 0 || contains_private_keyword(name) {
+          continue
+        }
+        let aliases : Array[String] = []
+        push_json_strings(pla_get(entry, "aliases"), aliases)
+        push_json_strings(pla_get(entry, "alias"), aliases)
+        let depts : Array[String] = []
+        push_json_strings(pla_get(entry, "department"), depts)
+        push_json_strings(pla_get(entry, "dept"), depts)
+        let roles : Array[String] = []
+        push_json_strings(pla_get(entry, "role"), roles)
+        push_json_strings(pla_get(entry, "title"), roles)
+        push_json_strings(pla_get(entry, "responsibility"), roles)
+        push_json_strings(pla_get(entry, "responsibilities"), roles)
+
+        let safe_name = truncate_chars(name, MAX_ROLE_FIELD_CHARS)
+        meta_parts.clear()
+        if aliases.length() > 0 {
+          meta_parts.push(truncate_chars(aliases.join("/"), MAX_ROLE_FIELD_CHARS))
+        }
+        if depts.length() > 0 {
+          meta_parts.push(truncate_chars(depts.join("/"), MAX_ROLE_FIELD_CHARS))
+        }
+        if roles.length() > 0 {
+          meta_parts.push(truncate_chars(roles.join("/"), MAX_ROLE_FIELD_CHARS))
+        }
+        let line = if meta_parts.length() == 0 {
+          "- " + safe_name
+        } else {
+          "- " + safe_name + "（" + meta_parts.join("；") + "）"
+        }
+        lines.push(wb_core::redact(line).text)
+      }
+    }
+    _ => ()
+  }
+
+  match pla_get(root, "excluded_work_scopes") {
+    Some(json::JArr(scopes)) => {
+      let mut scope_count = 0
+      for entry in scopes {
+        if scope_count >= MAX_ROLE_CONTEXT_EXCLUDED_SCOPES {
+          break
+        }
+        match entry {
+          json::JStr(s) => {
+            let trimmed = pla_trim(s)
+            if trimmed.length() > 0 && !contains_private_keyword(trimmed) {
+              let safe = truncate_chars(trimmed, MAX_ROLE_FIELD_CHARS)
+              lines.push(wb_core::redact("- 排除职责：" + safe).text)
+              scope_count += 1
+            }
+          }
+          json::JObj(_) => {
+            let (priv_flag, _) = inspect_entity_object(entry, None)
+            if priv_flag {
+              continue
+            }
+            let scope_name = pla_first_str(entry, ["scope", "name", "title", "area"])
+            if scope_name.length() == 0 || contains_private_keyword(scope_name) {
+              continue
+            }
+            let owner = pla_first_str(entry, ["owner", "responsible"])
+            let note = pla_first_str(entry, ["note", "description", "reason"])
+            let safe_scope = truncate_chars(scope_name, MAX_ROLE_FIELD_CHARS)
+            let meta : Array[String] = []
+            if owner.length() > 0 {
+              meta.push("负责人：" + truncate_chars(owner, MAX_ROLE_FIELD_CHARS))
+            }
+            if note.length() > 0 {
+              meta.push("说明：" + truncate_chars(note, MAX_ROLE_FIELD_CHARS))
+            }
+            let line = if meta.length() == 0 {
+              "- 排除职责：" + safe_scope
+            } else {
+              "- 排除职责：" + safe_scope + "（" + meta.join("；") + "）"
+            }
+            lines.push(wb_core::redact(line).text)
+            scope_count += 1
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+
+  truncate_chars(lines.join("\n"), MAX_ROLE_CONTEXT_TOTAL_CHARS)
+}
+
+pub fn push_topic_keyword(out : Array[String], seen_lower : Map[String, Bool], raw : String) -> Unit {
+  let trimmed = pla_trim(raw)
+  if pla_char_count(trimmed) < 2 || out.length() >= MAX_TOPIC_KEYWORDS {
+    return
+  }
+  let lower = wb_core::ascii_lower(trimmed)
+  if !seen_lower.contains(lower) {
+    seen_lower.set(lower, true)
+    out.push(trimmed)
+  }
+}
+
+fn pla_is_topic_delimiter(c : Int) -> Bool {
+  if pla_is_whitespace_cp(c) {
+    return true
+  }
+  // '/' '|' '-' '·' '—' '"' '\'' '“' '”' '‘' '’' ',' '，' '；' ';' '、' ':' '：' '(' ')' '（' '）'
+  // '[' ']' '【' '】' '。' '！' '？' '!' '?'
+  c == 47 || c == 124 || c == 45 || c == 183 || c == 8212 || c == 34 || c == 39 || c == 8220 ||
+  c == 8221 || c == 8216 || c == 8217 || c == 44 || c == 65292 || c == 65307 || c == 59 || c == 12289 ||
+  c == 58 || c == 65306 || c == 40 || c == 41 || c == 65288 || c == 65289 || c == 91 || c == 93 ||
+  c == 12304 || c == 12305 || c == 12290 || c == 65281 || c == 65311 || c == 33 || c == 63
+}
+
+fn pla_topic_tokens(raw : String) -> Array[String] {
+  let cps = pla_codepoints(raw)
+  let toks : Array[String] = []
+  let mut start = 0
+  for i in 0..cps.length() {
+    if pla_is_topic_delimiter(cps[i]) {
+      toks.push(pla_cps_to_string(cps, start, i))
+      start = i + 1
+    }
+  }
+  toks.push(pla_cps_to_string(cps, start, cps.length()))
+  toks
+}
+
+/// Topic keyword extraction (`item.entity` then `item.title`), capped at `MAX_TOPIC_KEYWORDS`.
+pub fn extract_topic_keywords(item : wb_core::ItemRow) -> Array[String] {
+  let out : Array[String] = []
+  let seen_lower : Map[String, Bool] = Map::new()
+  for raw in [item.entity, item.title] {
+    for tok in pla_topic_tokens(raw) {
+      let trimmed = pla_trim(tok)
+      if pla_char_count(trimmed) < 2 {
+        continue
+      }
+      if contains_cjk(trimmed) {
+        let mut split_buf = trimmed
+        for conn in TOPIC_CJK_SPLITTERS {
+          if split_buf.contains(conn) {
+            split_buf = split_buf.replace(conn, " ")
+          }
+        }
+        for chunk in pla_split_whitespace(split_buf) {
+          let cps = pla_codepoints(chunk)
+          let c_len = cps.length()
+          if c_len < 2 {
+            continue
+          }
+          push_topic_keyword(out, seen_lower, chunk)
+          if out.length() >= MAX_TOPIC_KEYWORDS {
+            return out
+          }
+          if c_len >= 4 {
+            let first_two = pla_cps_to_string(cps, 0, 2)
+            let next_two = pla_cps_to_string(cps, 2, 4)
+            push_topic_keyword(out, seen_lower, first_two)
+            push_topic_keyword(out, seen_lower, next_two)
+            if out.length() >= MAX_TOPIC_KEYWORDS {
+              return out
+            }
+          }
+        }
+      } else if !TOPIC_CJK_SPLITTERS.contains(trimmed) {
+        push_topic_keyword(out, seen_lower, trimmed)
+        if out.length() >= MAX_TOPIC_KEYWORDS {
+          return out
+        }
+      }
+    }
+  }
+  out
+}
+
+/// Classifies an `ItemRow` using real `chat_id`, parsed `source_ref` chat identity, and `owner`.
+/// Returns `None` when the item cannot be safely classified or matches a privacy exclusion.
+pub fn classify_item_audience_bucket(
+  config : wb_core::Config,
+  entities : Option[json::JsonValue],
+  item : wb_core::ItemRow,
+) -> Option[String] {
+  let effective_chat_id = if pla_trim(item.chat_id).length() == 0 {
+    chat_id_from_item_source_ref(item.channel, item.source_ref)
+  } else {
+    pla_trim(item.chat_id)
+  }
+  let mut chat_name = chat_name_from_source_ref(item.channel, effective_chat_id, item.source_ref)
+  if pla_trim(chat_name).length() == 0 || pla_trim(chat_name) == pla_trim(effective_chat_id) {
+    if resolve_chat_display_name(config, entities, item.channel, effective_chat_id) is Some(resolved) {
+      chat_name = resolved
+    }
+  }
+  let base_bucket = classify_audience_bucket(
+    config,
+    entities,
+    item.channel,
+    effective_chat_id,
+    chat_name,
+    pla_trim(item.owner),
+  )?
+  if base_bucket == "internal_team" && lookup_override_bucket(config, effective_chat_id, chat_name).is_none() &&
+  item_attributes_to_management(entities, item) {
+    return Some("management")
+  }
+  Some(base_bucket)
+}

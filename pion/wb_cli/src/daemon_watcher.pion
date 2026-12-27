@@ -1,0 +1,225 @@
+///| R26 macOS FSEvents voice inbox watcher loop with archive/hidden/temp exclusion,
+///| audio extension allowlist, WORKBENCH_TEST_VOICE_DEBOUNCE_MS debounce, and
+///| shared running_tasks + task_pipeline_voice.lock mutual exclusion.
+
+import "fs"
+import "thread"
+import "wb_core"
+import "wb_tasks"
+
+let DEFAULT_VOICE_DEBOUNCE_MS : Int64 = 1500L
+
+let VOICE_AUDIO_EXTENSIONS : ImmArray[String] = [
+  "m4a",
+  "mp3",
+  "wav",
+  "ogg",
+  "opus",
+  "flac",
+  "aac",
+].to_imm()
+
+fn voice_debounce_ms(w : World) -> Int64 {
+  match env_get(w, "WORKBENCH_TEST_VOICE_DEBOUNCE_MS") {
+    Some(raw) => match raw.trim().to_int64() {
+      Some(ms) => if ms < 20L { 20L } else if ms > 30000L { 30000L } else { ms }
+      None => DEFAULT_VOICE_DEBOUNCE_MS
+    }
+    None => DEFAULT_VOICE_DEBOUNCE_MS
+  }
+}
+
+fn path_extension_lower(name : String) -> String {
+  let n = name.length()
+  let mut i = n - 1
+  while i >= 0 {
+    if name[i] == 46 {
+      if i == 0 || i == n - 1 {
+        return ""
+      }
+      return wb_core::ascii_lower(name.slice(i + 1, n))
+    }
+    i -= 1
+  }
+  ""
+}
+
+fn strip_dir_prefix(path : String, dir : String) -> Option[String] {
+  let mut d = dir
+  while d.length() > 1 && d[d.length() - 1] == 47 {
+    d = d.slice(0, d.length() - 1)
+  }
+  if path == d {
+    return Some("")
+  }
+  if path.starts_with(d + "/") {
+    return Some(path.slice(d.length() + 1, path.length()))
+  }
+  None
+}
+
+pub fn is_eligible_voice_inbox_path(
+  path : String,
+  voice_dir : String,
+  voice_canon : String,
+  archive_dir : String,
+  archive_canon : String,
+) -> Bool {
+  if wb_core::cfg_path_starts_with(path, archive_dir) || wb_core::cfg_path_starts_with(path, archive_canon) {
+    return false
+  }
+  let rel_opt = match strip_dir_prefix(path, voice_canon) {
+    Some(r) => Some(r)
+    None => strip_dir_prefix(path, voice_dir)
+  }
+  match rel_opt {
+    Some(rel) => {
+      for seg in rel.split("/") {
+        if wb_core::ascii_lower(seg) == "archive" {
+          return false
+        }
+      }
+    }
+    None => ()
+  }
+  let name = wb_core::path_basename(path)
+  if name.length() == 0 || name.starts_with(".") || name.contains(".tmp") {
+    return false
+  }
+  let ext = path_extension_lower(name)
+  if ext.length() == 0 {
+    return false
+  }
+  for allowed in VOICE_AUDIO_EXTENSIONS {
+    if ext == allowed {
+      return true
+    }
+  }
+  false
+}
+
+fn voice_path_is_file(w : World, path : String) -> Bool {
+  match fs::stat(w, path) {
+    Ok(m) => match m.kind { fs::File => true; _ => false }
+    Err(_) => false
+  }
+}
+
+pub fn trigger_voice_pipeline_from_watcher(w : World, ctx : DaemonContext) -> Unit {
+  let tid = wb_tasks::PipelineVoice
+  let tid_key = wb_tasks::task_id_as_str(tid)
+
+  let prep : Option[(Int64, String, String, Int)] = ctx.state.with_lock(fn(st : DaemonState) -> Option[(Int64, String, String, Int)] {
+    let cfg = match daemon_decode_config(st.config_json) {
+      Ok(c) => c
+      Err(_) => return None
+    }
+    let task_live_enabled = match cfg.tasks.get(tid_key) {
+      Some(tc) => tc.enabled && !tc.dry_run
+      None => false
+    }
+    if st.paused || st.dry_run || !task_live_enabled {
+      return None
+    }
+    if st.running_tasks.contains(tid_key) {
+      ctx.voice_rescan_needed.store(1)
+      return None
+    }
+    ctx.voice_rescan_needed.store(0)
+    let run_id = st.next_run_id
+    st.next_run_id += 1L
+    st.running_tasks.set(tid_key, RunningTaskEntry::{ run_id: run_id, cancelled: false, child_pid: 0 })
+    let timeout_sec = match cfg.tasks.get(tid_key) {
+      Some(tc) => if tc.timeout_sec < 1 { 1 } else { tc.timeout_sec }
+      None => 180
+    }
+    Some((run_id, st.assistant_home, st.config_json, timeout_sec))
+  })
+
+  let (run_id, home, cfg_json, timeout_sec) = match prep {
+    Some(t) => t
+    None => return
+  }
+
+  match daemon_spawn_task_worker(w, ctx, tid, run_id, home, cfg_json, false, false, timeout_sec) {
+    Ok(_) => ()
+    Err(_) => {
+      ctx.state.with_lock(fn(st : DaemonState) -> Unit {
+        match st.running_tasks.get(tid_key) {
+          Some(entry) => if entry.run_id == run_id { st.running_tasks.remove(tid_key) }
+          None => ()
+        }
+      })
+    }
+  }
+}
+
+pub fn start_voice_watcher_thread(
+  w : World,
+  ctx : DaemonContext,
+  voice_dir : String,
+  archive_dir : String,
+) -> Option[thread::Thread] {
+  match thread::start(fn() -> Unit {
+    let watcher = match wb_core::fsevents_start(voice_dir, 0.05) {
+      Ok(fw) => fw
+      Err(err) => {
+        io_eprintln(w, "warn: failed to start FSEvents watcher on voice_inbox: " + wb_core::redact(wb_core::core_error_message(err)).text)
+        return
+      }
+    }
+    let voice_canon = match fs::canonicalize(w, voice_dir) {
+      Ok(p) => p
+      Err(_) => voice_dir
+    }
+    let archive_canon = match fs::canonicalize(w, archive_dir) {
+      Ok(p) => p
+      Err(_) => archive_dir
+    }
+    let debounce = voice_debounce_ms(w)
+    let mut pending_deadline = 0L
+
+    while ctx.shutdown_flag.load() == 0 {
+      let poll_ms = if pending_deadline > 0L {
+        let rem = (pending_deadline - clock_now_ms(w)).to_int()
+        if rem <= 0 {
+          pending_deadline = 0L
+          trigger_voice_pipeline_from_watcher(w, ctx)
+          continue
+        }
+        if rem > 100 { 100 } else { rem }
+      } else {
+        100
+      }
+
+      match wb_core::fsevents_poll_path(watcher, poll_ms) {
+        Ok(Some(path)) => {
+          if is_eligible_voice_inbox_path(path, voice_dir, voice_canon, archive_dir, archive_canon) &&
+            voice_path_is_file(w, path) {
+            let now_ms = clock_now_ms(w)
+            ctx.state.with_lock(fn(st : DaemonState) -> Unit {
+              bounded_ttl_cache_insert_if_fresh(st.voice_cache, path, now_ms)
+            })
+            pending_deadline = now_ms + debounce
+          }
+        }
+        Ok(None) => {
+          if pending_deadline > 0L && clock_now_ms(w) >= pending_deadline {
+            pending_deadline = 0L
+            trigger_voice_pipeline_from_watcher(w, ctx)
+          }
+        }
+        Err(_) => {
+          if ctx.shutdown_flag.load() != 0 {
+            break
+          }
+          sleep_ms(w, 100)
+        }
+      }
+    }
+    wb_core::fsevents_stop(watcher)
+  }) {
+    Ok(th) => Some(th)
+    Err(_) => None
+  }
+}

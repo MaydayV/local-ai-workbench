@@ -1,0 +1,1798 @@
+///| Feishu event parsing, KeyedSerialExecutor, card callback routing (P0Item,
+///| ReplyDraft, PersonaRuleConfirm, VoiceConfirm, InvoiceBatch, InvoiceClassify),
+///| DM receipt/card-reply capture, dirty-chat marking, and approval status events
+///| matching cli/src/daemon.rs.
+
+import "fs"
+import "json"
+import "thread"
+import "wb_core"
+import "wb_tasks"
+
+let FEISHU_DIRTY_CHATS_KV : String = "feishu_dirty_chats"
+let FEISHU_LAST_FULL_SWEEP_KV : String = "feishu_last_full_sweep_at"
+let FEISHU_DIRTY_CHATS_CAP : Int = 200
+let MAX_EVENT_WORKERS : Int = 64
+let EVENT_WORKER_QUEUE_CAP : Int = 32
+
+pub struct EventJob {
+  pub kind : EventSubscriberKind
+  pub generation : Int64
+  pub dirty_chat_only : Bool
+  pub dirty_chat_id : String
+  pub line : String
+  pub dedup_key : String
+  pub home : String
+  pub cfg_json : String
+  pub route : Option[ParsedCardRoute]
+  pub im_sender_id : String
+  pub im_msg_id : String
+  pub im_text : String
+  pub im_reply_to : Option[String]
+  pub approval_instance_code : String
+  pub approval_status : String
+  pub approval_needs_verify : Bool
+}
+
+/// Serializes event handling per logical key (FIFO) while running distinct keys
+/// concurrently up to `MAX_EVENT_WORKERS`.
+pub struct KeyedSerialExecutor {
+  pub workers : Mutex[Map[String, Channel[EventJob]]]
+  pub active_workers : AtomicInt
+}
+
+pub fn keyed_serial_executor_new() -> KeyedSerialExecutor {
+  KeyedSerialExecutor::{
+    workers: Mutex::new(Map::new()),
+    active_workers: AtomicInt::new(0),
+  }
+}
+
+enum EnqueueStatus {
+  EnqueuedExisting
+  Dropped
+  Spawned(Channel[EventJob])
+}
+
+pub fn keyed_serial_executor_enqueue(
+  w : World,
+  exec : KeyedSerialExecutor,
+  ctx : DaemonContext,
+  target_key : String,
+  job : EventJob,
+) -> Bool {
+  let status : EnqueueStatus = exec.workers.with_lock(fn(map : Map[String, Channel[EventJob]]) -> EnqueueStatus {
+    match map.get(target_key) {
+      Some(ch) => {
+        // Channel::try_send: Ok(true) = enqueued, Ok(false) = closed, Err(()) = open & full
+        match ch.try_send(job) {
+          Ok(true) => return EnqueueStatus::EnqueuedExisting
+          Err(_) => {
+            io_eprintln(w, "warn: dropping event: per-target queue full (" + target_key + ")")
+            return EnqueueStatus::Dropped
+          }
+          Ok(false) => {
+            map.remove(target_key)
+          }
+        }
+      }
+      None => ()
+    }
+    if map.length() >= MAX_EVENT_WORKERS {
+      io_eprintln(w, "warn: dropping event: max concurrent event workers reached (" + target_key + ")")
+      return EnqueueStatus::Dropped
+    }
+    let ch : Channel[EventJob] = Channel::new(EVENT_WORKER_QUEUE_CAP)
+    match ch.try_send(job) {
+      Ok(true) => {
+        map.set(target_key, ch)
+        exec.active_workers.fetch_add(1)
+        EnqueueStatus::Spawned(ch)
+      }
+      _ => EnqueueStatus::Dropped
+    }
+  })
+
+  match status {
+    EnqueueStatus::EnqueuedExisting => true
+    EnqueueStatus::Dropped => false
+    EnqueueStatus::Spawned(ch) => {
+      match thread::start(fn() -> Unit {
+        while true {
+          // Channel::try_recv: Ok(Some(j)) = item, Ok(None) = closed, Err(()) = open & empty
+          match ch.try_recv() {
+            Ok(Some(j)) => run_enqueued_event_job(w, ctx, j)
+            Err(_) => {
+              let next_job : Option[EventJob] = exec.workers.with_lock(fn(map : Map[String, Channel[EventJob]]) -> Option[EventJob] {
+                match ch.try_recv() {
+                  Ok(Some(j2)) => Some(j2)
+                  _ => {
+                    map.remove(target_key)
+                    ch.close()
+                    None
+                  }
+                }
+              })
+              match next_job {
+                Some(j2) => run_enqueued_event_job(w, ctx, j2)
+                None => break
+              }
+            }
+            Ok(None) => break
+          }
+        }
+        exec.active_workers.fetch_add(-1)
+      }) {
+        Ok(th) => {
+          th.detach()
+          true
+        }
+        Err(_) => {
+          exec.workers.with_lock(fn(map : Map[String, Channel[EventJob]]) -> Unit {
+            map.remove(target_key)
+          })
+          ch.close()
+          exec.active_workers.fetch_add(-1)
+          false
+        }
+      }
+    }
+  }
+}
+
+/// Waits for all in-flight event executor workers to drain within `timeout_ms` (A-F8).
+/// Returns `true` iff drained completely; callers MUST NOT clear dedup cache or claim mode switch success on `false`.
+pub fn keyed_serial_executor_drain(w : World, exec : KeyedSerialExecutor, timeout_ms : Int64) -> Bool {
+  let deadline = clock_now_ms(w) + timeout_ms
+  while clock_now_ms(w) < deadline {
+    if exec.active_workers.load() <= 0 {
+      return true
+    }
+    sleep_ms(w, 20)
+  }
+  exec.active_workers.load() <= 0
+}
+
+pub fn record_feishu_dirty_chat(w : World, home : String, chat_id : String) -> Result[Bool, wb_core::CoreError] {
+  let cid = chat_id.trim()
+  if cid.length() == 0 {
+    return Ok(false)
+  }
+  let store = daemon_open_store_for_home(w, home)?
+  let flags = wb_core::SQLITE_OPEN_READWRITE | wb_core::SQLITE_OPEN_FULLMUTEX | 16777216
+  let db = wb_core::sqlite_open_flags(store.db_path, flags)?
+  let res : Result[Bool, wb_core::CoreError] = match wb_core::sqlite_busy_timeout(db, 5000) {
+    Err(e) => Err(e)
+    Ok(_) => match wb_core::sqlite_exec(db, "BEGIN IMMEDIATE") {
+      Err(e) => Err(e)
+      Ok(_) => {
+        let mut raw_opt : Option[String] = None
+        let sel_r : Result[Unit, wb_core::CoreError] = match wb_core::sqlite_prepare(db, "SELECT v FROM runtime_kv WHERE k = ?1") {
+          Err(e) => Err(e)
+          Ok(st) => {
+            let r = match wb_core::stmt_bind_text(st, 1, FEISHU_DIRTY_CHATS_KV) {
+              Err(e) => Err(e)
+              Ok(_) => match wb_core::stmt_step(st) {
+                Err(e) => Err(e)
+                Ok(true) => { raw_opt = Some(wb_core::stmt_col_text(st, 0)); Ok(()) }
+                Ok(false) => Ok(())
+              }
+            }
+            wb_core::stmt_finalize(st)
+            r
+          }
+        }
+        let op_r : Result[Bool, wb_core::CoreError] = match sel_r {
+          Err(e) => Err(e)
+          Ok(_) => {
+            let map : Map[String, Int64] = Map::new()
+            match raw_opt {
+              Some(s) => match json::parse(s) {
+                Ok(json::JObj(entries)) => {
+                  for e in entries {
+                    match e.value {
+                      json::JInt(g) => if e.key.trim().length() > 0 { map.set(e.key.trim(), g) }
+                      _ => ()
+                    }
+                  }
+                }
+                Ok(json::JArr(items)) => {
+                  for it in items {
+                    match it {
+                      json::JStr(k) => if k.trim().length() > 0 { map.set(k.trim(), 0L) }
+                      _ => ()
+                    }
+                  }
+                }
+                _ => ()
+              }
+              None => ()
+            }
+            let mut max_gen = 0L
+            for k in map.keys() {
+              match map.get(k) {
+                Some(g) => if g > max_gen { max_gen = g }
+                None => ()
+              }
+            }
+            map.set(cid, max_gen + 1L)
+            let mut evicted = false
+            while map.length() > FEISHU_DIRTY_CHATS_CAP {
+              let mut oldest_k = ""
+              let mut oldest_g = 9223372036854775807L
+              for k in map.keys() {
+                match map.get(k) {
+                  Some(g) => {
+                    if oldest_k.length() == 0 || g < oldest_g || (g == oldest_g && k < oldest_k) {
+                      oldest_k = k
+                      oldest_g = g
+                    }
+                  }
+                  None => ()
+                }
+              }
+              if oldest_k.length() == 0 {
+                break
+              }
+              map.remove(oldest_k)
+              evicted = true
+            }
+            let fields : Array[json::JsonField] = []
+            for k in map.keys() {
+              match map.get(k) {
+                Some(g) => fields.push(json::field(k, json::JInt(g)))
+                None => ()
+              }
+            }
+            let encoded = json::stringify(json::JObj(fields))
+            let now_rfc = wb_core::now_rfc3339_local(w)
+            let up_r : Result[Unit, wb_core::CoreError] = match wb_core::sqlite_prepare(
+              db,
+              "INSERT INTO runtime_kv (k, v, updated_at) VALUES (?1, ?2, ?3) " +
+              "ON CONFLICT(k) DO UPDATE SET v = excluded.v, updated_at = excluded.updated_at",
+            ) {
+              Err(e) => Err(e)
+              Ok(st) => {
+                let r = match wb_core::stmt_bind_text(st, 1, FEISHU_DIRTY_CHATS_KV) {
+                  Err(e) => Err(e)
+                  Ok(_) => match wb_core::stmt_bind_text(st, 2, encoded) {
+                    Err(e) => Err(e)
+                    Ok(_) => match wb_core::stmt_bind_text(st, 3, now_rfc) {
+                      Err(e) => Err(e)
+                      Ok(_) => match wb_core::stmt_step(st) {
+                        Err(e) => Err(e)
+                        Ok(_) => Ok(())
+                      }
+                    }
+                  }
+                }
+                wb_core::stmt_finalize(st)
+                r
+              }
+            }
+            match up_r {
+              Err(e) => Err(e)
+              Ok(_) => {
+                if evicted {
+                  match wb_core::sqlite_prepare(db, "DELETE FROM runtime_kv WHERE k = ?1") {
+                    Err(e) => Err(e)
+                    Ok(st2) => {
+                      let r2 = match wb_core::stmt_bind_text(st2, 1, FEISHU_LAST_FULL_SWEEP_KV) {
+                        Err(e) => Err(e)
+                        Ok(_) => match wb_core::stmt_step(st2) {
+                          Err(e) => Err(e)
+                          Ok(_) => Ok(true)
+                        }
+                      }
+                      wb_core::stmt_finalize(st2)
+                      r2
+                    }
+                  }
+                } else {
+                  Ok(true)
+                }
+              }
+            }
+          }
+        }
+        match op_r {
+          Ok(v) => match wb_core::sqlite_exec(db, "COMMIT") {
+            Ok(_) => Ok(v)
+            Err(e) => Err(e)
+          }
+          Err(e) => {
+            let _ = wb_core::sqlite_exec(db, "ROLLBACK")
+            Err(e)
+          }
+        }
+      }
+    }
+  }
+  let _ = wb_core::sqlite_close(db)
+  res
+}
+
+fn non_empty_trimmed(s : String) -> Option[String] {
+  let t = s.trim()
+  if t.length() == 0 { None } else { Some(t) }
+}
+
+fn ev_str(v : json::JsonValue, key : String) -> String {
+  match json::obj_get(v, key) {
+    Some(json::JStr(s)) => s
+    Some(json::JInt(n)) => n.to_string()
+    _ => ""
+  }
+}
+
+fn parse_json_object_or_string(v : Option[json::JsonValue]) -> Option[json::JsonValue] {
+  match v {
+    Some(json::JObj(fs)) => Some(json::JObj(fs))
+    Some(json::JStr(s)) => {
+      let t = s.trim()
+      if t.length() == 0 {
+        return None
+      }
+      match json::parse(t) {
+        Ok(json::JObj(fs)) => Some(json::JObj(fs))
+        _ => None
+      }
+    }
+    _ => None
+  }
+}
+
+fn obj_opt_str(obj : json::JsonValue, key : String) -> Option[String] {
+  match json::obj_get(obj, key) {
+    Some(json::JStr(s)) => non_empty_trimmed(s)
+    Some(json::JInt(n)) => Some(n.to_string())
+    _ => None
+  }
+}
+
+fn obj_opt_i64(obj : json::JsonValue, key : String) -> Option[Int64] {
+  match json::obj_get(obj, key) {
+    Some(json::JInt(n)) => Some(n)
+    Some(json::JStr(s)) => s.trim().to_int64()
+    _ => None
+  }
+}
+
+fn obj_opt_bool(obj : json::JsonValue, key : String) -> Bool {
+  match json::obj_get(obj, key) {
+    Some(json::JBool(b)) => b
+    Some(json::JStr(s)) => {
+      let low = wb_core::ascii_lower(s.trim())
+      low == "true" || low == "1" || low == "yes"
+    }
+    Some(json::JInt(n)) => n != 0L
+    _ => false
+  }
+}
+
+pub enum ParsedCardRoute {
+  P0Item(String, String, Int64, String, String, String, String)
+  ReplyDraft(String, String, Int64, String, String, String, String, String, String)
+  PersonaRuleConfirm(String, String, Int64, String, String, String, String)
+  VoiceConfirm(String, String, String, String, String)
+  InvoiceBatch(wb_tasks::CardCallbackPayload)
+  InvoiceClassify(wb_tasks::CardCallbackPayload)
+}
+
+pub fn is_draft_invoice_action(action : String) -> Bool {
+  match action.trim() {
+    "set_field"
+    | "set_expense_type"
+    | "set_expense_content"
+    | "set_payment_method"
+    | "set_offset_subkind"
+    | "set_manual_amount"
+    | "set_item_content"
+    | "confirm_buyer_mismatch"
+    | "confirm_manual_amount" => true
+    _ => false
+  }
+}
+
+pub fn card_is_interactive(card : json::JsonValue) -> Bool {
+  match card {
+    json::JObj(fields) => {
+      match json::obj_get(card, "tag") {
+        Some(json::JStr(tag)) => {
+          if tag == "button" || tag == "select_static" || tag == "input" || tag == "form" {
+            return true
+          }
+        }
+        _ => ()
+      }
+      for f in fields {
+        if card_is_interactive(f.value) {
+          return true
+        }
+      }
+      false
+    }
+    json::JArr(items) => {
+      for it in items {
+        if card_is_interactive(it) {
+          return true
+        }
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+pub fn parse_card_action_route(ev : json::JsonValue) -> Option[ParsedCardRoute] {
+  let av = match parse_json_object_or_string(json::obj_get(ev, "action_value")) {
+    Some(o) => o
+    None => return None
+  }
+  let form_map = parse_json_object_or_string(json::obj_get(ev, "form_value"))
+  let kind = match obj_opt_str(av, "kind") {
+    Some(s) => s
+    None => obj_opt_str(av, "card_kind").unwrap_or("")
+  }
+  let action = obj_opt_str(av, "action").unwrap_or("")
+  if kind.length() == 0 && action.length() == 0 {
+    return None
+  }
+
+  let operator_id = ev_str(ev, "operator_id").trim()
+  let message_id = ev_str(ev, "message_id").trim()
+  let token = ev_str(ev, "token").trim()
+  let event_id = ev_str(ev, "event_id").trim()
+  let action_name = ev_str(ev, "action_name").trim()
+  let option_val = ev_str(ev, "option").trim()
+  let input_val = ev_str(ev, "input_value").trim()
+
+  if kind == "p0_item" || action == "p0_item_done" || action == "p0_item_snooze_2h" || action == "p0_item_dismiss" {
+    return Some(ParsedCardRoute::P0Item(
+      operator_id,
+      action,
+      obj_opt_i64(av, "item_id").unwrap_or(0L),
+      obj_opt_str(av, "dedup_key").unwrap_or(""),
+      obj_opt_str(av, "callback_token").unwrap_or(""),
+      token,
+      message_id,
+    ))
+  }
+
+  if kind == "reply_draft" || action == "draft_adopt" || action == "draft_delegate" || action == "draft_ignore" {
+    return Some(ParsedCardRoute::ReplyDraft(
+      operator_id,
+      action,
+      obj_opt_i64(av, "item_id").unwrap_or(0L),
+      obj_opt_str(av, "dedup_key").unwrap_or(""),
+      obj_opt_str(av, "callback_token").unwrap_or(""),
+      token,
+      message_id,
+      obj_opt_str(av, "audience_bucket").unwrap_or(""),
+      obj_opt_str(av, "ai_draft").unwrap_or(""),
+    ))
+  }
+
+  if kind == "persona_rule_confirm" || action == "rule_confirm" || action == "rule_reject" {
+    return Some(ParsedCardRoute::PersonaRuleConfirm(
+      operator_id,
+      action,
+      obj_opt_i64(av, "rule_id").unwrap_or(0L),
+      obj_opt_str(av, "dedup_key").unwrap_or(""),
+      obj_opt_str(av, "callback_token").unwrap_or(""),
+      token,
+      message_id,
+    ))
+  }
+
+  let voice_job_id = obj_opt_str(av, "voice_job_id").unwrap_or("")
+  if kind == "voice_confirm" || action.starts_with("voice_") {
+    return Some(ParsedCardRoute::VoiceConfirm(
+      operator_id,
+      voice_job_id,
+      action,
+      token,
+      message_id,
+    ))
+  }
+
+  let batch_id = obj_opt_str(av, "batch_id").unwrap_or("")
+  let job_id = obj_opt_i64(av, "job_id").unwrap_or(0L)
+  let is_batch = kind == "invoice_batch" ||
+    action == "confirm_submit_batch" ||
+    action == "confirm_batch_submit" ||
+    action == "cancel_batch" ||
+    action == "cancel_batch_submit"
+  if is_batch {
+    let payload = wb_tasks::CardCallbackPayload::{
+      ..wb_tasks::card_callback_payload_default(),
+      operator_open_id: operator_id,
+      action: action,
+      job_id: 0L,
+      batch_id: batch_id,
+      callback_token: token,
+      open_message_id: message_id,
+      event_id: event_id,
+    }
+    return Some(ParsedCardRoute::InvoiceBatch(payload))
+  }
+
+  if kind == "invoice_classify" || job_id > 0L {
+    let field = match obj_opt_str(av, "field") {
+      Some(s) => Some(s)
+      None => non_empty_trimmed(action_name)
+    }
+    let mut expense_type = obj_opt_str(av, "expense_type")
+    let mut expense_content = obj_opt_str(av, "expense_content")
+    let mut payment_method = obj_opt_str(av, "payment_method")
+    let mut offset_subkind = match obj_opt_str(av, "offset_subkind") {
+      Some(s) => Some(s)
+      None => obj_opt_str(av, "offset_folder")
+    }
+    let mut item_content = obj_opt_str(av, "item_content")
+    let mut field_value = obj_opt_str(av, "field_value")
+
+    let selected_val : Option[String] = if option_val.length() > 0 {
+      Some(option_val)
+    } else if input_val.length() > 0 {
+      Some(input_val)
+    } else {
+      let from_form = match (field, form_map) {
+        (Some(fnm), Some(fm)) => obj_opt_str(fm, fnm)
+        _ => None
+      }
+      match from_form {
+        Some(v) => Some(v)
+        None => match field_value {
+          Some(v) => Some(v)
+          None => obj_opt_str(av, "value")
+        }
+      }
+    }
+
+    match form_map {
+      Some(fm) => {
+        if expense_type.is_none() { expense_type = obj_opt_str(fm, "expense_type") }
+        if expense_content.is_none() { expense_content = obj_opt_str(fm, "expense_content") }
+        if payment_method.is_none() { payment_method = obj_opt_str(fm, "payment_method") }
+        if offset_subkind.is_none() {
+          offset_subkind = match obj_opt_str(fm, "offset_subkind") {
+            Some(s) => Some(s)
+            None => obj_opt_str(fm, "offset_folder")
+          }
+        }
+        if item_content.is_none() { item_content = obj_opt_str(fm, "item_content") }
+      }
+      None => ()
+    }
+
+    let mut out_field = field
+    if action == "set_field" {
+      match (field, selected_val) {
+        (Some(fname), Some(fval)) => {
+          match fname {
+            "expense_type" => expense_type = Some(fval)
+            "expense_content" => expense_content = Some(fval)
+            "payment_method" => payment_method = Some(fval)
+            "offset_folder" | "offset_subkind" => offset_subkind = Some(fval)
+            "item_content" => item_content = Some(fval)
+            _ => ()
+          }
+          out_field = Some(fname)
+          field_value = Some(fval)
+        }
+        _ => ()
+      }
+    } else if field_value.is_none() && selected_val.is_some() {
+      field_value = selected_val
+    }
+
+    let payload = wb_tasks::CardCallbackPayload::{
+      operator_open_id: operator_id,
+      action: action,
+      job_id: job_id,
+      batch_id: batch_id,
+      callback_token: token,
+      open_message_id: message_id,
+      reimburse_mode: obj_opt_str(av, "reimburse_mode"),
+      expense_type: expense_type,
+      expense_content: expense_content,
+      payment_method: payment_method,
+      offset_subkind: offset_subkind,
+      manual_amount_cents: obj_opt_i64(av, "manual_amount_cents"),
+      item_content: item_content,
+      confirm_buyer_mismatch: obj_opt_bool(av, "confirm_buyer_mismatch"),
+      event_id: event_id,
+      field: out_field,
+      field_value: field_value,
+    }
+    return Some(ParsedCardRoute::InvoiceClassify(payload))
+  }
+
+  None
+}
+
+pub fn extract_im_message_text(content : Option[json::JsonValue]) -> Option[String] {
+  match content {
+    Some(json::JStr(s)) => {
+      let trimmed = s.trim()
+      if trimmed.length() == 0 {
+        return None
+      }
+      if trimmed.starts_with("{") {
+        match json::parse(trimmed) {
+          Ok(obj) => match json::obj_get(obj, "text") {
+            Some(json::JStr(txt)) => return non_empty_trimmed(txt)
+            _ => ()
+          }
+          Err(_) => ()
+        }
+      }
+      Some(trimmed)
+    }
+    Some(obj) => match json::obj_get(obj, "text") {
+      Some(json::JStr(txt)) => non_empty_trimmed(txt)
+      _ => None
+    }
+    None => None
+  }
+}
+
+pub fn build_status_card_2_0(template : String, title : String, markdown_body : String) -> json::JsonValue {
+  json::JObj([
+    json::field("schema", json::JStr("2.0")),
+    json::field("config", json::JObj([json::field("update_multi", json::JBool(true))])),
+    json::field(
+      "header",
+      json::JObj([
+        json::field("template", json::JStr(template)),
+        json::field(
+          "title",
+          json::JObj([
+            json::field("tag", json::JStr("plain_text")),
+            json::field("content", json::JStr(title)),
+          ]),
+        ),
+      ]),
+    ),
+    json::field(
+      "body",
+      json::JObj([
+        json::field(
+          "elements",
+          json::JArr([
+            json::JObj([
+              json::field("tag", json::JStr("markdown")),
+              json::field("content", json::JStr(markdown_body)),
+            ]),
+          ]),
+        ),
+      ]),
+    ),
+  ])
+}
+
+fn send_ack_card(
+  w : World,
+  cfg : wb_core::Config,
+  token : String,
+  open_message_id : String,
+  patch_via_open_message_id : Bool,
+  card_json : json::JsonValue,
+) -> Unit {
+  let settings = wb_core::notify_settings_from_config(cfg)
+  let tok = token.trim()
+  let msg_id = open_message_id.trim()
+  if !patch_via_open_message_id && tok.length() > 0 {
+    match wb_core::update_card_via_token(w, settings, tok, card_json) {
+      Ok(_) => ()
+      Err(_) => {
+        if msg_id.length() > 0 {
+          let _ = wb_core::patch_feishu_card(w, settings, msg_id, card_json)
+        }
+      }
+    }
+  } else if msg_id.length() > 0 {
+    let _ = wb_core::patch_feishu_card(w, settings, msg_id, card_json)
+  }
+}
+
+fn send_final_card(
+  w : World,
+  cfg : wb_core::Config,
+  token : String,
+  open_message_id : String,
+  card_json : json::JsonValue,
+) -> Unit {
+  let settings = wb_core::notify_settings_from_config(cfg)
+  let msg_id = open_message_id.trim()
+  let tok = token.trim()
+  if msg_id.length() > 0 {
+    match wb_core::patch_feishu_card(w, settings, msg_id, card_json) {
+      Ok(_) => ()
+      Err(_) => {
+        if tok.length() > 0 {
+          let _ = wb_core::update_card_via_token(w, settings, tok, card_json)
+        }
+      }
+    }
+  } else if tok.length() > 0 {
+    let _ = wb_core::update_card_via_token(w, settings, tok, card_json)
+  }
+}
+
+pub fn validate_pending_voice_job_ready(
+  w : World,
+  assistant_home : String,
+  voice_job_id : String,
+  open_message_id : String,
+) -> Bool {
+  let incoming_msg = open_message_id.trim()
+  if incoming_msg.length() == 0 || !wb_tasks::is_safe_voice_job_id(voice_job_id) {
+    return false
+  }
+  let pending_dir = wb_core::path_join(assistant_home, "voice_pending")
+  let job_path = wb_core::path_join(pending_dir, voice_job_id + ".json")
+  let pending_canon = match fs::canonicalize(w, pending_dir) {
+    Ok(p) => p
+    Err(_) => return false
+  }
+  let job_canon = match fs::canonicalize(w, job_path) {
+    Ok(p) => p
+    Err(_) => return false
+  }
+  if !wb_core::cfg_path_starts_with(job_canon, pending_canon) {
+    return false
+  }
+  let raw = match fs::read_to_string(w, job_canon) {
+    Ok(s) => s
+    Err(_) => return false
+  }
+  let job = match json::parse(raw) {
+    Ok(v) => match wb_tasks::pending_voice_job_from_json(v) {
+      Ok(j) => j
+      Err(_) => return false
+    }
+    Err(_) => return false
+  }
+  if job.voice_job_id != voice_job_id || job.status != "pending_confirm" {
+    return false
+  }
+  let expected_msg = job.card_message_id.trim()
+  if expected_msg.length() > 0 {
+    return incoming_msg == expected_msg
+  }
+  let db_path = wb_core::path_join(assistant_home, "assistant.db")
+  if !fs_exists(w, db_path) {
+    return false
+  }
+  let store = match daemon_open_store_for_home(w, assistant_home) {
+    Ok(s) => s
+    Err(_) => return false
+  }
+  let hydrated_msg = match wb_tasks::lookup_sent_voice_card_message_id(store, voice_job_id) {
+    Ok(Some(m)) => m
+    _ => return false
+  }
+  let dedup_key = "voice-confirm-" + voice_job_id
+  let _ = wb_tasks::bind_deferred_voice_card_message_id(w, assistant_home, dedup_key, hydrated_msg)
+  incoming_msg == hydrated_msg
+}
+
+pub fn parse_card_item_id_from_dedup_key(dedup_key : String) -> Option[Int64] {
+  let rest = if dedup_key.starts_with("reply-draft-item-") {
+    dedup_key.slice(17, dedup_key.length())
+  } else if dedup_key.starts_with("p0-item-") {
+    dedup_key.slice(8, dedup_key.length())
+  } else if dedup_key.starts_with("p0-snooze-") {
+    dedup_key.slice(10, dedup_key.length())
+  } else {
+    return None
+  }
+  let parts = rest.split("-")
+  if parts.length() == 0 {
+    return None
+  }
+  match parts[0].to_int64() {
+    Some(id) => if id > 0L { Some(id) } else { None }
+    None => None
+  }
+}
+
+pub struct CapturedDmCardReply {
+  pub item_id : Int64
+  pub is_reply_draft : Bool
+  pub audience_bucket : String
+  pub edit_distance_ratio : Double
+}
+
+pub fn capture_dm_card_reply(
+  w : World,
+  task_ctx : wb_tasks::TaskContext,
+  store : wb_core::Store,
+  msg_id : String,
+  parent_message_id : String,
+  reply_text : String,
+  now_rfc : String,
+) -> Result[Option[CapturedDmCardReply], wb_core::CoreError] {
+  let reply_clean = wb_core::redact(reply_text.trim()).text
+  if reply_clean.trim().length() == 0 {
+    return Ok(None)
+  }
+  let notif = match wb_core::find_notification_by_open_message_id(store, parent_message_id)? {
+    Some(n) => n
+    None => return Ok(None)
+  }
+  let is_reply_draft = notif.dedup_key.starts_with("reply-draft-item-")
+  let is_p0 = notif.dedup_key.starts_with("p0-item-") || notif.dedup_key.starts_with("p0-snooze-")
+  if !is_reply_draft && !is_p0 {
+    return Ok(None)
+  }
+  let item_id = match parse_card_item_id_from_dedup_key(notif.dedup_key) {
+    Some(id) => id
+    None => return Ok(None)
+  }
+  let item = match wb_core::get_item_by_id(store, item_id)? {
+    Some(it) => it
+    None => return Ok(None)
+  }
+  let entities = wb_tasks::load_entities_json(w, task_ctx.assistant_home)
+  let audience_bucket = match wb_tasks::classify_item_audience_bucket(task_ctx.config, entities, item) {
+    Some(b) => b
+    None => return Ok(None)
+  }
+  let ai_draft = if is_reply_draft { notif.body_summary } else { "" }
+  let edit_distance_ratio = if is_reply_draft {
+    wb_tasks::normalized_edit_distance(ai_draft, reply_clean)
+  } else {
+    0.0
+  }
+  let ep = wb_core::NewBehaviorEpisode::{
+    item_id: Some(item.id),
+    channel: item.channel,
+    chat_id: item.chat_id,
+    audience_bucket: audience_bucket,
+    topic_bucket: item.kind,
+    context_summary: item.title + " " + item.summary,
+    ai_draft: ai_draft,
+    user_action: "reply",
+    user_reply: reply_clean,
+    delegate_to: "",
+    outcome: "resolved",
+    edit_distance_ratio: edit_distance_ratio,
+    provenance: "user_direct",
+    source_ref: item.source_ref,
+    dedup_key: "dm-reply:" + msg_id,
+    created_at: now_rfc,
+    updated_at: now_rfc,
+  }
+  let _ = wb_core::insert_behavior_episode(store, ep)?
+  let existing_note = item.resolution_note.trim()
+  if !existing_note.contains(reply_clean.trim()) {
+    let merged = if existing_note.length() == 0 {
+      reply_clean
+    } else {
+      existing_note + "\n" + reply_clean
+    }
+    let _ = wb_core::update_item_status_and_note(store, item.id, None, Some(merged), None, now_rfc)?
+  }
+  Ok(Some(CapturedDmCardReply::{
+    item_id: item.id,
+    is_reply_draft: is_reply_draft,
+    audience_bucket: audience_bucket,
+    edit_distance_ratio: edit_distance_ratio,
+  }))
+}
+
+fn format_snooze_hm(nt : wb_core::NotifyTime) -> String {
+  let (_, _, _, h, m, _) = wb_core::notify_time_civil(nt)
+  let hs = if h < 10 { "0" + h.to_string() } else { h.to_string() }
+  let ms = if m < 10 { "0" + m.to_string() } else { m.to_string() }
+  hs + ":" + ms
+}
+
+pub fn execute_card_route(
+  w : World,
+  home : String,
+  cfg : wb_core::Config,
+  route : ParsedCardRoute,
+) -> Unit {
+  match route {
+    ParsedCardRoute::P0Item(operator_id, action, item_id, dedup_key, callback_token, feishu_token, message_id) => {
+      if daemon_task_dry_run_enabled(cfg, wb_tasks::JobDigestAndHealth) {
+        return
+      }
+      let expected_uid = cfg.channels.feishu.user_open_id.trim()
+      if expected_uid.length() == 0 || operator_id.trim() != expected_uid {
+        return
+      }
+      if !(action == "p0_item_done" || action == "p0_item_snooze_2h" || action == "p0_item_dismiss") ||
+        item_id <= 0L ||
+        dedup_key.trim().length() == 0 ||
+        callback_token.trim().length() == 0 ||
+        message_id.trim().length() == 0 {
+        return
+      }
+      let store = match daemon_open_store_for_home(w, home) {
+        Ok(s) => s
+        Err(_) => return
+      }
+      let now_nt = wb_core::notify_time_now(w)
+      let now_rfc = wb_core::notify_time_to_rfc3339(now_nt)
+      let (new_status, snooze_rfc, snooze_hm) = if action == "p0_item_done" {
+        ("done", "", "")
+      } else if action == "p0_item_snooze_2h" {
+        let snooze_nt = wb_core::notify_time_new(now_nt.epoch_secs + 7200L, now_nt.offset_secs)
+        ("open", wb_core::notify_time_to_rfc3339(snooze_nt), format_snooze_hm(snooze_nt))
+      } else {
+        ("ignored", "", "")
+      }
+      let item = match wb_core::apply_p0_item_card_action(store, dedup_key, callback_token, message_id, item_id, new_status, snooze_rfc, now_rfc) {
+        Ok(Some(it)) => it
+        Ok(None) => return
+        Err(err) => {
+          match err { wb_core::Db(_) => mark_db_integrity_failed(w, home); _ => () }
+          return
+        }
+      }
+      let final_card = if action == "p0_item_done" {
+        build_status_card_2_0("green", "✅ 已标记处理完成", "事项 `#" + item.id.to_string() + "`（" + wb_core::redact(item.title).text + "）已标记为已完成。")
+      } else if action == "p0_item_snooze_2h" {
+        build_status_card_2_0("blue", "⏰ 已暂缓 2 小时", "事项 `#" + item.id.to_string() + "`（" + wb_core::redact(item.title).text + "）已暂缓至 " + snooze_hm + " 后提醒。")
+      } else {
+        build_status_card_2_0("grey", "🙈 已忽略此事项", "事项 `#" + item.id.to_string() + "`（" + wb_core::redact(item.title).text + "）已标记为忽略。")
+      }
+      send_final_card(w, cfg, feishu_token, message_id, final_card)
+    }
+
+    ParsedCardRoute::ReplyDraft(operator_id, action, item_id, dedup_key, callback_token, feishu_token, message_id, audience_bucket, ai_draft) => {
+      if daemon_task_dry_run_enabled(cfg, wb_tasks::JobDigestAndHealth) {
+        return
+      }
+      let expected_uid = cfg.channels.feishu.user_open_id.trim()
+      if expected_uid.length() == 0 || operator_id.trim() != expected_uid {
+        return
+      }
+      if !(action == "draft_adopt" || action == "draft_delegate" || action == "draft_ignore") ||
+        item_id <= 0L ||
+        dedup_key.trim().length() == 0 ||
+        callback_token.trim().length() == 0 ||
+        message_id.trim().length() == 0 {
+        return
+      }
+      let store = match daemon_open_store_for_home(w, home) {
+        Ok(s) => s
+        Err(_) => return
+      }
+      let item = match wb_core::get_item_by_id(store, item_id) {
+        Ok(Some(it)) => it
+        _ => return
+      }
+      let draft_text = if ai_draft.trim().length() > 0 {
+        wb_core::redact(ai_draft.trim()).text
+      } else {
+        match wb_core::find_notification_by_open_message_id(store, message_id) {
+          Ok(Some(n)) => wb_core::redact(n.body_summary.trim()).text
+          _ => ""
+        }
+      }
+      let mut valid_bucket = ""
+      let ab_trim = audience_bucket.trim()
+      for b in wb_core::AUDIENCE_BUCKETS {
+        if b == ab_trim {
+          valid_bucket = b
+          break
+        }
+      }
+      if valid_bucket.length() == 0 {
+        let entities = wb_tasks::load_entities_json(w, home)
+        match wb_tasks::classify_item_audience_bucket(cfg, entities, item) {
+          Some(classified) => valid_bucket = classified
+          None => return
+        }
+      }
+      let (user_action, outcome, user_reply) = if action == "draft_adopt" {
+        ("reply", "resolved", draft_text)
+      } else if action == "draft_delegate" {
+        ("delegate", "follow_up", "")
+      } else {
+        ("ignore", "resolved", "")
+      }
+      let now_rfc = wb_core::now_rfc3339_local(w)
+      let ep = wb_core::NewBehaviorEpisode::{
+        item_id: Some(item.id),
+        channel: item.channel,
+        chat_id: item.chat_id,
+        audience_bucket: valid_bucket,
+        topic_bucket: item.kind,
+        context_summary: item.title + " " + item.summary,
+        ai_draft: draft_text,
+        user_action: user_action,
+        user_reply: user_reply,
+        delegate_to: "",
+        outcome: outcome,
+        edit_distance_ratio: 0.0,
+        provenance: "user_direct",
+        source_ref: item.source_ref,
+        dedup_key: "card-draft:" + dedup_key + ":" + action,
+        created_at: now_rfc,
+        updated_at: now_rfc,
+      }
+      match wb_core::apply_reply_draft_card_action(store, dedup_key, callback_token, message_id, item_id, action, ep, now_rfc) {
+        Ok(Some(_)) => ()
+        Ok(None) => return
+        Err(err) => {
+          match err { wb_core::Db(_) => mark_db_integrity_failed(w, home); _ => () }
+          return
+        }
+      }
+      let final_card = if action == "draft_adopt" {
+        build_status_card_2_0("green", "✅ 已采纳回复草稿", "事项 `#" + item.id.to_string() + "`（" + wb_core::redact(item.title).text + "）已记录采纳并标记完成。")
+      } else if action == "draft_delegate" {
+        build_status_card_2_0("blue", "➡️ 已标记委派跟进", "事项 `#" + item.id.to_string() + "`（" + wb_core::redact(item.title).text + "）已记录委派偏好。")
+      } else {
+        build_status_card_2_0("grey", "🙈 已忽略此草稿", "事项 `#" + item.id.to_string() + "`（" + wb_core::redact(item.title).text + "）已记录忽略并关闭。")
+      }
+      send_final_card(w, cfg, feishu_token, message_id, final_card)
+    }
+
+    ParsedCardRoute::PersonaRuleConfirm(operator_id, action, rule_id, dedup_key, callback_token, feishu_token, message_id) => {
+      if daemon_task_dry_run_enabled(cfg, wb_tasks::JobDigestAndHealth) {
+        return
+      }
+      let expected_uid = cfg.channels.feishu.user_open_id.trim()
+      if expected_uid.length() == 0 || operator_id.trim() != expected_uid {
+        return
+      }
+      let new_status = if action == "rule_confirm" {
+        "confirmed"
+      } else if action == "rule_reject" {
+        "rejected"
+      } else {
+        return
+      }
+      if rule_id <= 0L || dedup_key.trim().length() == 0 || callback_token.trim().length() == 0 || message_id.trim().length() == 0 {
+        return
+      }
+      let store = match daemon_open_store_for_home(w, home) {
+        Ok(s) => s
+        Err(_) => return
+      }
+      let now_rfc = wb_core::now_rfc3339_local(w)
+      let rule = match wb_core::apply_persona_rule_card_action(store, dedup_key, callback_token, message_id, rule_id, new_status, now_rfc) {
+        Ok(Some(r)) => r
+        Ok(None) => return
+        Err(err) => {
+          match err { wb_core::Db(_) => mark_db_integrity_failed(w, home); _ => () }
+          return
+        }
+      }
+      let _ = wb_tasks::export_local_persona_files(w, home, store, now_rfc)
+      let final_card = if new_status == "confirmed" {
+        build_status_card_2_0("green", "✅ 分身规则已确认", "规则 `#" + rule.id.to_string() + "`（" + rule.audience_bucket + "）已生效：" + wb_core::redact(rule.rule_text).text)
+      } else {
+        build_status_card_2_0("grey", "🚫 分身规则已拒绝", "规则 `#" + rule.id.to_string() + "`（" + rule.audience_bucket + "）已标记拒绝。")
+      }
+      send_final_card(w, cfg, feishu_token, message_id, final_card)
+    }
+
+    ParsedCardRoute::VoiceConfirm(operator_id, voice_job_id, action, token, message_id) => {
+      if daemon_task_dry_run_enabled(cfg, wb_tasks::PipelineVoice) {
+        return
+      }
+      let expected_uid = cfg.channels.feishu.user_open_id.trim()
+      if expected_uid.length() == 0 || operator_id.trim() != expected_uid {
+        return
+      }
+      if !(action == "voice_commit_items" || action == "voice_daily_only" || action == "voice_discard") {
+        return
+      }
+      if !validate_pending_voice_job_ready(w, home, voice_job_id, message_id) {
+        let job_missing = wb_tasks::is_safe_voice_job_id(voice_job_id) &&
+          !fs_exists(w, wb_core::path_join(wb_core::path_join(home, "voice_pending"), voice_job_id + ".json"))
+        if job_missing && message_id.trim().length() > 0 {
+          let stale_card = build_status_card_2_0("grey", "已清理 / 无需操作", "录音任务 `#" + voice_job_id + "` 已清理或不存在，无需再操作。")
+          send_ack_card(w, cfg, token, message_id, token.trim().length() == 0, stale_card)
+        }
+        return
+      }
+      let ack_card = build_status_card_2_0("blue", "处理中", "录音任务 `#" + voice_job_id + "` 操作 `" + action + "` 已接收，正在落盘处理…")
+      send_ack_card(w, cfg, token, message_id, token.trim().length() == 0, ack_card)
+
+      let store = match daemon_open_store_for_home(w, home) {
+        Ok(s) => s
+        Err(err) => {
+          let err_card = build_status_card_2_0("red", "语音确认失败", "数据库打开失败：" + wb_core::redact(wb_core::core_error_message(err)).text)
+          send_final_card(w, cfg, token, message_id, err_card)
+          return
+        }
+      }
+      let llm = daemon_build_llm_client(w, cfg)
+      let task_ctx = wb_tasks::TaskContext::{
+        assistant_home: home,
+        config: cfg,
+        store: store,
+        llm: llm,
+        notifier: wb_core::notify_dispatcher_new(),
+        dry_run: false,
+        force_digest: false,
+        daemon_managed: true,
+        now_rfc3339: wb_core::now_rfc3339_local(w),
+        now_epoch_secs: clock_now_ms(w) / 1000L,
+      }
+      let res = wb_tasks::handle_voice_card_callback(w, task_ctx, store, operator_id, voice_job_id, action, non_empty_trimmed(message_id))
+      let final_card = match res {
+        Ok(outcome) => {
+          if outcome.action == "voice_commit_items" {
+            build_status_card_2_0(
+              "green",
+              "✅ 已写入当前事项",
+              "录音任务 `#" + outcome.voice_job_id + "` 已写入当前事项与板块（新增事项 " +
+              outcome.inserted_items.to_string() + " 条，承诺 " + outcome.inserted_promises.to_string() + " 条）。",
+            )
+          } else if outcome.action == "voice_daily_only" {
+            build_status_card_2_0("turquoise", "✅ 仅存入今日日报素材", "录音任务 `#" + outcome.voice_job_id + "` 已存入今日日报素材。")
+          } else {
+            build_status_card_2_0("grey", "已丢弃", "录音任务 `#" + outcome.voice_job_id + "` 已标记丢弃。")
+          }
+        }
+        Err(err) => build_status_card_2_0("red", "⚠️ 语音确认失败", "录音任务 `#" + voice_job_id + "` 处理失败：" + wb_core::redact(wb_core::core_error_message(err)).text)
+      }
+      send_final_card(w, cfg, token, message_id, final_card)
+    }
+
+    ParsedCardRoute::InvoiceBatch(payload) => {
+      if daemon_task_dry_run_enabled(cfg, wb_tasks::PipelineInvoice) {
+        return
+      }
+      let store = match daemon_open_store_for_home(w, home) {
+        Ok(s) => s
+        Err(_) => return
+      }
+      let ack = match wb_tasks::ack_card_callback(w, store, cfg, payload, wb_core::notify_time_now(w)) {
+        Ok(a) => a
+        Err(err) => {
+          match err {
+            wb_core::NotFound(_) => {
+              let stale = build_status_card_2_0("grey", "已清理 / 无需操作", "报销批次 `" + payload.batch_id + "` 已清理或不存在，无需再操作。")
+              send_ack_card(w, cfg, payload.callback_token, payload.open_message_id, payload.callback_token.trim().length() == 0, stale)
+            }
+            _ => ()
+          }
+          return
+        }
+      }
+      match json::obj_get(ack.updated_card, "card") {
+        Some(ack_card) => send_ack_card(w, cfg, payload.callback_token, payload.open_message_id, ack.patch_via_open_message_id, ack_card)
+        None => ()
+      }
+      let llm = daemon_build_llm_client(w, cfg)
+      let task_ctx = wb_tasks::TaskContext::{
+        assistant_home: home,
+        config: cfg,
+        store: store,
+        llm: llm,
+        notifier: wb_core::notify_dispatcher_new(),
+        dry_run: false,
+        force_digest: false,
+        daemon_managed: true,
+        now_rfc3339: wb_core::now_rfc3339_local(w),
+        now_epoch_secs: clock_now_ms(w) / 1000L,
+      }
+      let final_card = match wb_tasks::handle_batch_card_callback(w, task_ctx, store, payload) {
+        Ok(wb_tasks::BatchCardOutcome::BatchSubmitted(batch_id, status)) => match status {
+          wb_tasks::BatchSubmitStatus::Submitted(instance_code) => {
+            build_status_card_2_0("green", "✅ 已提交审批", "批次 `" + batch_id + "` 已提交飞书报销审批，审批单号：`" + instance_code + "`。")
+          }
+          wb_tasks::BatchSubmitStatus::PendingSubmitUncertain(reason) => {
+            build_status_card_2_0("orange", "⚠️ 状态不确定待核单", "批次 `" + batch_id + "` 提交结果不确定（已锁定防止重复提单）：" + wb_core::redact(reason).text)
+          }
+          wb_tasks::BatchSubmitStatus::DryRunPreview => {
+            build_status_card_2_0("blue", "Dry-Run 预览", "批次 `" + batch_id + "` 处于 Dry-Run 模式，未实际提交审批。")
+          }
+        }
+        Ok(wb_tasks::BatchCardOutcome::Cancelled(batch_id)) => {
+          build_status_card_2_0("grey", "已取消", "批次 `" + batch_id + "` 本次提单已取消。")
+        }
+        Err(err) => build_status_card_2_0("red", "⚠️ 批次处理失败", "批次 `" + payload.batch_id + "` 处理失败：" + wb_core::redact(wb_core::core_error_message(err)).text)
+      }
+      send_final_card(w, cfg, payload.callback_token, payload.open_message_id, final_card)
+    }
+
+    ParsedCardRoute::InvoiceClassify(payload) => {
+      if daemon_task_dry_run_enabled(cfg, wb_tasks::PipelineInvoice) {
+        return
+      }
+      let store = match daemon_open_store_for_home(w, home) {
+        Ok(s) => s
+        Err(_) => return
+      }
+      let ack = match wb_tasks::ack_card_callback(w, store, cfg, payload, wb_core::notify_time_now(w)) {
+        Ok(a) => a
+        Err(err) => {
+          match err {
+            wb_core::NotFound(_) => {
+              let stale = build_status_card_2_0("grey", "已清理 / 无需操作", "发票任务 `#" + payload.job_id.to_string() + "` 已清理或不存在，无需再操作。")
+              send_ack_card(w, cfg, payload.callback_token, payload.open_message_id, payload.callback_token.trim().length() == 0, stale)
+            }
+            _ => ()
+          }
+          return
+        }
+      }
+      let is_draft = is_draft_invoice_action(payload.action)
+      match json::obj_get(ack.updated_card, "card") {
+        Some(ack_card) => {
+          if !is_draft || card_is_interactive(ack_card) {
+            send_ack_card(w, cfg, payload.callback_token, payload.open_message_id, ack.patch_via_open_message_id, ack_card)
+          }
+        }
+        None => ()
+      }
+      let llm = daemon_build_llm_client(w, cfg)
+      let task_ctx = wb_tasks::TaskContext::{
+        assistant_home: home,
+        config: cfg,
+        store: store,
+        llm: llm,
+        notifier: wb_core::notify_dispatcher_new(),
+        dry_run: false,
+        force_digest: false,
+        daemon_managed: true,
+        now_rfc3339: wb_core::now_rfc3339_local(w),
+        now_epoch_secs: clock_now_ms(w) / 1000L,
+      }
+      let res = wb_tasks::apply_card_classification(w, task_ctx, store, payload)
+      if is_draft {
+        return
+      }
+      let final_card = match res {
+        Ok(job) => {
+          if job.status == "ignored" {
+            build_status_card_2_0("grey", "✅ 已归类到非报销归档", "任务 `#" + job.id.to_string() + "` 已归类到 `" + job.target_folder + "`（非报销归档）。")
+          } else if job.excel_writeback_status == "deferred_locked" || job.status == "classified_pending" {
+            build_status_card_2_0("orange", "⚠️ 台账被占用已延迟写回", "任务 `#" + job.id.to_string() + "` 已归类到 `" + job.target_folder + "`，Excel 台账当前被占用，已登记延迟自动写回。")
+          } else {
+            build_status_card_2_0("green", "✅ 已归类并写入台账", "任务 `#" + job.id.to_string() + "` 已归类到 `" + job.target_folder + "` 并写入台账。")
+          }
+        }
+        Err(err) => build_status_card_2_0("red", "⚠️ 归类失败", "任务 `#" + payload.job_id.to_string() + "` 归类失败：" + wb_core::redact(wb_core::core_error_message(err)).text)
+      }
+      send_final_card(w, cfg, payload.callback_token, payload.open_message_id, final_card)
+    }
+  }
+}
+
+fn run_enqueued_event_job(w : World, ctx : DaemonContext, job : EventJob) -> Unit {
+  // A-F9 / R2-F9: Background bounded dirty-chat marker with retry + coalesced retry queue + full-sweep fallback.
+  if job.dirty_chat_only {
+    let pending_imm = ctx.dirty_chat_retry_ids.with_lock(fn(xs : Array[String]) -> ImmArray[String] {
+      let snap = xs.to_imm()
+      xs.clear()
+      snap
+    })
+    let pending : Array[String] = []
+    for x in pending_imm { pending.push(x) }
+    let cid = job.dirty_chat_id.trim()
+    if cid.length() > 0 && !pending.contains(cid) { pending.push(cid) }
+    let still_failed : Array[String] = []
+    for target_cid in pending {
+      let mut ok = false
+      for attempt in 0..3 {
+        if record_feishu_dirty_chat(w, job.home, target_cid) is Ok(_) {
+          ok = true
+          break
+        }
+        if attempt < 2 {
+          sleep_ms(w, if attempt == 0 { 150 } else { 400 })
+        }
+      }
+      if !ok {
+        still_failed.push(target_cid)
+      }
+    }
+    if still_failed.length() > 0 {
+      io_eprintln(w, "warn: failed to persist dirty feishu chat(s) after retries (" + still_failed.length().to_string() + "); queuing retry and forcing full sweep fallback")
+      ctx.dirty_chat_retry_ids.with_lock(fn(xs : Array[String]) -> Unit {
+        for f in still_failed {
+          if xs.length() < FEISHU_DIRTY_CHATS_CAP && !xs.contains(f) {
+            xs.push(f)
+          }
+        }
+      })
+      // Best-effort clear last_full_sweep_at so next collector tick forces a full sweep instead of skipping missed chats.
+      if daemon_open_store_for_home(w, job.home) is Ok(st_fb) {
+        let _ = wb_core::set_kv(st_fb, FEISHU_LAST_FULL_SWEEP_KV, "")
+      }
+    }
+    return
+  }
+  // A-F8: Already-ACKed (200) queued jobs complete using their captured `job.cfg_json` snapshot during
+  // mode-switch drain instead of being dropped; only pause/offline/dry_run halts execution.
+  let still_live = ctx.state.with_lock(fn(st : DaemonState) -> Bool {
+    if daemon_state_is_paused_or_offline(st) || st.dry_run {
+      bounded_ttl_cache_remove(st.lark_event.dedup_cache, job.dedup_key)
+      return false
+    }
+    true
+  })
+  if !still_live {
+    return
+  }
+  let cfg = match daemon_decode_config(job.cfg_json) {
+    Ok(c) => c
+    Err(_) => return
+  }
+
+  match job.kind {
+    CardAction => {
+      match job.route {
+        Some(route) => execute_card_route(w, job.home, cfg, route)
+        None => ()
+      }
+    }
+    ImMessage => {
+      let store = match daemon_open_store_for_home(w, job.home) {
+        Ok(s) => s
+        Err(_) => return
+      }
+      let now_nt = wb_core::notify_time_now(w)
+      let now_rfc = wb_core::notify_time_to_rfc3339(now_nt)
+      let task_ctx = wb_tasks::TaskContext::{
+        assistant_home: job.home,
+        config: cfg,
+        store: store,
+        llm: daemon_build_llm_client(w, cfg),
+        notifier: wb_core::notify_dispatcher_new(),
+        dry_run: false,
+        force_digest: false,
+        daemon_managed: true,
+        now_rfc3339: now_rfc,
+        now_epoch_secs: now_nt.epoch_secs,
+      }
+      let _ = wb_tasks::capture_dm_receipt_description(w, task_ctx, store, job.im_sender_id, job.im_text, job.im_reply_to)
+      match job.im_reply_to {
+        Some(parent_id) => {
+          match capture_dm_card_reply(w, task_ctx, store, job.im_msg_id, parent_id, job.im_text, now_rfc) {
+            Ok(Some(captured)) => {
+              let bucket_zh = wb_tasks::audience_bucket_display_zh(captured.audience_bucket)
+              let (ack_title, ack_body) = if captured.is_reply_draft {
+                let edit_pct = ((captured.edit_distance_ratio * 100.0) + 0.5).to_int()
+                (
+                  "✅ 已记录修改样本 · 事项 #" + captured.item_id.to_string(),
+                  "对象：" + bucket_zh + " · 改稿率：" + edit_pct.to_string() + "% · 已同步写入「AI 分身」学习样本并更新事项 #" + captured.item_id.to_string() + " 备注。",
+                )
+              } else {
+                (
+                  "✅ 已记录处理意见 · 事项 #" + captured.item_id.to_string(),
+                  "对象：" + bucket_zh + " · 已同步写入「AI 分身」学习样本并更新事项 #" + captured.item_id.to_string() + " 备注。",
+                )
+              }
+              let ack_req = wb_core::NotifyRequest::{
+                dedup_key: "dm-reply-ack:" + job.im_msg_id,
+                channel: "persona",
+                priority: "P2",
+                title: ack_title,
+                body_summary: ack_body,
+                is_hard_p0: true,
+                dry_run: task_ctx.dry_run,
+              }
+              let settings = wb_core::notify_settings_from_config(task_ctx.config)
+              let _ = wb_core::dispatch_at(w, task_ctx.notifier, store, settings, task_ctx.assistant_home, ack_req, now_nt)
+            }
+            _ => ()
+          }
+        }
+        None => ()
+      }
+    }
+    ApprovalStatus => {
+      let store = match daemon_open_store_for_home(w, job.home) {
+        Ok(s) => s
+        Err(_) => return
+      }
+      let task_ctx = wb_tasks::TaskContext::{
+        assistant_home: job.home,
+        config: cfg,
+        store: store,
+        llm: daemon_build_llm_client(w, cfg),
+        notifier: wb_core::notify_dispatcher_new(),
+        dry_run: false,
+        force_digest: false,
+        daemon_managed: true,
+        now_rfc3339: wb_core::now_rfc3339_local(w),
+        now_epoch_secs: clock_now_ms(w) / 1000L,
+      }
+      if job.approval_needs_verify {
+        // R2-F2: App-level approval_instance event omits starter open_id -> verify local ledger & remote detail before updating.
+        let _ = wb_tasks::verify_and_handle_approval_status_event(w, task_ctx, store, job.approval_instance_code, job.approval_status)
+      } else {
+        let _ = wb_tasks::handle_approval_status_event(w, task_ctx, store, job.approval_instance_code, job.approval_status)
+      }
+    }
+  }
+}
+
+pub fn handle_subscriber_event_line(w : World, ctx : DaemonContext, kind : EventSubscriberKind, line : String) -> Unit {
+  let _ = handle_subscriber_event_line_status(w, ctx, kind, line, 0L)
+}
+
+/// Processes one normalized subscriber event JSON line and returns an explicit HTTP-style ACK code (F14):
+/// - `200`: admitted into executor, cleanly ignored (unmatched/paused/dry_run), or already deduplicated.
+/// - `503`: admission rejected due to full executor queue / worker cap (caller MUST NOT ACK 200).
+pub fn handle_subscriber_event_line_status(
+  w : World,
+  ctx : DaemonContext,
+  kind : EventSubscriberKind,
+  line : String,
+  expected_generation : Int64,
+) -> Int {
+  let ev = match json::parse(line) {
+    Ok(v) => v
+    Err(_) => return 200
+  }
+  let now_ms = clock_now_ms(w)
+  match kind {
+    CardAction => {
+      let eid = ev_str(ev, "event_id").trim()
+      let msg = ev_str(ev, "message_id").trim()
+      let ts = ev_str(ev, "timestamp").trim()
+      let act = ev_str(ev, "action_name").trim()
+      let dedup_raw = if eid.length() > 0 {
+        eid
+      } else {
+        if msg.length() == 0 && ts.length() == 0 && act.length() == 0 {
+          return 200
+        }
+        msg + ":" + ts + ":" + act
+      }
+      let route = match parse_card_action_route(ev) {
+        Some(r) => r
+        None => return 200
+      }
+      let operator_id = ev_str(ev, "operator_id").trim()
+      let dedup_key = "card:" + dedup_raw
+
+      let admitted : Option[(String, String, Int64, Int)] = ctx.state.with_lock(fn(st : DaemonState) -> Option[(String, String, Int64, Int)] {
+        if daemon_state_is_paused_or_offline(st) || st.dry_run {
+          return None
+        }
+        // A-F7 / A-F8: Admission closed or stale generation -> reject with 503 so server retries after cutover.
+        if !st.lark_event.admitting || (expected_generation > 0L && st.lark_event.generation != expected_generation) {
+          return Some(("", "", 0L, 503))
+        }
+        let expected_uid = st.feishu_user_open_id.trim()
+        if expected_uid.length() == 0 || operator_id != expected_uid {
+          return None
+        }
+        if !bounded_ttl_cache_insert_if_fresh(st.lark_event.dedup_cache, dedup_key, now_ms) {
+          return None
+        }
+        Some((st.assistant_home, st.config_json, st.lark_event.generation, 200))
+      })
+      let (home, cfg_json, gen) = match admitted {
+        Some((_, _, _, 503)) => return 503
+        Some((h, c, g, _)) => (h, c, g)
+        None => return 200
+      }
+      let target_key = if msg.length() > 0 {
+        "card:" + msg
+      } else {
+        match route {
+          ParsedCardRoute::P0Item(_, _, item_id, dk, _, _, _) => if dk.length() > 0 { "p0:" + dk } else { "p0:item:" + item_id.to_string() }
+          ParsedCardRoute::ReplyDraft(_, _, item_id, dk, _, _, _, _, _) => if dk.length() > 0 { "draft:" + dk } else { "draft:item:" + item_id.to_string() }
+          ParsedCardRoute::PersonaRuleConfirm(_, _, rule_id, dk, _, _, _) => if dk.length() > 0 { "rule:" + dk } else { "rule:" + rule_id.to_string() }
+          ParsedCardRoute::VoiceConfirm(_, vjid, _, _, _) => "voice:" + vjid
+          ParsedCardRoute::InvoiceBatch(p) => "batch:" + p.batch_id
+          ParsedCardRoute::InvoiceClassify(p) => "job:" + p.job_id.to_string()
+        }
+      }
+      let job = EventJob::{
+        kind: CardAction,
+        generation: gen,
+        dirty_chat_only: false,
+        dirty_chat_id: "",
+        line: line,
+        dedup_key: dedup_key,
+        home: home,
+        cfg_json: cfg_json,
+        route: Some(route),
+        im_sender_id: "",
+        im_msg_id: "",
+        im_text: "",
+        im_reply_to: None,
+        approval_instance_code: "",
+        approval_status: "",
+        approval_needs_verify: false,
+      }
+      if !keyed_serial_executor_enqueue(w, ctx.event_executor, ctx, target_key, job) {
+        ctx.state.with_lock(fn(st : DaemonState) -> Unit {
+          bounded_ttl_cache_remove(st.lark_event.dedup_cache, dedup_key)
+        })
+        return 503
+      }
+      200
+    }
+
+    ImMessage => {
+      let incoming_chat_id = ev_str(ev, "chat_id").trim()
+      if incoming_chat_id.length() > 0 {
+        let dirty_check : Option[(String, Int)] = ctx.state.with_lock(fn(st : DaemonState) -> Option[(String, Int)] {
+          if daemon_state_is_paused_or_offline(st) {
+            return None
+          }
+          if !st.lark_event.admitting || (expected_generation > 0L && st.lark_event.generation != expected_generation) {
+            return Some(("", 503))
+          }
+          for c in st.monitored_chat_ids {
+            if c.trim() == incoming_chat_id {
+              return Some((st.assistant_home, 200))
+            }
+          }
+          None
+        })
+        match dirty_check {
+          Some((_, 503)) => return 503
+          Some((h, _)) => {
+            // A-F9: Offload SQLite dirty-chat write to bounded background worker so WSS reader never stalls 5s;
+            // return 503 if dirty-chat queue is saturated instead of silently dropping with 200.
+            let dirty_job = EventJob::{
+              kind: ImMessage,
+              generation: expected_generation,
+              dirty_chat_only: true,
+              dirty_chat_id: incoming_chat_id,
+              line: "",
+              dedup_key: "",
+              home: h,
+              cfg_json: "",
+              route: None,
+              im_sender_id: "",
+              im_msg_id: "",
+              im_text: "",
+              im_reply_to: None,
+              approval_instance_code: "",
+              approval_status: "",
+              approval_needs_verify: false,
+            }
+            if !keyed_serial_executor_enqueue(w, ctx.event_executor, ctx, "dirty_chat", dirty_job) {
+              return 503
+            }
+          }
+          None => ()
+        }
+      }
+
+      if ev_str(ev, "chat_type").trim() != "p2p" || ev_str(ev, "sender_type").trim() != "user" {
+        return 200
+      }
+      let mtype = ev_str(ev, "message_type").trim()
+      if mtype.length() > 0 && mtype != "text" && mtype != "post" {
+        return 200
+      }
+      let msg_id = match non_empty_trimmed(ev_str(ev, "message_id")) {
+        Some(s) => s
+        None => return 200
+      }
+      let text = match extract_im_message_text(json::obj_get(ev, "content")) {
+        Some(s) => s
+        None => return 200
+      }
+      let reply_to = match non_empty_trimmed(ev_str(ev, "reply_to")) {
+        Some(s) => Some(s)
+        None => match non_empty_trimmed(ev_str(ev, "parent_id")) {
+          Some(s) => Some(s)
+          None => non_empty_trimmed(ev_str(ev, "root_id"))
+        }
+      }
+      let sender_id = ev_str(ev, "sender_id").trim()
+      let dedup_key = "im:" + msg_id
+      let admitted : Option[(String, String, Int64, Int)] = ctx.state.with_lock(fn(st : DaemonState) -> Option[(String, String, Int64, Int)] {
+        if daemon_state_is_paused_or_offline(st) || st.dry_run {
+          return None
+        }
+        if !st.lark_event.admitting || (expected_generation > 0L && st.lark_event.generation != expected_generation) {
+          return Some(("", "", 0L, 503))
+        }
+        let expected_uid = st.feishu_user_open_id.trim()
+        if expected_uid.length() == 0 || sender_id != expected_uid {
+          return None
+        }
+        if !bounded_ttl_cache_insert_if_fresh(st.lark_event.dedup_cache, dedup_key, now_ms) {
+          return None
+        }
+        Some((st.assistant_home, st.config_json, st.lark_event.generation, 200))
+      })
+      let (home, cfg_json, gen) = match admitted {
+        Some((_, _, _, 503)) => return 503
+        Some((h, c, g, _)) => (h, c, g)
+        None => return 200
+      }
+      let job = EventJob::{
+        kind: ImMessage,
+        generation: gen,
+        dirty_chat_only: false,
+        dirty_chat_id: "",
+        line: line,
+        dedup_key: dedup_key,
+        home: home,
+        cfg_json: cfg_json,
+        route: None,
+        im_sender_id: sender_id,
+        im_msg_id: msg_id,
+        im_text: text,
+        im_reply_to: reply_to,
+        approval_instance_code: "",
+        approval_status: "",
+        approval_needs_verify: false,
+      }
+      if !keyed_serial_executor_enqueue(w, ctx.event_executor, ctx, "im_dm", job) {
+        ctx.state.with_lock(fn(st : DaemonState) -> Unit {
+          bounded_ttl_cache_remove(st.lark_event.dedup_cache, dedup_key)
+        })
+        return 503
+      }
+      200
+    }
+
+    ApprovalStatus => {
+      let inst_code = ev_str(ev, "instance_code").trim()
+      let status_str = ev_str(ev, "status").trim()
+      if inst_code.length() == 0 || status_str.length() == 0 {
+        return 200
+      }
+      let eid = ev_str(ev, "event_id").trim()
+      let dedup_raw = if eid.length() > 0 {
+        eid
+      } else {
+        inst_code + ":" + status_str + ":" + ev_str(ev, "operate_time").trim()
+      }
+      let approval_code = ev_str(ev, "approval_code").trim()
+      let starter_uid = match json::obj_get(ev, "start_user") {
+        Some(su) => ev_str(su, "open_id").trim()
+        None => ""
+      }
+      let app_level_hint = wb_core::json_opt_bool(ev, "app_level_approval_event", false)
+      let needs_verify = app_level_hint && starter_uid.length() == 0
+      let dedup_key = "approval:" + dedup_raw
+      let admitted : Option[(String, String, Int64, Int)] = ctx.state.with_lock(fn(st : DaemonState) -> Option[(String, String, Int64, Int)] {
+        if daemon_state_is_paused_or_offline(st) || st.dry_run {
+          return None
+        }
+        if !st.lark_event.admitting || (expected_generation > 0L && st.lark_event.generation != expected_generation) {
+          return Some(("", "", 0L, 503))
+        }
+        let expected_code = st.invoice_approval_code.trim()
+        if expected_code.length() == 0 || approval_code != expected_code {
+          return None
+        }
+        let expected_uid = st.feishu_user_open_id.trim()
+        if expected_uid.length() == 0 {
+          return None
+        }
+        // R2-F2: App-level `approval_instance` push omits starter open_id -> enqueue as verify-hint only;
+        // non-app-level events (e.g. CLI) still strictly require matching starter_uid immediately.
+        if !needs_verify && (starter_uid.length() == 0 || starter_uid != expected_uid) {
+          return None
+        }
+        if !bounded_ttl_cache_insert_if_fresh(st.lark_event.dedup_cache, dedup_key, now_ms) {
+          return None
+        }
+        Some((st.assistant_home, st.config_json, st.lark_event.generation, 200))
+      })
+      let (home, cfg_json, gen) = match admitted {
+        Some((_, _, _, 503)) => return 503
+        Some((h, c, g, _)) => (h, c, g)
+        None => return 200
+      }
+      let job = EventJob::{
+        kind: ApprovalStatus,
+        generation: gen,
+        dirty_chat_only: false,
+        dirty_chat_id: "",
+        line: line,
+        dedup_key: dedup_key,
+        home: home,
+        cfg_json: cfg_json,
+        route: None,
+        im_sender_id: "",
+        im_msg_id: "",
+        im_text: "",
+        im_reply_to: None,
+        approval_instance_code: inst_code,
+        approval_status: status_str,
+        approval_needs_verify: needs_verify,
+      }
+      if !keyed_serial_executor_enqueue(w, ctx.event_executor, ctx, "approval:" + inst_code, job) {
+        ctx.state.with_lock(fn(st : DaemonState) -> Unit {
+          bounded_ttl_cache_remove(st.lark_event.dedup_cache, dedup_key)
+        })
+        return 503
+      }
+      200
+    }
+  }
+}
+
+/// Maps raw Feishu Long-Connection WebSocket event/card JSON (`schema: "2.0"` or app-level `approval_instance`)
+/// into the normalized event representation handled by `handle_subscriber_event_line_status` and returns its ACK code (F14 / A-F10).
+pub fn handle_feishu_ws_raw_payload(
+  w : World,
+  ctx : DaemonContext,
+  generation : Int64,
+  frame_type : String,
+  payload_json : String,
+) -> Int {
+  let root = match json::parse(payload_json) {
+    Ok(v) => v
+    Err(_) => return 500
+  }
+  let hdr = json::obj_get(root, "header").unwrap_or(json::JNull)
+  let ev = json::obj_get(root, "event").unwrap_or(root)
+  let ev_type_hdr = wb_core::ascii_lower(ev_str(hdr, "event_type").trim())
+  let ev_type = if ev_type_hdr.length() > 0 { ev_type_hdr } else { wb_core::ascii_lower(ev_str(ev, "type").trim()) }
+  let eid = {
+    let h_id = ev_str(hdr, "event_id").trim()
+    if h_id.length() > 0 { h_id } else { ev_str(root, "uuid").trim() }
+  }
+  let create_ts = ev_str(hdr, "create_time").trim()
+
+  if ev_type == "card.action.trigger" || (ev_type.length() == 0 && frame_type == "card") {
+    let op = json::obj_get(ev, "operator").unwrap_or(json::JNull)
+    let ctx_o = json::obj_get(ev, "context").unwrap_or(json::JNull)
+    let act = json::obj_get(ev, "action").unwrap_or(json::JNull)
+    let norm = json::JObj([
+      json::field("event_id", json::JStr(eid)),
+      json::field("timestamp", json::JStr(create_ts)),
+      json::field("operator_id", json::JStr(ev_str(op, "open_id"))),
+      json::field("message_id", json::JStr(ev_str(ctx_o, "open_message_id"))),
+      json::field("token", json::JStr(ev_str(ev, "token"))),
+      json::field("action_name", json::JStr(ev_str(act, "name"))),
+      json::field("option", json::JStr(ev_str(act, "option"))),
+      json::field("input_value", json::JStr(ev_str(act, "input_value"))),
+      json::field("action_value", json::obj_get(act, "value").unwrap_or(json::JNull)),
+      json::field("form_value", json::obj_get(act, "form_value").unwrap_or(json::JNull)),
+    ])
+    return handle_subscriber_event_line_status(w, ctx, CardAction, json::stringify(norm), generation)
+  }
+
+  if ev_type == "im.message.receive_v1" {
+    let msg = json::obj_get(ev, "message").unwrap_or(json::JNull)
+    let sender = json::obj_get(ev, "sender").unwrap_or(json::JNull)
+    let sid_obj = json::obj_get(sender, "sender_id").unwrap_or(json::JNull)
+    let norm = json::JObj([
+      json::field("chat_id", json::JStr(ev_str(msg, "chat_id"))),
+      json::field("chat_type", json::JStr(ev_str(msg, "chat_type"))),
+      json::field("sender_type", json::JStr(ev_str(sender, "sender_type"))),
+      json::field("sender_id", json::JStr(ev_str(sid_obj, "open_id"))),
+      json::field("message_id", json::JStr(ev_str(msg, "message_id"))),
+      json::field("message_type", json::JStr(ev_str(msg, "message_type"))),
+      json::field("content", json::obj_get(msg, "content").unwrap_or(json::JNull)),
+      json::field("parent_id", json::JStr(ev_str(msg, "parent_id"))),
+      json::field("root_id", json::JStr(ev_str(msg, "root_id"))),
+    ])
+    return handle_subscriber_event_line_status(w, ctx, ImMessage, json::stringify(norm), generation)
+  }
+
+  if ev_type == "approval_instance" || ev_type == "approval.instance.status_changed_v4" {
+    let starter_uid = {
+      let s1 = ev_str(ev, "open_id").trim()
+      if s1.length() > 0 { s1 } else {
+        let su = json::obj_get(ev, "start_user").unwrap_or(json::JNull)
+        let s2 = ev_str(su, "open_id").trim()
+        if s2.length() > 0 { s2 } else { ev_str(ev, "user_id").trim() }
+      }
+    }
+    let norm = json::JObj([
+      json::field("event_id", json::JStr(eid)),
+      json::field("instance_code", json::JStr(ev_str(ev, "instance_code"))),
+      json::field("status", json::JStr(ev_str(ev, "status"))),
+      json::field("approval_code", json::JStr(ev_str(ev, "approval_code"))),
+      json::field("operate_time", json::JStr(ev_str(ev, "operate_time"))),
+      json::field("app_level_approval_event", json::JBool(ev_type == "approval_instance")),
+      json::field("start_user", json::JObj([json::field("open_id", json::JStr(starter_uid))])),
+    ])
+    return handle_subscriber_event_line_status(w, ctx, ApprovalStatus, json::stringify(norm), generation)
+  }
+
+  200
+}

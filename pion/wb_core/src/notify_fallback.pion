@@ -1,0 +1,174 @@
+///| Local (offline) notification fallback and archive files
+///| (core/src/notify.rs: `trigger_local_fallback`, `write_local_notification_spool`,
+///| `append_daily_preview`, `write_non_clobbering_flood_file`).
+///| Pure logic lives in notify_text.pion; only file IO takes a `World`.
+
+import "fs"
+import "ioerr"
+import "json"
+import "os"
+import "rand"
+
+/// Swift `LocalNotifier` drops spool files larger than this (macos-console LocalNotifier.swift `maxFileBytes`).
+pub let NOTIFY_MAX_SPOOL_FILE_BYTES : Int = 65536
+
+/// Spool titles are clipped (Swift clips banner titles to 140 chars anyway) so that a hostile or
+/// runaway title can never push the spool file over `NOTIFY_MAX_SPOOL_FILE_BYTES`.
+pub let NOTIFY_MAX_SPOOL_TITLE_CHARS : Int = 512
+
+fn ntf_json_string(s : String) -> String {
+  let sb = StringBuilder()
+  json::write_json_string(sb, s)
+  sb.to_string()
+}
+
+/// Pretty JSON (`id`/`title`/`body`/`created_at`) of one spool file, trailing newline included.
+pub fn notify_spool_json(id : String, title : String, body : String, created_at : String) -> String {
+  "{\n  \"id\": " + ntf_json_string(id) + ",\n  \"title\": " + ntf_json_string(title) + ",\n  \"body\": " +
+  ntf_json_string(body) + ",\n  \"created_at\": " + ntf_json_string(created_at) + "\n}\n"
+}
+
+/// Atomically writes `<assistant_home>/run/local_notifications/<ts_ms>_<rand8>.json` with mode 0600.
+/// `clean_title`/`clean_body` must already be redacted. Returns the file path.
+pub fn write_local_notification_spool(
+  w : World,
+  assistant_home : String,
+  clean_title : String,
+  clean_body : String,
+) -> Result[String, CoreError] {
+  let spool_dir = path_join(path_join(assistant_home, "run"), "local_notifications")
+  ensure_private_dir(w, spool_dir)?
+
+  let ts_ms = clock_now_ms(w)
+  let rand8 = match rand::random_hex(w, 4) {
+    Ok(h) => h
+    Err(_) => "00000000"
+  }
+  let id = ts_ms.to_string() + "_" + rand8
+  let path = path_join(spool_dir, id + ".json")
+
+  let title = if notify_char_count(clean_title) > NOTIFY_MAX_SPOOL_TITLE_CHARS {
+    notify_take_chars(clean_title, NOTIFY_MAX_SPOOL_TITLE_CHARS - 1) + "…"
+  } else {
+    clean_title
+  }
+  let text = notify_spool_json(id, title, clean_body, now_rfc3339_local(w))
+  if text.length() > NOTIFY_MAX_SPOOL_FILE_BYTES {
+    return Err(Notify("local notification spool file exceeds " + NOTIFY_MAX_SPOOL_FILE_BYTES.to_string() + " bytes"))
+  }
+  let _ = atomic_write_private_str(w, path, text, 384)?
+  Ok(path)
+}
+
+/// Writes a redacted 0600 spool file for the bundled macOS app (UNUserNotificationCenter) to show.
+/// Never invokes bare `osascript` or the unbundled `workbench-helper` CLI (it falls back to
+/// `osascript` and would double-fire a Script Editor banner next to the app's spool watcher);
+/// only an absolute, non-`workbench-helper` `swift_helper_bin` is run, best effort.
+pub fn trigger_local_fallback(
+  w : World,
+  settings : NotifySettings,
+  assistant_home : String,
+  title : String,
+  body : String,
+) -> Result[Unit, CoreError] {
+  let clean_title = notify_trim(notify_strip_nul(redact(title).text))
+  let clean_body = format_plain_notification_body(clean_title, body)
+
+  let _ = write_local_notification_spool(w, assistant_home, clean_title, clean_body)?
+
+  let helper = notify_trim(settings.swift_helper_bin)
+  let is_unbundled = path_basename(helper) == "workbench-helper"
+  if helper.length() > 0 && helper.starts_with("/") && !is_unbundled {
+    let req = ProcRequest::{
+      ..proc_request(helper, ["notify", "--title", clean_title, "--body", clean_body]),
+      timeout_ms: 10000,
+      max_output_bytes: 65536,
+    }
+    let _ = run_command(w, req)
+  }
+  Ok(())
+}
+
+/// Appends one redacted preview line to `<assistant_home>/daily/dry_run_notify.log` (0600 on creation).
+pub fn append_daily_preview(
+  w : World,
+  assistant_home : String,
+  now : NotifyTime,
+  title : String,
+  body : String,
+) -> Result[Unit, CoreError] {
+  let daily_dir = path_join(assistant_home, "daily")
+  match fs::create_dir_all(w, daily_dir) {
+    Ok(_) => ()
+    Err(e) => return Err(Io("create_dir_all(" + daily_dir + "): " + e.message))
+  }
+  let log_path = path_join(daily_dir, "dry_run_notify.log")
+  let line = redact("[" + notify_time_to_rfc3339(now) + "] " + title + " — " + body.replace("\n", " ") + "\n").text
+  let opts = fs::OpenOptions::{ ..fs::open_options(), read: false, append: true, create: true, mode: 384 }
+  let f = match fs::open(w, log_path, opts) {
+    Ok(f) => f
+    Err(e) => return Err(Io("open(" + log_path + "): " + e.message))
+  }
+  let wr = fs::write_str(w, f, line)
+  let _ = fs::close(w, f)
+  match wr {
+    Ok(_) => Ok(())
+    Err(e) => Err(Io("write(" + log_path + "): " + e.message))
+  }
+}
+
+/// Atomically writes flood details to a non-clobbering `<prefix>_YYYY-MM-DD_HHMMSS[_N].md` (0600):
+/// the content goes to a private temp file that is hard-linked to the first free name.
+/// Returns the chosen file name (not the path).
+pub fn write_non_clobbering_flood_file(
+  w : World,
+  daily_dir : String,
+  now : NotifyTime,
+  prefix : String,
+  content : String,
+) -> Result[String, CoreError] {
+  match fs::create_dir_all(w, daily_dir) {
+    Ok(_) => ()
+    Err(e) => return Err(Io("create_dir_all(" + daily_dir + "): " + e.message))
+  }
+  let uniq = match rand::random_hex(w, 8) {
+    Ok(h) => h
+    Err(_) => "0"
+  }
+  let tmp_path = path_join(
+    daily_dir,
+    ".flood.tmp." + os::pid(w).to_string() + "." + clock_now_ms(w).to_string() + "." + uniq,
+  )
+  match atomic_write_private_str(w, tmp_path, content, 384) {
+    Ok(_) => ()
+    Err(e) => {
+      let _ = fs::remove_file(w, tmp_path)
+      return Err(e)
+    }
+  }
+
+  let base_stamp = notify_time_format_file_stamp(now)
+  for suffix in 0..10000 {
+    let filename = if suffix == 0 {
+      prefix + "_" + base_stamp + ".md"
+    } else {
+      prefix + "_" + base_stamp + "_" + suffix.to_string() + ".md"
+    }
+    match fs::hard_link(w, tmp_path, path_join(daily_dir, filename)) {
+      Ok(_) => {
+        let _ = fs::remove_file(w, tmp_path)
+        let _ = fs::sync_dir(w, daily_dir)
+        return Ok(filename)
+      }
+      Err(e) => {
+        if e.kind == ioerr::ErrorKind::AlreadyExists {
+          continue
+        }
+        let _ = fs::remove_file(w, tmp_path)
+        return Err(Io(e.message))
+      }
+    }
+  }
+  let _ = fs::remove_file(w, tmp_path)
+  Err(Notify("unable to allocate non-clobbering flood archive filename"))
+}

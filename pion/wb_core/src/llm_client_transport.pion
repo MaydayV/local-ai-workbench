@@ -1,0 +1,708 @@
+///| Restricted SSRF-safe HTTP/1.1 transport shared by `llm-test` and real LLM calls (R1, R8).
+///|
+///| Invariants (each covered by tests):
+///|  - every resolved address is vetted with the SSRF policy BEFORE dialing; one bad address rejects the whole set;
+///|  - the TCP connection dials the already-vetted NUMERIC IP (no second DNS lookup => no rebinding window);
+///|  - HTTPS passes the ORIGINAL hostname to the TLS layer (SNI + certificate verification), a failed
+///|    handshake always closes the fd;
+///|  - hand-written HTTP/1.1 with the original `Host` header, `Connection: close`, no proxy, no redirects
+///|    (3xx is returned verbatim for the caller to refuse), no content-encoding, strict framing;
+///|  - the body is read with a hard byte cap and decoded strictly (invalid UTF-8 is an error).
+
+import "dial"
+import "tls"
+import "net"
+import "http"
+
+pub let LLM_HTTP_HEAD_MAX_BYTES : Int = 65536
+pub let LLM_USER_AGENT : String = "local-ai-workbench/0.1.2"
+
+pub enum LlmNetErrorKind {
+  /// Policy rejection (never retried).
+  Ssrf
+  /// Connect / DNS / head-read timeout: safe to retry.
+  Transient
+  /// Everything else (framing, oversize, TLS, bad bytes): not retried.
+  Fatal
+}
+
+pub struct LlmNetError {
+  pub kind : LlmNetErrorKind
+  pub message : String
+  /// True once the first request byte may have reached the peer (outcome of the call is then uncertain).
+  pub request_sent : Bool
+}
+
+fn llm_net_err(kind : LlmNetErrorKind, message : String, sent : Bool) -> LlmNetError {
+  LlmNetError::{ kind: kind, message: message, request_sent: sent }
+}
+
+pub struct SafeHttpRequest {
+  pub method : String
+  pub target : EndpointUrl
+  pub extra_headers : Array[(String, String)]
+  pub body : String
+  pub timeout_ms : Int
+  pub max_body_bytes : Int
+  /// Read (and strictly decode) the body only for 2xx statuses; other statuses return an empty body.
+  pub read_body : Bool
+  pub allow_insecure_local_test : Bool
+  /// DNS hook (default `llm_default_resolver` = system resolver); tests inject poisoned answers.
+  pub resolver : (World, String) -> Result[Array[String], String]
+}
+
+pub struct SafeHttpResponse {
+  pub status : Int
+  /// Lower-cased header names, parallel with `header_values`.
+  pub header_names : Array[String]
+  pub header_values : Array[String]
+  pub body : String
+}
+
+pub fn response_header(r : SafeHttpResponse, name_lower : String) -> Option[String] {
+  for i in 0..r.header_names.length() {
+    if r.header_names[i] == name_lower {
+      return Some(r.header_values[i])
+    }
+  }
+  None
+}
+
+/// Strict UTF-8 (rejects overlongs, surrogates, > U+10FFFF, truncated sequences).
+pub fn llm_is_valid_utf8(s : String) -> Bool {
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    let c = s[i]
+    if c < 128 {
+      i += 1
+      continue
+    }
+    let mut need = 0
+    let mut lo = 128
+    let mut hi = 191
+    if c >= 194 && c <= 223 {
+      need = 1
+    } else if c == 224 {
+      need = 2
+      lo = 160
+    } else if (c >= 225 && c <= 236) || c == 238 || c == 239 {
+      need = 2
+    } else if c == 237 {
+      need = 2
+      hi = 159
+    } else if c == 240 {
+      need = 3
+      lo = 144
+    } else if c >= 241 && c <= 243 {
+      need = 3
+    } else if c == 244 {
+      need = 3
+      hi = 143
+    } else {
+      return false
+    }
+    if i + need >= n {
+      return false
+    }
+    let b1 = s[i + 1]
+    if b1 < lo || b1 > hi {
+      return false
+    }
+    for k in 2..(need + 1) {
+      let bk = s[i + k]
+      if bk < 128 || bk > 191 {
+        return false
+      }
+    }
+    i += need + 1
+  }
+  true
+}
+
+/// Pure SSRF vetting of a resolved address set (testable without DNS).
+pub fn vet_resolved_addrs(host : String, addrs : Array[String], allow_strict_loopback : Bool) -> Result[Array[String], String] {
+  if addrs.length() == 0 {
+    return Err("DNS returned zero addresses for " + host)
+  }
+  for a in addrs {
+    if !llm_ip_allowed(a, allow_strict_loopback) {
+      return Err("resolved IP " + a + " for " + host + " is blocked by SSRF policy")
+    }
+  }
+  Ok(addrs)
+}
+
+fn llm_is_ip_literal_host(host : String) -> Bool {
+  parse_ipv4(host) is Some(_) || (host.contains(":") && parse_ipv6(host) is Some(_))
+}
+
+fn llm_remaining_ms(w : World, deadline : Int64) -> Int {
+  let r = deadline - clock_now_ms(w)
+  if r <= 0L {
+    0
+  } else if r > 2147483000L {
+    2147483000
+  } else {
+    r.to_int()
+  }
+}
+
+fn llm_has_ctl_bytes(s : String) -> Bool {
+  for i in 0..s.length() {
+    let c = s[i]
+    if c < 32 || c == 127 {
+      return true
+    }
+  }
+  false
+}
+
+fn llm_default_port_for(scheme : String) -> Int {
+  if scheme == "https" { 443 } else { 80 }
+}
+
+pub fn host_header_value(t : EndpointUrl) -> String {
+  let h = if t.host.contains(":") { "[" + t.host + "]" } else { t.host }
+  if t.port == llm_default_port_for(t.scheme) {
+    h
+  } else {
+    h + ":" + t.port.to_string()
+  }
+}
+
+/// Serializes the request; rejects header injection (CR/LF/NUL/control bytes in any header or path).
+pub fn build_http_request(req : SafeHttpRequest) -> Result[String, CoreError] {
+  let m = req.method
+  if m != "GET" && m != "POST" {
+    return Err(InvalidInput("unsupported HTTP method"))
+  }
+  if llm_has_ctl_bytes(req.target.path) || req.target.path.contains(" ") {
+    return Err(InvalidInput("invalid request path"))
+  }
+  let sb = StringBuilder::with_capacity(512 + req.body.length())
+  sb.write_string(m + " " + req.target.path + " HTTP/1.1\r\n")
+  sb.write_string("Host: " + host_header_value(req.target) + "\r\n")
+  sb.write_string("User-Agent: " + LLM_USER_AGENT + "\r\n")
+  sb.write_string("Accept: application/json\r\n")
+  sb.write_string("Connection: close\r\n")
+  for h in req.extra_headers {
+    let (name, value) = h
+    if !http::is_token(name) || llm_has_ctl_bytes(value) {
+      return Err(InvalidInput("invalid HTTP header"))
+    }
+    sb.write_string(name + ": " + value + "\r\n")
+  }
+  if m == "POST" {
+    sb.write_string("Content-Length: " + req.body.length().to_string() + "\r\n")
+  }
+  sb.write_string("\r\n")
+  if m == "POST" {
+    sb.write_string(req.body)
+  }
+  Ok(sb.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Connection abstraction (plain loopback HTTP via poller-bounded reads, or TLS)
+// ---------------------------------------------------------------------------
+
+struct LlmNetConn {
+  fd : Int
+  conn_tls : Option[tls::TlsConn]
+  poller : Option[net::Poller]
+}
+
+enum LlmReadStep {
+  Data(Bytes)
+  Eof
+  Timeout
+  Failed(String)
+}
+
+fn llm_conn_close(w : World, c : LlmNetConn) -> Unit {
+  match c.conn_tls {
+    Some(t) => tls::tls_close(w, t)
+    None => tcp_close(w, c.fd)
+  }
+  match c.poller {
+    Some(p) => net::poller_close(w, p)
+    None => ()
+  }
+}
+
+fn llm_plain_write_all(w : World, fd : Int, p : net::Poller, data : String, deadline : Int64) -> Result[Unit, String] {
+  let mut off = 0
+  while off < data.length() {
+    match net::tcp_write_nb_result(w, fd, data, off) {
+      net::IoResult::Bytes(n) => {
+        if n <= 0 {
+          return Err("socket write made no progress")
+        }
+        off += n
+      }
+      net::IoResult::WouldBlock => {
+        let rem = llm_remaining_ms(w, deadline)
+        if rem <= 0 {
+          return Err("timed out writing request")
+        }
+        net::poller_mod(w, p, fd, net::interest(false, true))
+        match net::poller_wait_result(w, p, rem) {
+          net::WaitResult::Ready(_) => ()
+          net::WaitResult::Timeout => return Err("timed out writing request")
+          net::WaitResult::Error => return Err("poll error while writing request")
+        }
+      }
+      net::IoResult::Eof => return Err("connection closed while writing request")
+      net::IoResult::Error => return Err("socket write error")
+    }
+  }
+  Ok(())
+}
+
+fn llm_conn_write_all(w : World, c : LlmNetConn, data : String, deadline : Int64) -> Result[Unit, String] {
+  match c.conn_tls {
+    Some(t) => {
+      match tls::tls_write(w, t, data) {
+        Ok(_) => Ok(())
+        Err(e) => Err("TLS write failed: " + e)
+      }
+    }
+    None => {
+      match c.poller {
+        Some(p) => llm_plain_write_all(w, c.fd, p, data, deadline)
+        None => Err("internal: plain connection without poller")
+      }
+    }
+  }
+}
+
+fn llm_conn_read(w : World, c : LlmNetConn, deadline : Int64) -> LlmReadStep {
+  let rem0 = llm_remaining_ms(w, deadline)
+  if rem0 <= 0 {
+    return LlmReadStep::Timeout
+  }
+  match c.conn_tls {
+    Some(t) => {
+      match tls::tls_read_bytes_result(w, t, 16384, rem0) {
+        tls::TlsReadResult::Data(b) => LlmReadStep::Data(b)
+        tls::TlsReadResult::Eof => LlmReadStep::Eof
+        tls::TlsReadResult::Timeout => LlmReadStep::Timeout
+        tls::TlsReadResult::Woken => LlmReadStep::Failed("TLS read woken")
+        tls::TlsReadResult::Error(e) => LlmReadStep::Failed("TLS read failed: " + e)
+      }
+    }
+    None => {
+      let p = match c.poller {
+        Some(p) => p
+        None => return LlmReadStep::Failed("internal: plain connection without poller")
+      }
+      net::poller_mod(w, p, c.fd, net::interest(true, false))
+      while true {
+        let sb = StringBuilder::with_capacity(16384)
+        match net::tcp_read_nb_result(w, c.fd, sb, 16384) {
+          net::IoResult::Bytes(_) => return LlmReadStep::Data(sb.to_bytes())
+          net::IoResult::Eof => return LlmReadStep::Eof
+          net::IoResult::Error => return LlmReadStep::Failed("socket read error")
+          net::IoResult::WouldBlock => {
+            let rem = llm_remaining_ms(w, deadline)
+            if rem <= 0 {
+              return LlmReadStep::Timeout
+            }
+            match net::poller_wait_result(w, p, rem) {
+              net::WaitResult::Ready(_) => ()
+              net::WaitResult::Timeout => return LlmReadStep::Timeout
+              net::WaitResult::Error => return LlmReadStep::Failed("poll error while reading")
+            }
+          }
+        }
+      }
+      LlmReadStep::Failed("unreachable")
+    }
+  }
+}
+
+fn llm_parse_content_length(v : String) -> Option[Int] {
+  let t = v.trim()
+  if t.length() == 0 || t.length() > 12 {
+    return None
+  }
+  for i in 0..t.length() {
+    if t[i] < 48 || t[i] > 57 {
+      return None
+    }
+  }
+  t.to_int()
+}
+
+fn llm_read_response(w : World, c : LlmNetConn, deadline : Int64, req : SafeHttpRequest) -> Result[SafeHttpResponse, LlmNetError] {
+  // ---- head ----
+  let acc = StringBuilder::with_capacity(4096)
+  let mut head = ""
+  let mut leftover = ""
+  let mut got_head = false
+  while !got_head {
+    match llm_conn_read(w, c, deadline) {
+      LlmReadStep::Data(b) => acc.write_bytes(b)
+      LlmReadStep::Eof => return Err(llm_net_err(LlmNetErrorKind::Fatal, "connection closed before a complete response head", true))
+      LlmReadStep::Timeout => return Err(llm_net_err(LlmNetErrorKind::Transient, "timed out waiting for response head", true))
+      LlmReadStep::Failed(e) => return Err(llm_net_err(LlmNetErrorKind::Fatal, e, true))
+    }
+    let s = acc.to_string()
+    let idx = s.index_of("\r\n\r\n")
+    if idx >= 0 {
+      head = s.slice(0, idx)
+      leftover = s.slice(idx + 4, s.length())
+      got_head = true
+    } else if s.length() > LLM_HTTP_HEAD_MAX_BYTES {
+      return Err(llm_net_err(LlmNetErrorKind::Fatal, "response head exceeds " + LLM_HTTP_HEAD_MAX_BYTES.to_string() + " bytes", true))
+    }
+  }
+  if head.length() > LLM_HTTP_HEAD_MAX_BYTES {
+    return Err(llm_net_err(LlmNetErrorKind::Fatal, "response head exceeds " + LLM_HTTP_HEAD_MAX_BYTES.to_string() + " bytes", true))
+  }
+  let parsed = match http::parse_response_head(head) {
+    Ok(h) => h
+    Err(e) => return Err(llm_net_err(LlmNetErrorKind::Fatal, "malformed HTTP response: " + e, true))
+  }
+  if parsed.status < 200 {
+    return Err(llm_net_err(LlmNetErrorKind::Fatal, "unexpected informational HTTP status " + parsed.status.to_string(), true))
+  }
+  let names : Array[String] = []
+  for n in parsed.names {
+    names.push(ascii_lower(n))
+  }
+  let values = parsed.values
+  let status = parsed.status
+  let ok_2xx = status >= 200 && status < 300
+  let no_body_status = status == 204 || status == 304
+  if !(req.read_body && ok_2xx) || no_body_status {
+    return Ok(SafeHttpResponse::{ status: status, header_names: names, header_values: values, body: "" })
+  }
+
+  // ---- framing headers ----
+  let mut content_length : Option[Int] = None
+  let mut chunked = false
+  for i in 0..names.length() {
+    let nm = names[i]
+    if nm == "content-length" {
+      let n = match llm_parse_content_length(values[i]) {
+        Some(n) => n
+        None => return Err(llm_net_err(LlmNetErrorKind::Fatal, "invalid Content-Length", true))
+      }
+      match content_length {
+        Some(prev) => {
+          if prev != n {
+            return Err(llm_net_err(LlmNetErrorKind::Fatal, "conflicting Content-Length headers", true))
+          }
+        }
+        None => ()
+      }
+      content_length = Some(n)
+    } else if nm == "transfer-encoding" {
+      if ascii_lower(values[i].trim()) == "chunked" {
+        chunked = true
+      } else {
+        return Err(llm_net_err(LlmNetErrorKind::Fatal, "unsupported Transfer-Encoding", true))
+      }
+    } else if nm == "content-encoding" {
+      let enc = ascii_lower(values[i].trim())
+      if enc != "identity" && enc.length() > 0 {
+        return Err(llm_net_err(LlmNetErrorKind::Fatal, "unsupported Content-Encoding", true))
+      }
+    }
+  }
+  if chunked && content_length is Some(_) {
+    return Err(llm_net_err(LlmNetErrorKind::Fatal, "both Content-Length and chunked Transfer-Encoding present", true))
+  }
+  let max = req.max_body_bytes
+
+  // ---- body ----
+  let out = StringBuilder::with_capacity(4096)
+  if chunked {
+    let dec = http::chunked_decoder_new()
+    let mut pending = leftover
+    let mut done = false
+    while !done {
+      if pending.length() > 0 {
+        let (st, _) = http::chunked_decoder_feed(dec, pending, 0, out)
+        if out.length() > max {
+          return Err(llm_net_err(LlmNetErrorKind::Fatal, "response body exceeded max_response_bytes (" + max.to_string() + ")", true))
+        }
+        if st < 0 {
+          return Err(llm_net_err(LlmNetErrorKind::Fatal, "malformed chunked response body", true))
+        }
+        if st == 1 {
+          done = true
+        }
+        pending = ""
+      }
+      if !done {
+        match llm_conn_read(w, c, deadline) {
+          LlmReadStep::Data(b) => pending = b.to_string()
+          LlmReadStep::Eof => return Err(llm_net_err(LlmNetErrorKind::Fatal, "connection closed inside chunked body", true))
+          LlmReadStep::Timeout => return Err(llm_net_err(LlmNetErrorKind::Fatal, "timed out reading response body", true))
+          LlmReadStep::Failed(e) => return Err(llm_net_err(LlmNetErrorKind::Fatal, e, true))
+        }
+      }
+    }
+  } else {
+    match content_length {
+      Some(n) => {
+        if n > max {
+          return Err(llm_net_err(LlmNetErrorKind::Fatal, "response body exceeded max_response_bytes (" + max.to_string() + ")", true))
+        }
+        out.write_string(if leftover.length() > n { leftover.slice(0, n) } else { leftover })
+        while out.length() < n {
+          match llm_conn_read(w, c, deadline) {
+            LlmReadStep::Data(b) => {
+              let chunk = b.to_string()
+              let room = n - out.length()
+              out.write_string(if chunk.length() > room { chunk.slice(0, room) } else { chunk })
+            }
+            LlmReadStep::Eof => return Err(llm_net_err(LlmNetErrorKind::Fatal, "connection closed before full Content-Length body", true))
+            LlmReadStep::Timeout => return Err(llm_net_err(LlmNetErrorKind::Fatal, "timed out reading response body", true))
+            LlmReadStep::Failed(e) => return Err(llm_net_err(LlmNetErrorKind::Fatal, e, true))
+          }
+        }
+      }
+      None => {
+        out.write_string(leftover)
+        let mut eof = false
+        while !eof {
+          if out.length() > max {
+            return Err(llm_net_err(LlmNetErrorKind::Fatal, "response body exceeded max_response_bytes (" + max.to_string() + ")", true))
+          }
+          match llm_conn_read(w, c, deadline) {
+            LlmReadStep::Data(b) => out.write_bytes(b)
+            LlmReadStep::Eof => eof = true
+            LlmReadStep::Timeout => return Err(llm_net_err(LlmNetErrorKind::Fatal, "timed out reading response body", true))
+            LlmReadStep::Failed(e) => return Err(llm_net_err(LlmNetErrorKind::Fatal, e, true))
+          }
+        }
+        if out.length() > max {
+          return Err(llm_net_err(LlmNetErrorKind::Fatal, "response body exceeded max_response_bytes (" + max.to_string() + ")", true))
+        }
+      }
+    }
+  }
+  let text = out.to_string()
+  if !llm_is_valid_utf8(text) {
+    return Err(llm_net_err(LlmNetErrorKind::Fatal, "response body is not valid UTF-8", true))
+  }
+  Ok(SafeHttpResponse::{ status: status, header_names: names, header_values: values, body: text })
+}
+
+fn llm_dial_vetted(w : World, addrs : Array[String], port : Int, deadline : Int64) -> Result[Int, LlmNetError] {
+  let mut first_err = ""
+  for ip in addrs {
+    let rem = llm_remaining_ms(w, deadline)
+    if rem <= 0 {
+      return Err(llm_net_err(LlmNetErrorKind::Transient, "timed out connecting", false))
+    }
+    match dial::tcp_connect_timeout(w, ip, port, rem) {
+      Ok(fd) => return Ok(fd)
+      Err(e) => {
+        if first_err.length() == 0 {
+          first_err = e.message
+        }
+      }
+    }
+  }
+  Err(llm_net_err(LlmNetErrorKind::Transient, "connect failed: " + first_err, false))
+}
+
+/// One HTTP exchange over the restricted transport. Never follows redirects, never uses a proxy.
+pub fn safe_http_request(w : World, req : SafeHttpRequest) -> Result[SafeHttpResponse, LlmNetError] {
+  let target = match validate_endpoint_url(req.target.url, req.allow_insecure_local_test) {
+    Ok(t) => t
+    Err(e) => return Err(llm_net_err(LlmNetErrorKind::Ssrf, core_error_message(e), false))
+  }
+  let wire = match build_http_request(SafeHttpRequest::{ ..req, target: target }) {
+    Ok(s) => s
+    Err(e) => return Err(llm_net_err(LlmNetErrorKind::Fatal, core_error_message(e), false))
+  }
+  let host = target.host
+  let strict_loopback = req.allow_insecure_local_test && llm_is_loopback_host(host)
+  let deadline = clock_now_ms(w) + req.timeout_ms.to_int64()
+
+  // 1. Resolve once, vet every address.
+  let resolved : Array[String] = if llm_is_ip_literal_host(host) {
+    [host]
+  } else {
+    let resolve = req.resolver
+    match resolve(w, host) {
+      Ok(a) => a
+      Err(e) => return Err(llm_net_err(LlmNetErrorKind::Transient, "DNS resolution failed for " + host + ": " + e, false))
+    }
+  }
+  let addrs = match vet_resolved_addrs(host, resolved, strict_loopback) {
+    Ok(a) => a
+    Err(m) => return Err(llm_net_err(LlmNetErrorKind::Ssrf, m, false))
+  }
+
+  // 2. Dial the vetted numeric IP directly.
+  let fd = match llm_dial_vetted(w, addrs, target.port, deadline) {
+    Ok(f) => f
+    Err(e) => return Err(e)
+  }
+
+  // 3. TLS (original hostname for SNI + verification) or bounded plain socket.
+  let conn = if target.scheme == "https" {
+    let cfg = tls::TlsConfig::{
+      verify_cert: true,
+      connect_timeout_ms: llm_remaining_ms(w, deadline),
+      read_timeout_ms: 0,
+      write_timeout_ms: llm_remaining_ms(w, deadline),
+      alpn: ["http/1.1"],
+    }
+    if cfg.connect_timeout_ms <= 0 {
+      tcp_close(w, fd)
+      return Err(llm_net_err(LlmNetErrorKind::Transient, "timed out before TLS handshake", false))
+    }
+    match tls::tls_wrap_fd_with(w, fd, host, target.port, cfg) {
+      Ok(t) => LlmNetConn::{ fd: fd, conn_tls: Some(t), poller: None }
+      Err(e) => {
+        tcp_close(w, fd)
+        return Err(llm_net_err(LlmNetErrorKind::Transient, "TLS handshake with " + host + " failed: " + e, false))
+      }
+    }
+  } else {
+    let p = match net::poller_new(w) {
+      Ok(p) => p
+      Err(e) => {
+        tcp_close(w, fd)
+        return Err(llm_net_err(LlmNetErrorKind::Fatal, "poller: " + e, false))
+      }
+    }
+    let nb = net::tcp_set_nonblock_result(w, fd, true)
+    if nb.is_err() || !net::poller_add(w, p, fd, net::interest(true, false)) {
+      net::poller_close(w, p)
+      tcp_close(w, fd)
+      return Err(llm_net_err(LlmNetErrorKind::Fatal, "failed to prepare plain socket", false))
+    }
+    LlmNetConn::{ fd: fd, conn_tls: None, poller: Some(p) }
+  }
+
+  // 4. Exchange.
+  match llm_conn_write_all(w, conn, wire, deadline) {
+    Ok(_) => ()
+    Err(e) => {
+      llm_conn_close(w, conn)
+      let timed_out = e.contains("timed out")
+      return Err(llm_net_err(if timed_out { LlmNetErrorKind::Transient } else { LlmNetErrorKind::Fatal }, e, true))
+    }
+  }
+  let res = llm_read_response(w, conn, deadline, req)
+  llm_conn_close(w, conn)
+  res
+}
+
+// ---------------------------------------------------------------------------
+// Retry-After parsing (delta seconds or HTTP-date), capped at 10s like Rust.
+// ---------------------------------------------------------------------------
+
+fn llm_month_index(m : String) -> Int {
+  let names = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+  let l = ascii_lower(m)
+  for i in 0..12 {
+    if names[i] == l {
+      return i + 1
+    }
+  }
+  0
+}
+
+fn llm_days_from_civil(y0 : Int, m : Int, d : Int) -> Int64 {
+  let y = if m <= 2 { y0 - 1 } else { y0 }
+  let era = (if y >= 0 { y } else { y - 399 }) / 400
+  let yoe = y - era * 400
+  let mp = (m + 9) % 12
+  let doy = (153 * mp + 2) / 5 + d - 1
+  let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+  (era.to_int64() * 146097L) + doe.to_int64() - 719468L
+}
+
+fn llm_parse_clock(s : String) -> Option[Int] {
+  let parts = s.split(":")
+  if parts.length() < 2 || parts.length() > 3 {
+    return None
+  }
+  let hh = parts[0].to_int()?
+  let mm = parts[1].to_int()?
+  let ss = if parts.length() == 3 { parts[2].to_int()? } else { 0 }
+  if hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 60 {
+    return None
+  }
+  Some(hh * 3600 + mm * 60 + ss)
+}
+
+/// `Sun, 06 Nov 1994 08:49:37 GMT` (also numeric zones such as `+0000`) -> epoch seconds.
+pub fn parse_http_date_epoch(raw : String) -> Option[Int64] {
+  let t = raw.trim()
+  let mut rest = t
+  let comma = t.index_of(",")
+  if comma >= 0 {
+    rest = t.slice(comma + 1, t.length()).trim()
+  }
+  let toks : Array[String] = []
+  for p in rest.split(" ") {
+    if p.length() > 0 {
+      toks.push(p)
+    }
+  }
+  if toks.length() < 4 {
+    return None
+  }
+  let day = toks[0].to_int()?
+  let mon = llm_month_index(toks[1])
+  let year = toks[2].to_int()?
+  let secs = llm_parse_clock(toks[3])?
+  if mon == 0 || day < 1 || day > 31 || year < 1970 || year > 9999 {
+    return None
+  }
+  let mut off = 0
+  if toks.length() >= 5 {
+    let z = toks[4]
+    if z.length() == 5 && (z[0] == 43 || z[0] == 45) {
+      let zh = z.slice(1, 3).to_int()?
+      let zm = z.slice(3, 5).to_int()?
+      off = zh * 3600 + zm * 60
+      if z[0] == 45 {
+        off = -off
+      }
+    }
+  }
+  Some(llm_days_from_civil(year, mon, day) * 86400L + secs.to_int64() - off.to_int64())
+}
+
+/// Returns the delay in ms (capped at `LLM_MAX_RETRY_AFTER_MS`), or None when absent/unparseable.
+pub fn parse_retry_after_ms(raw : String, now_epoch_secs : Int64) -> Option[Int] {
+  let t = raw.trim()
+  if t.length() == 0 {
+    return None
+  }
+  let mut all_digits = true
+  for i in 0..t.length() {
+    if t[i] < 48 || t[i] > 57 {
+      all_digits = false
+    }
+  }
+  if all_digits {
+    if t.length() > 9 {
+      return Some(LLM_MAX_RETRY_AFTER_MS)
+    }
+    let secs = t.to_int()?
+    let ms = secs * 1000
+    return Some(if ms > LLM_MAX_RETRY_AFTER_MS { LLM_MAX_RETRY_AFTER_MS } else { ms })
+  }
+  let target = parse_http_date_epoch(t)?
+  let delta = target - now_epoch_secs
+  if delta <= 0L {
+    return Some(0)
+  }
+  if delta >= 10L {
+    return Some(LLM_MAX_RETRY_AFTER_MS)
+  }
+  Some(delta.to_int() * 1000)
+}

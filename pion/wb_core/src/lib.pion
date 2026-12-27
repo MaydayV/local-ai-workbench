@@ -1,0 +1,9 @@
+pub fn version() -> String {
+  "0.1.2-pion"
+}
+
+test "wb_core_smoke" {
+  if version() != "0.1.2-pion" {
+    panic("bad version")
+  }
+}

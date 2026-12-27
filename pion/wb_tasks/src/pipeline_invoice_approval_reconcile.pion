@@ -1,0 +1,542 @@
+import "wb_core"
+import "json"
+
+fn approval_pages(raw : String) -> Result[Array[json::JsonValue],wb_core::CoreError] {
+  match json::parse(raw) {
+    Ok(json::JArr(items)) => Ok(items)
+    Ok(v) => Ok([v])
+    Err(_) => {
+      let pages : Array[json::JsonValue] = []
+      for line in raw.split("\n") {
+        if line.trim().is_empty() { continue }
+        match json::parse(line) {
+          Ok(v) => pages.push(v)
+          Err(_) => return Err(wb_core::Proc("invalid approval instances initiated JSON line"))
+        }
+      }
+      if pages.is_empty() { return Err(wb_core::Proc("empty approval instances initiated output")) }
+      Ok(pages)
+    }
+  }
+}
+
+fn map_feishu_approval_status(status : String) -> Option[String] {
+  match approval_upper(status.trim()) {
+    "APPROVED" => Some("approved")
+    "REJECTED" | "CANCELED" | "CANCELLED" | "DELETED" | "REVERTED" => Some("rejected")
+    _ => None
+  }
+}
+
+struct PendingReconcileCursor {
+  mut win_start : Int64
+  mut win_end : Int64
+  mut page_token : String
+  matches : Map[String, (String, String, Bool)] // bid -> (instance_code, status, is_exact_uuid)
+  ambiguous : Map[String, Bool]
+}
+
+fn pending_reconcile_cursor_load(store : wb_core::Store) -> Result[PendingReconcileCursor, wb_core::CoreError] {
+  let cur = PendingReconcileCursor::{
+    win_start: 0L,
+    win_end: 0L,
+    page_token: "",
+    matches: Map::new(),
+    ambiguous: Map::new(),
+  }
+  if wb_core::get_kv(store, "inv_pending_reconcile_state")? is Some(raw) {
+    if !raw.trim().is_empty() {
+      let obj = col_json(raw)
+      cur.win_start = col_num(obj, "win_start")
+      cur.win_end = col_num(obj, "win_end")
+      cur.page_token = col_str(obj, "page_token").trim()
+      if col_get(obj, "matches") is json::JObj(fields) {
+        for f in fields {
+          let ic = col_str(f.value, "instance_code").trim()
+          let st = col_str(f.value, "status").trim()
+          let ex = col_bool(f.value, "exact")
+          if !ic.is_empty() && !st.is_empty() {
+            cur.matches.set(f.key, (ic, st, ex))
+          }
+        }
+      }
+      for a in col_arr(col_get(obj, "ambiguous")) {
+        let bid = col_scalar(a).trim()
+        if !bid.is_empty() { cur.ambiguous.set(bid, true) }
+      }
+    }
+  }
+  Ok(cur)
+}
+
+fn pending_reconcile_cursor_save(store : wb_core::Store, cur : PendingReconcileCursor) -> Result[Unit, wb_core::CoreError] {
+  let mfields : Array[json::JsonField] = []
+  for bid in cur.matches.keys() {
+    if cur.matches.get(bid) is Some(entry) {
+      mfields.push(json::field(bid, json::JObj([
+        json::field("instance_code", json::JStr(entry.0)),
+        json::field("status", json::JStr(entry.1)),
+        json::field("exact", json::JBool(entry.2)),
+      ])))
+    }
+  }
+  let amb : Array[json::JsonValue] = []
+  for bid in cur.ambiguous.keys() {
+    amb.push(json::JStr(bid))
+  }
+  let raw = json::stringify(json::JObj([
+    json::field("win_start", json::JInt(cur.win_start)),
+    json::field("win_end", json::JInt(cur.win_end)),
+    json::field("page_token", json::JStr(cur.page_token)),
+    json::field("matches", json::JObj(mfields)),
+    json::field("ambiguous", json::JArr(amb)),
+  ]))
+  wb_core::set_kv(store, "inv_pending_reconcile_state", raw)
+}
+
+fn pending_reconcile_cursor_clear(store : wb_core::Store) -> Result[Unit, wb_core::CoreError] {
+  wb_core::set_kv(store, "inv_pending_reconcile_state", "")
+}
+
+/// Direct OpenAPI `GET /open-apis/approval/v4/instances` enforces max 10h per query window (A-F3 / R2-F3).
+/// Slices `[earliest_epoch - 3600, now + 600]` into <=9h windows with persisted `(win_start, win_end, page_token)`
+/// so truncated windows resume at the exact next page on the following tick, and progress is committed ONLY
+/// after detail verification succeeds.
+fn approval_candidates_direct_step(
+  w : World,
+  ctx : TaskContext,
+  code : String,
+  earliest_epoch : Int64,
+  cur : PendingReconcileCursor,
+) -> Result[(Array[String], Bool, Int64, Int64, String), wb_core::CoreError] {
+  let codes : Array[String] = []
+  let win_secs = 32400L // 9h (< 10h official Feishu max)
+  let floor_epoch = if earliest_epoch > 3600L { earliest_epoch - 3600L } else { 1L }
+  let default_ceil = ctx.now_epoch_secs + 600L
+
+  let mut cur_end = if cur.win_end > floor_epoch && cur.win_end <= default_ceil { cur.win_end } else { default_ceil }
+  let mut cur_start = if cur.page_token.length() > 0 && cur.win_start >= floor_epoch && cur.win_start < cur_end {
+    cur.win_start
+  } else if cur_end - win_secs > floor_epoch {
+    cur_end - win_secs
+  } else {
+    floor_epoch
+  }
+  let mut next_page_tok = if cur.win_end == cur_end && cur.win_start == cur_start { cur.page_token } else { "" }
+
+  let mut truncated = false
+  let mut windows_done = 0
+  let seen_tokens : Array[String] = []
+
+  while cur_end > floor_epoch {
+    if windows_done >= 12 {
+      truncated = true
+      break
+    }
+    windows_done += 1
+    let start_ms = (cur_start * 1000L).to_string()
+    let end_ms = (cur_end * 1000L).to_string()
+    seen_tokens.clear()
+    if !next_page_tok.is_empty() { seen_tokens.push(next_page_tok) }
+
+    let mut window_incomplete = false
+    for page_i in 0..10 {
+      let query : Array[(String, String)] = [
+        ("approval_code", code),
+        ("start_time", start_ms),
+        ("end_time", end_ms),
+        ("page_size", "100"),
+      ]
+      if !next_page_tok.is_empty() { query.push(("page_token", next_page_tok)) }
+      let page = approval_direct_bot_json(w, ctx, "GET", "/open-apis/approval/v4/instances", query, "", 30000)?
+      let data = approval_data(page)
+      for item in col_arr(col_alias(data, ["instance_code_list", "instances", "items", "instance_list"])) {
+        let id = match item { json::JStr(s) => s.trim(), _ => col_str(item, "instance_code").trim() }
+        if !id.is_empty() && !codes.contains(id) { codes.push(id) }
+      }
+      let has_more = wb_core::json_opt_bool(data, "has_more", false)
+      if !has_more {
+        next_page_tok = ""
+        break
+      }
+      let tok = col_str(data, "page_token").trim()
+      if tok.is_empty() || seen_tokens.contains(tok) {
+        return Err(wb_core::Proc("feishu approval instances list returned empty or duplicate page_token while has_more=true"))
+      }
+      seen_tokens.push(tok)
+      next_page_tok = tok
+      if page_i == 9 {
+        // R2-F3: Preserve exact current window + next page_token without advancing cur_end!
+        window_incomplete = true
+        truncated = true
+        break
+      }
+    }
+    if window_incomplete {
+      break
+    }
+    // Window fully drained; move to the immediately preceding window.
+    cur_end = cur_start
+    cur_start = if cur_end - win_secs > floor_epoch { cur_end - win_secs } else { floor_epoch }
+    next_page_tok = ""
+  }
+  Ok((codes, truncated, cur_start, cur_end, next_page_tok))
+}
+
+fn approval_candidates_lark(w : World, ctx : TaskContext, code : String) -> Result[Array[String], wb_core::CoreError] {
+  let codes : Array[String] = []
+  let out = approval_command(w,ctx,["approval","instances","initiated","--definition-code",code,
+    "--as","user","--page-all","--page-limit","5","--json"],30000,4194304)?
+  for page in approval_pages(out)? {
+    approval_check(page,"approval instances initiated")?
+    for item in col_arr(col_alias(approval_data(page),["instances","items","instance_list"])) {
+      let id = match item { json::JStr(s) => s.trim(), _ => col_str(item,"instance_code").trim() }
+      if !id.is_empty() && codes.length() < 200 && !codes.contains(id) { codes.push(id) }
+    }
+  }
+  Ok(codes)
+}
+
+fn approval_get_instance_detail(w : World, ctx : TaskContext, instance_code : String) -> Result[json::JsonValue, wb_core::CoreError] {
+  if wb_core::feishu_is_direct_api(ctx.config.channels.feishu) {
+    approval_direct_bot_json(
+      w, ctx, "GET", "/open-apis/approval/v4/instances/" + wb_core::feishu_url_encode(instance_code), [], "", 30000,
+    )
+  } else {
+    approval_json(w, ctx, ["approval", "instances", "get", "--instance-code", instance_code, "--as", "user", "--json"], 30000, 2097152)
+  }
+}
+
+/// Strictly verifies returned approval instance detail matches requested instance_code, definition, and starter (A-F4).
+/// In `direct_api` mode all three fields MUST be non-empty and exact matches; in `lark_cli` mode missing
+/// instance_code/approval_code or mismatched starter is rejected.
+fn approval_detail_identity_matches(
+  ctx : TaskContext,
+  data : json::JsonValue,
+  requested_code : String,
+  expected_def : String,
+) -> Bool {
+  let direct = wb_core::feishu_is_direct_api(ctx.config.channels.feishu)
+  let instance = col_str(data, "instance_code").trim()
+  let def = col_str(data, "approval_code").trim()
+  let expected_uid = ctx.config.channels.feishu.user_open_id.trim()
+  let starter = col_first([col_str(data, "open_id").trim(), col_str(col_get(data, "start_user"), "open_id").trim()])
+  if direct {
+    if instance.is_empty() || instance != requested_code { return false }
+    if def.is_empty() || def != expected_def { return false }
+    if expected_uid.is_empty() || starter.is_empty() || starter != expected_uid { return false }
+    return true
+  }
+  if !instance.is_empty() && instance != requested_code { return false }
+  if !def.is_empty() && def != expected_def { return false }
+  if !expected_uid.is_empty() && !starter.is_empty() && starter != expected_uid { return false }
+  true
+}
+
+fn approval_tag_byte(c : Int) -> Bool {
+  col_alnum(c) || c == 95 || c == 45
+}
+
+// Form markers are a fallback for older definitions. A prefix of another batch
+// identifier, or an item description conflicting with an explicit UUID, is not evidence.
+fn approval_form_marker(form : String, tag : String) -> Bool {
+  if tag.is_empty() { return false }
+  let mut pos = 0
+  while pos < form.length() {
+    let offset = form.slice(pos,form.length()).index_of(tag)
+    if offset < 0 { return false }
+    let start = pos+offset
+    pos = start+tag.length()
+    if (start == 0 || !approval_tag_byte(form[start-1])) &&
+      (pos == form.length() || !approval_tag_byte(form[pos])) { return true }
+  }
+  false
+}
+
+/// Returns `2` for exact UUID/batch_id match, `1` for fallback form-marker match, `0` for no match (R2-F4).
+fn approval_match_kind(data : json::JsonValue, bid : String, uuid : String) -> Int {
+  let live_uuid = wb_core::ascii_lower(col_str(data,"uuid").trim())
+  let live_batch = col_str(data,"batch_id").trim()
+  if !live_uuid.is_empty() || !live_batch.is_empty() {
+    if (live_uuid.is_empty() || live_uuid == uuid) && (live_batch.is_empty() || live_batch == bid) {
+      return 2
+    }
+    return 0
+  }
+  let form = match col_get(data,"form") { json::JStr(raw) => raw, obj => json::stringify(obj) }
+  if approval_form_marker(form,bid) || approval_form_marker(form,uuid) { 1 } else { 0 }
+}
+
+fn approval_match(data : json::JsonValue, bid : String, uuid : String) -> Bool {
+  approval_match_kind(data, bid, uuid) > 0
+}
+
+fn approval_lookup(
+  w : World,
+  ctx : TaskContext,
+  store : wb_core::Store,
+  batches : Map[String,String],
+  earliest_epoch : Int64,
+) -> Result[(Map[String,(String,String)], Bool),wb_core::CoreError] {
+  let out_matches : Map[String,(String,String)] = Map::new()
+  if batches.length() == 0 { return Ok((out_matches, false)) }
+  let definition = approval_definition(ctx)?
+  let direct = wb_core::feishu_is_direct_api(ctx.config.channels.feishu)
+  let cur = if direct {
+    pending_reconcile_cursor_load(store)?
+  } else {
+    PendingReconcileCursor::{ win_start: 0L, win_end: 0L, page_token: "", matches: Map::new(), ambiguous: Map::new() }
+  }
+  let (cand_codes, truncated, next_start, next_end, next_tok) = if direct {
+    approval_candidates_direct_step(w, ctx, definition, earliest_epoch, cur)?
+  } else {
+    (approval_candidates_lark(w, ctx, definition)?, false, 0L, 0L, "")
+  }
+  let hits : Array[(String, Bool)] = []
+  for code in cand_codes {
+    let detail = approval_get_instance_detail(w, ctx, code)?
+    let data = approval_data(detail)
+    if !approval_detail_identity_matches(ctx, data, code, definition) { continue }
+    let status = map_feishu_approval_status(col_str(data,"status")).unwrap_or("submitted")
+    hits.clear()
+    for bid in batches.keys() {
+      let mk = approval_match_kind(data, bid, batches.get(bid).unwrap_or(""))
+      if mk > 0 { hits.push((bid, mk == 2)) }
+    }
+    if hits.length() == 1 {
+      let (bid, is_exact) = hits[0]
+      if cur.matches.get(bid) is Some(prev) {
+        if prev.0 != code {
+          // A-F4 / R2-F4: Non-unique match across distinct instances -> mark ambiguous & refuse to reconcile.
+          cur.ambiguous.set(bid, true)
+        }
+      } else {
+        cur.matches.set(bid, (code, status, is_exact))
+      }
+    }
+  }
+  // R2-F3: Commit window/page cursor & accumulated match evidence ONLY AFTER all detail fetches succeeded!
+  if direct {
+    if truncated {
+      cur.win_start = next_start
+      cur.win_end = next_end
+      cur.page_token = next_tok
+      pending_reconcile_cursor_save(store, cur)?
+    } else {
+      pending_reconcile_cursor_clear(store)?
+    }
+  }
+  // R2-F4: While scan is truncated, NEVER unlock pending_submit via fallback form-marker match!
+  // Only expose matches once full scan completes (or exact UUID matches if non-ambiguous, while still keeping truncated=true).
+  for bid in cur.matches.keys() {
+    if cur.ambiguous.get(bid).is_some() { continue }
+    if cur.matches.get(bid) is Some(entry) {
+      if !truncated || entry.2 {
+        out_matches.set(bid, (entry.0, entry.1))
+      }
+    }
+  }
+  Ok((out_matches, truncated))
+}
+
+pub fn reconcile_pending_submit(w : World, ctx : TaskContext, store : wb_core::Store) -> Result[Array[ReconcileOutcome],wb_core::CoreError] {
+  let pending = inv_select(store,"SELECT id,batch_id,updated_at FROM invoice_jobs WHERE status='pending_submit' ORDER BY id",[],3)?
+  let outcomes : Array[ReconcileOutcome] = []
+  let batches : Map[String,String] = Map::new()
+  let mut earliest_epoch = ctx.now_epoch_secs - 72L * 3600L
+  let mut saw_ts = false
+  for row in pending {
+    let id = row[0].to_int64().unwrap_or(0L)
+    let bid = row[1]
+    if wb_core::parse_rfc3339_epoch_secs(row[2].trim()) is Some(ts) {
+      if !saw_ts || ts < earliest_epoch {
+        earliest_epoch = ts
+        saw_ts = true
+      }
+    }
+    outcomes.push(ReconcileOutcome::{job_id:id,batch_id:bid,resolved:false,new_status:"pending_submit",approval_instance_code:""})
+    if !bid.trim().is_empty() { batches.set(bid,batch_id_to_uuid(bid)) }
+  }
+  if pending.is_empty() || inv_dry(ctx) { return Ok(outcomes) }
+  let (matches, truncated) = approval_lookup(w,ctx,store,batches,earliest_epoch)?
+  if matches.length() == 0 {
+    if truncated {
+      return Err(wb_core::Proc("pending_submit reconciliation window/page budget exhausted; keeping pending_submit fence for next tick"))
+    }
+    return Ok(outcomes)
+  }
+  let now = wb_core::now_rfc3339_local(w)
+  let resolved : Map[String,Array[Int64]] = Map::new()
+  inv_tx(store,fn(db : wb_core::SqliteDb) -> Result[Unit,wb_core::CoreError] {
+    for i in 0..outcomes.length() {
+      let row = outcomes[i]
+      if matches.get(row.batch_id) is Some(found) {
+        let (code,status) = found
+        // A manual unlock/retry may have changed the batch during the remote reads.
+        if inv_exec(db,"UPDATE invoice_jobs SET status=?,approval_instance_code=?,excel_writeback_status='deferred_locked',updated_at=? "+
+          "WHERE id=? AND batch_id=? AND status='pending_submit'",[IT(status),IT(code),IT(now),INum(row.job_id),IT(row.batch_id)])? != 1 {
+          continue
+        }
+        let ids = resolved.get(row.batch_id).unwrap_or([])
+        ids.push(row.job_id)
+        resolved.set(row.batch_id,ids)
+        outcomes[i] = ReconcileOutcome::{..row,resolved:true,new_status:status,approval_instance_code:code}
+      }
+    }
+    Ok(())
+  })?
+  for bid in resolved.keys() {
+    if matches.get(bid) is Some(found) {
+      let _ = backfill_jobs_excel_or_queue_compensation(w,ctx,store,resolved.get(bid).unwrap_or([]),found.1,found.0)?
+    }
+  }
+  // R2-F4: Always report incomplete reconciliation when truncated so caller knows pending scan continues next tick.
+  if truncated {
+    return Err(wb_core::Proc("pending_submit reconciliation partially scanned (window/page budget reached); remaining batches deferred to next tick"))
+  }
+  Ok(outcomes)
+}
+
+/// R2-F2: Handles an app-level `approval_instance` push event (which omits starter open_id)
+/// by checking local ledger ownership and verifying remote instance detail (instance_code + approval_code + starter open_id)
+/// before applying any terminal status update.
+pub fn verify_and_handle_approval_status_event(
+  w : World,
+  ctx : TaskContext,
+  store : wb_core::Store,
+  instance_code : String,
+  _hint_status : String,
+) -> Result[Int, wb_core::CoreError] {
+  let code = instance_code.trim()
+  if code.is_empty() || inv_dry(ctx) { return Ok(0) }
+  let known = inv_select(
+    store,
+    "SELECT 1 FROM invoice_jobs WHERE approval_instance_code=?1 AND status IN ('submitted','pending_submit') LIMIT 1",
+    [IT(code)],
+    1,
+  )?
+  if known.is_empty() { return Ok(0) }
+  let definition = approval_definition(ctx)?
+  let detail = approval_get_instance_detail(w, ctx, code)?
+  let data = approval_data(detail)
+  if !approval_detail_identity_matches(ctx, data, code, definition) {
+    return Ok(0)
+  }
+  let live_status = col_str(data, "status").trim()
+  if map_feishu_approval_status(live_status).is_none() {
+    return Ok(0)
+  }
+  handle_approval_status_event(w, ctx, store, code, live_status)
+}
+
+pub fn handle_approval_status_event(w : World, ctx : TaskContext, store : wb_core::Store, instance_code : String,
+  feishu_status : String) -> Result[Int,wb_core::CoreError] {
+  let code = instance_code.trim()
+  if code.is_empty() { return Err(wb_core::InvalidInput("approval status event missing instance_code")) }
+  let status = match map_feishu_approval_status(feishu_status) { Some(s) => s, None => return Ok(0) }
+  if inv_dry(ctx) { return Ok(0) }
+  let now = wb_core::now_rfc3339_local(w)
+  let ids = inv_tx(store,fn(db : wb_core::SqliteDb) -> Result[Array[Int64],wb_core::CoreError] {
+    let updated : Array[Int64] = []
+    for row in inv_rows(db,"UPDATE invoice_jobs SET status=?,excel_writeback_status='deferred_locked',updated_at=? "+
+      "WHERE approval_instance_code=? AND status IN ('submitted','pending_submit') RETURNING id",[IT(status),IT(now),IT(code)],1)? {
+      updated.push(row[0].to_int64().unwrap_or(0L))
+    }
+    updated.sort()
+    Ok(updated)
+  })?
+  if ids.is_empty() { return Ok(0) }
+  let _ = backfill_jobs_excel_or_queue_compensation(w,ctx,store,ids,status,code)?
+  let (priority,title,verb) = if status == "approved" { ("P2","报销审批已通过：","已通过") }
+    else { ("P1","报销审批未通过/已撤回：","未通过或已撤回") }
+  let label = match approval_upper(feishu_status.trim()) {
+    "APPROVED" => "已通过"
+    "REJECTED" => "已拒绝"
+    "CANCELED" | "CANCELLED" => "已撤回"
+    "DELETED" => "已删除"
+    _ => feishu_status.trim()
+  }
+  let req = wb_core::NotifyRequest::{dedup_key:"inv-approval-"+code+"-"+status,channel:"invoice",priority:priority,title:title+code,
+    body_summary:"飞书审批单 "+code+" 状态变更为"+label+"（"+verb+"），已更新 "+ids.length().to_string()+" 条报销记录并触发台账回填。",
+    is_hard_p0:false,dry_run:false}
+  let _ = wb_core::dispatch_at(w,ctx.notifier,store,wb_core::notify_settings_from_config(ctx.config),ctx.assistant_home,req,
+    wb_core::notify_time_new(ctx.now_epoch_secs,col_offset(ctx.now_rfc3339)))?
+  Ok(ids.length())
+}
+
+pub struct SubmittedReconcileReport {
+  pub updated : Int
+  pub attempted : Int
+  pub failed : Int
+  pub last_error : String
+}
+
+/// F11 / A-F4 / A-F5: Low-frequency terminal reconciliation for `submitted` approval instances with
+/// round-robin cursor rotation, strict instance/definition/starter verification, and partial-failure reporting.
+pub fn reconcile_submitted_approvals(w : World, ctx : TaskContext, store : wb_core::Store) -> Result[SubmittedReconcileReport, wb_core::CoreError] {
+  if inv_dry(ctx) {
+    return Ok(SubmittedReconcileReport::{ updated: 0, attempted: 0, failed: 0, last_error: "" })
+  }
+  let cursor = wb_core::get_kv(store, "inv_submitted_reconcile_cursor")?.unwrap_or("").trim()
+  let mut rows = if cursor.is_empty() {
+    inv_select(
+      store,
+      "SELECT DISTINCT approval_instance_code FROM invoice_jobs WHERE status='submitted' AND approval_instance_code!='' ORDER BY approval_instance_code LIMIT 20",
+      [], 1,
+    )?
+  } else {
+    inv_select(
+      store,
+      "SELECT DISTINCT approval_instance_code FROM invoice_jobs WHERE status='submitted' AND approval_instance_code!='' AND approval_instance_code > ?1 ORDER BY approval_instance_code LIMIT 20",
+      [IT(cursor)], 1,
+    )?
+  }
+  let mut wrapped = false
+  if rows.is_empty() && !cursor.is_empty() {
+    wrapped = true
+    rows = inv_select(
+      store,
+      "SELECT DISTINCT approval_instance_code FROM invoice_jobs WHERE status='submitted' AND approval_instance_code!='' ORDER BY approval_instance_code LIMIT 20",
+      [], 1,
+    )?
+  }
+  if rows.is_empty() {
+    let _ = wb_core::set_kv(store, "inv_submitted_reconcile_cursor", "")
+    return Ok(SubmittedReconcileReport::{ updated: 0, attempted: 0, failed: 0, last_error: "" })
+  }
+  let definition = approval_definition(ctx)?
+  let mut updated_total = 0
+  let mut attempted = 0
+  let mut failed = 0
+  let mut last_error = ""
+  let mut last_code = ""
+  for row in rows {
+    let inst_code = row[0].trim()
+    if inst_code.is_empty() { continue }
+    attempted += 1
+    last_code = inst_code
+    let detail = match approval_get_instance_detail(w, ctx, inst_code) {
+      Ok(d) => d
+      Err(e) => {
+        failed += 1
+        last_error = col_error(e)
+        continue
+      }
+    }
+    let data = approval_data(detail)
+    // A-F4: Strict match on returned instance_code, approval_code, and starter open_id.
+    if !approval_detail_identity_matches(ctx, data, inst_code, definition) {
+      failed += 1
+      last_error = "approval detail identity/instance_code mismatch for " + inst_code
+      continue
+    }
+    let live_status = col_str(data, "status").trim()
+    if map_feishu_approval_status(live_status).is_some() {
+      updated_total += handle_approval_status_event(w, ctx, store, inst_code, live_status)?
+    }
+  }
+  // Advance cursor to last attempted instance_code, wrapping to "" if batch had <20 entries.
+  let next_cursor = if rows.length() < 20 && !wrapped { "" } else { last_code }
+  let _ = wb_core::set_kv(store, "inv_submitted_reconcile_cursor", next_cursor)
+  Ok(SubmittedReconcileReport::{ updated: updated_total, attempted: attempted, failed: failed, last_error: last_error })
+}

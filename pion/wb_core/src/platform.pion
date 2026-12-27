@@ -1,0 +1,652 @@
+///| Safe Pion wrappers over csrc/wb_platform.c (R4, R7, R9).
+
+import "fs"
+import "os"
+
+extern "C" fn c_wb_open_lock_nofollow(path : Ptr, nonblocking : Int) -> Int = "wb_open_lock_nofollow"
+extern "C" fn c_wb_unlock_close(fd : Int) -> Unit = "wb_unlock_close"
+extern "C" fn c_wb_chmod_path(path : Ptr, mode : Int) -> Int = "wb_chmod_path"
+extern "C" fn c_wb_file_mode_bits(path : Ptr) -> Int = "wb_file_mode_bits"
+extern "C" fn c_wb_atomic_write_private(path : Ptr, data : Ptr, len : Int64, mode : Int) -> Int = "wb_atomic_write_private"
+extern "C" fn c_wb_disk_free_gb(path : Ptr) -> Double = "wb_disk_free_gb"
+extern "C" fn c_wb_count_open_fds() -> Int = "wb_count_open_fds"
+extern "C" fn c_wb_rusage_maxrss_bytes() -> Int64 = "wb_rusage_maxrss_bytes"
+extern "C" fn c_wb_has_external_interface() -> Int = "wb_has_external_interface"
+extern "C" fn c_wb_prepare_ipc_socket_path(path : Ptr) -> Int = "wb_prepare_ipc_socket_path"
+extern "C" fn c_wb_getpeereid(fd : Int) -> Int64 = "wb_getpeereid"
+extern "C" fn c_wb_getpid() -> Int = "wb_getpid"
+extern "C" fn c_wb_getppid() -> Int = "wb_getppid"
+extern "C" fn c_wb_set_umask(mask : Int) -> Int = "wb_set_umask"
+extern "C" fn c_wb_read_stdin_line(out_buf : Ptr, cap : Int64) -> Int64 = "wb_read_stdin_line"
+extern "C" fn c_wb_keychain_get(
+  service : Ptr,
+  account : Ptr,
+  group : Ptr,
+  out_buf : Ptr,
+  out_cap : Int64,
+  out_len : Ptr,
+) -> Int = "wb_keychain_get"
+extern "C" fn c_wb_keychain_set(
+  service : Ptr,
+  account : Ptr,
+  group : Ptr,
+  secret_ptr : Ptr,
+  secret_len : Int64,
+) -> Int = "wb_keychain_set"
+extern "C" fn c_wb_keychain_delete(service : Ptr, account : Ptr, group : Ptr) -> Int = "wb_keychain_delete"
+extern "C" fn c_wb_zeroize_ptr(ptr : Ptr, len : Int64) -> Unit = "wb_zeroize_ptr"
+extern "C" fn c_wb_read_regular_file_nofollow(
+  path : Ptr,
+  max_bytes : Int64,
+  out_buf : Ptr,
+  out_len : Ptr,
+) -> Int = "wb_read_regular_file_nofollow"
+extern "C" fn c_wb_free_buf(ptr : Ptr) -> Unit = "wb_free_buf"
+extern "C" fn c_wb_verify_sherpa_dylib_provenance(
+  dylib_path : Ptr,
+  sherpa_bin_dir : Ptr,
+  trusted_root : Ptr,
+  canon_out : Ptr,
+  canon_cap : Int,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Int = "wb_verify_sherpa_dylib_provenance"
+extern "C" fn c_wb_sherpa_extract_embedding(
+  dylib_path : Ptr,
+  sherpa_bin_dir : Ptr,
+  trusted_root : Ptr,
+  model_path : Ptr,
+  samples : Ptr,
+  sample_count : Int,
+  num_threads : Int,
+  out_emb : Ptr,
+  out_cap : Int,
+  out_dim : Ptr,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Int = "wb_sherpa_extract_embedding"
+extern "C" fn c_wb_fsevents_start(root_dir : Ptr, latency_sec : Double) -> Ptr = "wb_fsevents_start"
+extern "C" fn c_wb_fsevents_poll_path(handle : Ptr, timeout_ms : Int, out_buf : Ptr, out_cap : Int) -> Int = "wb_fsevents_poll_path"
+extern "C" fn c_wb_fsevents_stop(handle : Ptr) -> Unit = "wb_fsevents_stop"
+
+pub struct FlockGuard {
+  priv mut fd : Int
+  pub path : String
+}
+
+pub fn flock_acquire(w : World, lock_path : String, nonblocking : Bool) -> Result[FlockGuard, CoreError] {
+  let parent = path_parent(lock_path)
+  if parent.length() > 0 && parent != "." {
+    match fs::create_dir_all(w, parent) {
+      Ok(_) => ()
+      Err(e) => return Err(Io("create_dir_all(" + parent + "): " + e.message))
+    }
+  }
+  let nb = if nonblocking { 1 } else { 0 }
+  let fd = unsafe { c_wb_open_lock_nofollow(lock_path.as_cstr(), nb) }
+  if fd == -1001 {
+    return Err(LockBusy("lock already held: " + lock_path))
+  }
+  if fd < 0 {
+    return Err(Io("open/flock(" + lock_path + ") failed (errno=" + (-fd).to_string() + ")"))
+  }
+  Ok(FlockGuard::{ fd: fd, path: lock_path })
+}
+
+pub fn flock_release(g : FlockGuard) -> Unit {
+  if g.fd >= 0 {
+    unsafe { c_wb_unlock_close(g.fd) }
+    g.fd = -1
+  }
+}
+
+pub fn flock_into_raw_fd(g : FlockGuard) -> Int {
+  let fd = g.fd
+  g.fd = -1
+  fd
+}
+
+pub fn flock_release_raw_fd(fd : Int) -> Unit {
+  if fd >= 0 {
+    unsafe { c_wb_unlock_close(fd) }
+  }
+}
+
+pub fn get_pid() -> Int {
+  unsafe { c_wb_getpid() }
+}
+
+pub fn get_ppid() -> Int {
+  unsafe { c_wb_getppid() }
+}
+
+pub fn set_umask(mask : Int) -> Int {
+  unsafe { c_wb_set_umask(mask) }
+}
+
+pub fn read_stdin_line(max_bytes : Int) -> Result[String, CoreError] {
+  let cap = if max_bytes <= 0 || max_bytes > 16384 { 4096L } else { max_bytes.to_int64() }
+  let buf = unsafe { ptr_alloc(cap) }
+  let n = unsafe { c_wb_read_stdin_line(buf, cap) }
+  if n < 0L {
+    unsafe { c_wb_zeroize_ptr(buf, cap) }
+    unsafe { ptr_free(buf) }
+    if -n == 7L {
+      return Err(InvalidInput("stdin secret line exceeds maximum length of " + cap.to_string() + " bytes"))
+    }
+    if -n == 22L {
+      return Err(InvalidInput("invalid stdin secret line: must be a single line without NUL or embedded CR"))
+    }
+    return Err(Io("read stdin failed (errno=" + (-n).to_string() + ")"))
+  }
+  let raw = if n > 0L { unsafe { bytes_from_ptr(buf, n.to_int()) } } else { Bytes::new(0) }
+  unsafe { c_wb_zeroize_ptr(buf, cap) }
+  unsafe { ptr_free(buf) }
+  let out = raw.to_string()
+  if raw.length() > 0 {
+    unsafe { c_wb_zeroize_ptr(bytes_data_ptr(raw), raw.length().to_int64()) }
+  }
+  Ok(out)
+}
+
+pub fn chmod_path(path : String, mode : Int) -> Result[Unit, CoreError] {
+  let rc = unsafe { c_wb_chmod_path(path.as_cstr(), mode) }
+  if rc != 0 {
+    return Err(Io("chmod(" + path + ") failed (errno=" + (-rc).to_string() + ")"))
+  }
+  Ok(())
+}
+
+pub fn file_mode_bits(path : String) -> Result[Int, CoreError] {
+  let rc = unsafe { c_wb_file_mode_bits(path.as_cstr()) }
+  if rc < 0 {
+    return Err(Io("lstat(" + path + ") failed (errno=" + (-rc).to_string() + ")"))
+  }
+  Ok(rc)
+}
+
+pub fn ensure_private_dir(w : World, dir : String) -> Result[Unit, CoreError] {
+  match fs::create_dir_all(w, dir) {
+    Ok(_) => ()
+    Err(e) => return Err(Io("create_dir_all(" + dir + "): " + e.message))
+  }
+  let _ = chmod_path(dir, 448) // 0o700
+  Ok(())
+}
+
+/// Atomic private write: O_CREAT|O_EXCL|O_NOFOLLOW with `mode` (e.g. 384 == 0o600),
+/// fsync(tmp), rename, fsync(parent dir). Returns Ok(true) if complete, Ok(false) if
+/// rename succeeded but dir fsync failed (post-replace uncertain), Err on pre-rename failure.
+pub fn atomic_write_private_bytes(
+  w : World,
+  path : String,
+  data : Bytes,
+  mode : Int,
+) -> Result[Bool, CoreError] {
+  let parent = path_parent(path)
+  if parent.length() > 0 && parent != "." {
+    match fs::create_dir_all(w, parent) {
+      Ok(_) => ()
+      Err(e) => return Err(Io("create_dir_all(" + parent + "): " + e.message))
+    }
+  }
+  let rc = unsafe {
+    c_wb_atomic_write_private(path.as_cstr(), bytes_data_ptr(data), data.length().to_int64(), mode)
+  }
+  if rc < 0 {
+    return Err(Io("atomic_write_private(" + path + ") failed (errno=" + (-rc).to_string() + ")"))
+  }
+  Ok(rc == 0)
+}
+
+pub fn atomic_write_private_str(w : World, path : String, text : String, mode : Int) -> Result[Bool, CoreError] {
+  atomic_write_private_bytes(w, path, text.to_bytes(), mode)
+}
+
+pub fn disk_free_gb(path : String) -> Double {
+  unsafe { c_wb_disk_free_gb(path.as_cstr()) }
+}
+
+pub fn count_open_fds() -> Int {
+  unsafe { c_wb_count_open_fds() }
+}
+
+pub fn rusage_maxrss_bytes() -> Int64 {
+  unsafe { c_wb_rusage_maxrss_bytes() }
+}
+
+pub fn rss_bytes_to_mb(rss_bytes : Int64) -> Double {
+  let mb = rss_bytes.to_double() / (1024.0 * 1024.0)
+  ((mb * 10.0 + 0.5).to_int64()).to_double() / 10.0
+}
+
+pub fn current_euid(w : World) -> Int {
+  os::geteuid(w)
+}
+
+pub fn has_external_interface() -> Bool {
+  unsafe { c_wb_has_external_interface() != 0 }
+}
+
+pub fn prepare_ipc_socket_path(sock_path : String) -> Result[Unit, CoreError] {
+  let rc = unsafe { c_wb_prepare_ipc_socket_path(sock_path.as_cstr()) }
+  if rc == 0 {
+    return Ok(())
+  }
+  if rc == -1 {
+    return Err(ConfigInvalid("IPC socket parent directory is not owned by current user or allows group/world access: " + sock_path))
+  }
+  if rc == -2 {
+    return Err(ConfigInvalid("refusing to unlink non-socket path for IPC: " + sock_path))
+  }
+  Err(Io("prepare_ipc_socket_path(" + sock_path + ") failed (errno=" + (-rc).to_string() + ")"))
+}
+
+pub fn verify_peer_euid(w : World, fd : Int) -> Result[Unit, CoreError] {
+  let peer = unsafe { c_wb_getpeereid(fd) }
+  if peer < 0L {
+    return Err(Io("getpeereid failed (errno=" + (-peer).to_string() + ")"))
+  }
+  let me = os::geteuid(w).to_int64()
+  if peer != me {
+    return Err(ConfigInvalid("IPC peer euid mismatch: peer=" + peer.to_string() + " expected=" + me.to_string()))
+  }
+  Ok(())
+}
+
+pub fn platform_keychain_get(service : String, account : String, group : String) -> Result[String, Int] {
+  let cap = 16384L
+  let buf = unsafe { ptr_alloc(cap) }
+  let out_len_ptr = unsafe { ptr_alloc(8L) }
+  let g_ptr = if group.length() > 0 { unsafe { group.as_cstr() } } else { ptr_null() }
+  let st = unsafe { c_wb_keychain_get(service.as_cstr(), account.as_cstr(), g_ptr, buf, cap, out_len_ptr) }
+  if st != 0 {
+    unsafe { c_wb_zeroize_ptr(buf, cap) }
+    unsafe { ptr_free(buf) }
+    unsafe { ptr_free(out_len_ptr) }
+    return Err(st)
+  }
+  let n = unsafe { ptr_read_i64(out_len_ptr, 0L) }
+  let raw = if n > 0L { unsafe { bytes_from_ptr(buf, n.to_int()) } } else { Bytes::new(0) }
+  unsafe { c_wb_zeroize_ptr(buf, cap) }
+  unsafe { ptr_free(buf) }
+  unsafe { ptr_free(out_len_ptr) }
+  Ok(raw.to_string())
+}
+
+pub fn platform_keychain_set(service : String, account : String, group : String, secret : String) -> Result[Unit, Int] {
+  let b = secret.to_bytes()
+  let g_ptr = if group.length() > 0 { unsafe { group.as_cstr() } } else { ptr_null() }
+  let st = unsafe {
+    c_wb_keychain_set(service.as_cstr(), account.as_cstr(), g_ptr, bytes_data_ptr(b), b.length().to_int64())
+  }
+  if b.length() > 0 {
+    unsafe { c_wb_zeroize_ptr(bytes_data_ptr(b), b.length().to_int64()) }
+  }
+  if st != 0 {
+    return Err(st)
+  }
+  Ok(())
+}
+
+pub fn platform_keychain_delete(service : String, account : String, group : String) -> Result[Unit, Int] {
+  let g_ptr = if group.length() > 0 { unsafe { group.as_cstr() } } else { ptr_null() }
+  let st = unsafe { c_wb_keychain_delete(service.as_cstr(), account.as_cstr(), g_ptr) }
+  if st != 0 {
+    return Err(st)
+  }
+  Ok(())
+}
+
+pub fn read_regular_file_nofollow(path : String, max_bytes : Int64) -> Result[Bytes, CoreError] {
+  let out_buf_ptr = unsafe { ptr_alloc(8L) }
+  let out_len_ptr = unsafe { ptr_alloc(8L) }
+  unsafe { ptr_write_ptr(out_buf_ptr, 0L, ptr_null()) }
+  unsafe { ptr_write_i64(out_len_ptr, 0L, 0L) }
+  let rc = unsafe { c_wb_read_regular_file_nofollow(path.as_cstr(), max_bytes, out_buf_ptr, out_len_ptr) }
+  let buf = unsafe { ptr_read_ptr(out_buf_ptr, 0L) }
+  let len = unsafe { ptr_read_i64(out_len_ptr, 0L) }
+  unsafe { ptr_free(out_buf_ptr) }
+  unsafe { ptr_free(out_len_ptr) }
+  if rc != 0 {
+    if !ptr_is_null(buf) {
+      unsafe { c_wb_free_buf(buf) }
+    }
+    if rc == -1002 {
+      return Err(InvalidInput("path is not a regular file: " + path))
+    }
+    if rc == -1003 {
+      return Err(InvalidInput("file exceeds maximum allowed size: " + path))
+    }
+    return Err(Io("read_regular_file_nofollow(" + path + ") failed (errno=" + (-rc).to_string() + ")"))
+  }
+  let res = if len > 0L && !ptr_is_null(buf) {
+    unsafe { bytes_from_ptr(buf, len.to_int()) }
+  } else {
+    Bytes::new(0)
+  }
+  if !ptr_is_null(buf) {
+    unsafe { c_wb_free_buf(buf) }
+  }
+  Ok(res)
+}
+
+pub fn verify_sherpa_dylib_provenance(
+  dylib_path : String,
+  sherpa_bin_dir : String,
+  trusted_root : Option[String],
+) -> Result[String, CoreError] {
+  let canon_cap = 4096
+  let err_cap = 512
+  let canon_buf = unsafe { ptr_alloc(canon_cap.to_int64()) }
+  let err_buf = unsafe { ptr_alloc(err_cap.to_int64()) }
+  unsafe { ptr_write_u8(canon_buf, 0L, 0) }
+  unsafe { ptr_write_u8(err_buf, 0L, 0) }
+  let root_ptr = match trusted_root {
+    Some(r) => if r.length() > 0 { unsafe { r.as_cstr() } } else { ptr_null() }
+    None => ptr_null()
+  }
+  let rc = unsafe {
+    c_wb_verify_sherpa_dylib_provenance(
+      dylib_path.as_cstr(),
+      sherpa_bin_dir.as_cstr(),
+      root_ptr,
+      canon_buf,
+      canon_cap,
+      err_buf,
+      err_cap,
+    )
+  }
+  let canon = unsafe { cstr_to_str(canon_buf) }
+  let err_msg = unsafe { cstr_to_str(err_buf) }
+  unsafe { ptr_free(canon_buf) }
+  unsafe { ptr_free(err_buf) }
+  if rc == 0 {
+    Ok(canon)
+  } else if rc == -10 {
+    Err(InvalidInput(redact(err_msg).text))
+  } else {
+    Err(Io(redact(err_msg).text))
+  }
+}
+
+pub fn sherpa_extract_embedding_f64(
+  dylib_path : String,
+  sherpa_bin_dir : String,
+  trusted_root : Option[String],
+  model_path : String,
+  samples : Array[Double],
+  num_threads : Int,
+) -> Result[Option[Array[Double]], CoreError] {
+  let n = samples.length()
+  if n <= 0 {
+    return Ok(None)
+  }
+  let s_ptr = unsafe { ptr_alloc((n * 4).to_int64()) }
+  for i in 0..n {
+    unsafe { ptr_write_f32(s_ptr, (i * 4).to_int64(), samples[i]) }
+  }
+  let out_cap = 4096
+  let out_emb = unsafe { ptr_alloc((out_cap * 4).to_int64()) }
+  let out_dim_ptr = unsafe { ptr_alloc(4L) }
+  let err_cap = 512
+  let err_buf = unsafe { ptr_alloc(err_cap.to_int64()) }
+  unsafe { ptr_write_i32(out_dim_ptr, 0L, 0) }
+  unsafe { ptr_write_u8(err_buf, 0L, 0) }
+  let root_ptr = match trusted_root {
+    Some(r) => if r.length() > 0 { unsafe { r.as_cstr() } } else { ptr_null() }
+    None => ptr_null()
+  }
+  let rc = unsafe {
+    c_wb_sherpa_extract_embedding(
+      dylib_path.as_cstr(),
+      sherpa_bin_dir.as_cstr(),
+      root_ptr,
+      model_path.as_cstr(),
+      s_ptr,
+      n,
+      num_threads,
+      out_emb,
+      out_cap,
+      out_dim_ptr,
+      err_buf,
+      err_cap,
+    )
+  }
+  let dim = unsafe { ptr_read_i32(out_dim_ptr, 0L) }
+  let err_msg = unsafe { cstr_to_str(err_buf) }
+  unsafe { ptr_free(s_ptr) }
+  unsafe { ptr_free(out_dim_ptr) }
+  unsafe { ptr_free(err_buf) }
+  if rc == 0 && dim > 0 && dim <= out_cap {
+    let vec : Array[Double] = []
+    for i in 0..dim {
+      vec.push(unsafe { ptr_read_f32(out_emb, (i * 4).to_int64()) })
+    }
+    unsafe { ptr_free(out_emb) }
+    return Ok(Some(vec))
+  }
+  unsafe { ptr_free(out_emb) }
+  if rc == 1 {
+    return Ok(None)
+  }
+  if rc == -20 {
+    return Err(Proc(redact(err_msg).text))
+  }
+  if rc == -10 {
+    return Err(InvalidInput(redact(err_msg).text))
+  }
+  Err(Io(redact(err_msg).text))
+}
+
+pub struct FSEventsWatcher {
+  priv mut handle : Ptr
+  pub root_dir : String
+}
+
+pub fn fsevents_start(root_dir : String, latency_sec : Double) -> Result[FSEventsWatcher, CoreError] {
+  let h = unsafe { c_wb_fsevents_start(root_dir.as_cstr(), latency_sec) }
+  if ptr_is_null(h) {
+    return Err(Io("failed to start FSEvents watcher on " + root_dir))
+  }
+  Ok(FSEventsWatcher::{ handle: h, root_dir: root_dir })
+}
+
+/// Polls for one changed path under the watched tree. Returns Ok(Some(path)),
+/// Ok(None) on timeout, or Err if the watcher stream is closed.
+pub fn fsevents_poll_path(w : FSEventsWatcher, timeout_ms : Int) -> Result[Option[String], CoreError] {
+  if ptr_is_null(w.handle) {
+    return Err(Io("FSEvents watcher is closed"))
+  }
+  let cap = 4096
+  let buf = unsafe { ptr_alloc(cap.to_int64()) }
+  unsafe { ptr_write_u8(buf, 0L, 0) }
+  let rc = unsafe { c_wb_fsevents_poll_path(w.handle, timeout_ms, buf, cap) }
+  if rc > 0 {
+    let p = unsafe { cstr_to_str(buf) }
+    unsafe { ptr_free(buf) }
+    return Ok(Some(p))
+  }
+  unsafe { ptr_free(buf) }
+  if rc == 0 {
+    return Ok(None)
+  }
+  Err(Io("FSEvents poll failed (rc=" + rc.to_string() + ")"))
+}
+
+pub fn fsevents_stop(w : FSEventsWatcher) -> Unit {
+  if !ptr_is_null(w.handle) {
+    unsafe { c_wb_fsevents_stop(w.handle) }
+    w.handle = ptr_null()
+  }
+}
+
+pub fn path_parent(path : String) -> String {
+  let n = path.length()
+  let mut i = n - 1
+  while i > 0 && path[i] == 47 {
+    i -= 1
+  }
+  while i >= 0 {
+    if path[i] == 47 {
+      if i == 0 {
+        return "/"
+      }
+      return path.slice(0, i)
+    }
+    i -= 1
+  }
+  "."
+}
+
+pub fn path_basename(path : String) -> String {
+  let n = path.length()
+  let mut end = n
+  while end > 1 && path[end - 1] == 47 {
+    end -= 1
+  }
+  let mut i = end - 1
+  while i >= 0 {
+    if path[i] == 47 {
+      return path.slice(i + 1, end)
+    }
+    i -= 1
+  }
+  path.slice(0, end)
+}
+
+pub fn path_join(a : String, b : String) -> String {
+  if a.length() == 0 {
+    return b
+  }
+  if b.length() == 0 {
+    return a
+  }
+  if b[0] == 47 {
+    return b
+  }
+  if a[a.length() - 1] == 47 {
+    a + b
+  } else {
+    a + "/" + b
+  }
+}
+
+test "flock_rejects_symlink_and_tightens_perms_to_0600" (w : World) {
+  let dir = "/tmp/wb-pion-flock-" + os::pid(w).to_string() + "-" + clock_now_ms(w).to_string()
+  let _ = fs::create_dir_all(w, dir)
+  let target = path_join(dir, "real.lock")
+  let _ = fs::write_file(w, target, Bytes::new(0))
+  let _ = chmod_path(target, 420) // 0o644
+  let sym = path_join(dir, "sym.lock")
+  let _ = fs::symlink_file(w, target, sym)
+  match flock_acquire(w, sym, true) {
+    Ok(g) => {
+      flock_release(g)
+      let _ = fs::remove_all(w, dir)
+      panic("flock must reject symlink")
+    }
+    Err(_) => ()
+  }
+  let g = match flock_acquire(w, target, true) {
+    Ok(g) => g
+    Err(e) => {
+      let _ = fs::remove_all(w, dir)
+      panic(core_error_message(e))
+    }
+  }
+  let mode = match file_mode_bits(target) {
+    Ok(m) => m
+    Err(e) => {
+      flock_release(g)
+      let _ = fs::remove_all(w, dir)
+      panic(core_error_message(e))
+    }
+  }
+  // Verify nonblocking re-acquire fails with LockBusy
+  match flock_acquire(w, target, true) {
+    Ok(g2) => {
+      flock_release(g2)
+      flock_release(g)
+      let _ = fs::remove_all(w, dir)
+      panic("second flock should be LockBusy")
+    }
+    Err(LockBusy(_)) => ()
+    Err(e) => {
+      flock_release(g)
+      let _ = fs::remove_all(w, dir)
+      panic("expected LockBusy, got " + core_error_message(e))
+    }
+  }
+  flock_release(g)
+  let _ = fs::remove_all(w, dir)
+  if mode != 384 {
+    panic("expected 0o600 (384), got " + mode.to_string())
+  }
+}
+
+test "atomic_write_private_enforces_0600" (w : World) {
+  let dir = "/tmp/wb-pion-aw-" + os::pid(w).to_string() + "-" + clock_now_ms(w).to_string()
+  let _ = fs::create_dir_all(w, dir)
+  let p = path_join(dir, "secret.json")
+  match atomic_write_private_str(w, p, "{\"ok\":true}\n", 384) {
+    Ok(_) => ()
+    Err(e) => {
+      let _ = fs::remove_all(w, dir)
+      panic(core_error_message(e))
+    }
+  }
+  let mode = match file_mode_bits(p) {
+    Ok(m) => m
+    Err(e) => {
+      let _ = fs::remove_all(w, dir)
+      panic(core_error_message(e))
+    }
+  }
+  let body = match fs::read_to_string(w, p) {
+    Ok(s) => s
+    Err(e) => {
+      let _ = fs::remove_all(w, dir)
+      panic(e.message)
+    }
+  }
+  let _ = fs::remove_all(w, dir)
+  if mode != 384 {
+    panic("expected 0o600, got " + mode.to_string())
+  }
+  if body != "{\"ok\":true}\n" {
+    panic("content mismatch: " + body)
+  }
+}
+
+test "fsevents_watcher_receives_created_file_event" (w : World) {
+  let dir = "/tmp/wb-pion-fsev-" + os::pid(w).to_string() + "-" + clock_now_ms(w).to_string()
+  let _ = fs::create_dir_all(w, dir)
+  let watcher = match fsevents_start(dir, 0.05) {
+    Ok(fw) => fw
+    Err(e) => {
+      let _ = fs::remove_all(w, dir)
+      panic(core_error_message(e))
+    }
+  }
+  let target = path_join(dir, "sample_voice.m4a")
+  let _ = fs::write_file(w, target, "audio-bytes".to_bytes())
+  let mut seen = false
+  for _ in 0..20 {
+    match fsevents_poll_path(watcher, 200) {
+      Ok(Some(p)) => {
+        if p.contains("sample_voice.m4a") {
+          seen = true
+          break
+        }
+      }
+      Ok(None) => ()
+      Err(_) => break
+    }
+  }
+  fsevents_stop(watcher)
+  let _ = fs::remove_all(w, dir)
+  if !seen {
+    panic("FSEvents watcher did not deliver event for created file")
+  }
+}

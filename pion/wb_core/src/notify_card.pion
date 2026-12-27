@@ -1,0 +1,250 @@
+///| Feishu interactive-card template rendering and independent text/URL redaction
+///| (core/src/notify.rs: `render_card_template`, `redact_card_json`, `sanitize_card_url`).
+
+import "json"
+import "url"
+
+/// Single-pass `{{key}}` substitution: values are never re-scanned, so a value containing
+/// `{{other}}` cannot trigger double substitution.
+pub fn notify_replace_placeholders_single_pass(input : String, vars : Map[String, String]) -> String {
+  if !input.contains("{{") || vars.is_empty() {
+    return input
+  }
+  let n = input.length()
+  let sb = StringBuilder::with_capacity(n)
+  let mut run = 0
+  let mut i = 0
+  while i < n {
+    if input.code_unit_at(i) == 123 && i + 1 < n && input.code_unit_at(i + 1) == 123 {
+      let rest = input.slice(i + 2, n)
+      let rel_end = rest.index_of("}}")
+      if rel_end >= 0 {
+        let key = rest.slice(0, rel_end)
+        if !key.contains("{{") {
+          match vars.get(key) {
+            Some(replacement) => {
+              sb.write_substring(input, run, i)
+              sb.write_string(replacement)
+              i = i + 2 + rel_end + 2
+              run = i
+              continue
+            }
+            None => ()
+          }
+        }
+      }
+    }
+    i += 1
+  }
+  sb.write_substring(input, run, n)
+  sb.to_string()
+}
+
+pub fn notify_substitute_card_value(value : json::JsonValue, vars : Map[String, String]) -> json::JsonValue {
+  match value {
+    json::JStr(s) => {
+      if s.contains("{{") {
+        json::JStr(notify_replace_placeholders_single_pass(s, vars))
+      } else {
+        value
+      }
+    }
+    json::JArr(items) => {
+      let out : Array[json::JsonValue] = []
+      for item in items {
+        out.push(notify_substitute_card_value(item, vars))
+      }
+      json::JArr(out)
+    }
+    json::JObj(fields) => {
+      let out : Array[json::JsonField] = []
+      for f in fields {
+        out.push(json::field(f.key, notify_substitute_card_value(f.value, vars)))
+      }
+      json::JObj(out)
+    }
+    _ => value
+  }
+}
+
+pub fn notify_is_json_object(v : json::JsonValue) -> Bool {
+  match v {
+    json::JObj(_) => true
+    _ => false
+  }
+}
+
+/// Renders a JSON card template by substituting `{{key}}` placeholders inside parsed JSON
+/// string values, so quotes, newlines, backslashes or nested `{{...}}` tokens in substituted
+/// values never break the JSON or cause double-substitution. Keys may be given as `key` or `{{key}}`.
+pub fn render_card_template(template_json : String, vars : Array[(String, String)]) -> Result[json::JsonValue, CoreError] {
+  let parsed = match json::parse(template_json) {
+    Ok(v) => v
+    Err(e) => return Err(Json(e))
+  }
+  if !notify_is_json_object(parsed) {
+    return Err(Notify("card template root must be a JSON object"))
+  }
+  let var_map : Map[String, String] = Map::new()
+  for kv in vars {
+    let (k, v) = kv
+    let normalized = if k.starts_with("{{") && k.ends_with("}}") && k.length() >= 4 {
+      k.slice(2, k.length() - 2)
+    } else {
+      k
+    }
+    var_map.set(normalized, v)
+  }
+  Ok(notify_substitute_card_value(parsed, var_map))
+}
+
+let SENSITIVE_URL_QUERY_KEYS : ImmArray[String] = [
+  "api_key",
+  "apikey",
+  "token",
+  "access_token",
+  "secret",
+  "key",
+  "password",
+  "authorization",
+  "sig",
+  "signature",
+].to_imm()
+
+/// Strips userinfo and sensitive query parameters; unparsable input falls back to text redaction.
+pub fn sanitize_card_url(raw : String) -> String {
+  let parsed = match url::Url::parse(raw.trim()) {
+    Ok(u) => u
+    Err(_) => return redact(raw).text
+  }
+  let _ = parsed.set_username("")
+  let _ = parsed.set_password(None)
+  match parsed.query() {
+    Some(q) => {
+      let kept = url::QueryParams::new()
+      let mut kept_count = 0
+      for kv in url::QueryParams::parse_raw(q).pairs() {
+        let (k, v) = kv
+        if !SENSITIVE_URL_QUERY_KEYS.contains(notify_ascii_lower(k)) {
+          kept.append(k, v)
+          kept_count += 1
+        }
+      }
+      if kept_count == 0 {
+        parsed.set_query(None)
+      } else {
+        parsed.set_query(Some(kept.to_string()))
+      }
+    }
+    None => ()
+  }
+  parsed.as_str()
+}
+
+fn ntf_sanitize_card_url_value(value : json::JsonValue) -> json::JsonValue {
+  match value {
+    json::JStr(s) => json::JStr(sanitize_card_url(s))
+    json::JObj(fields) => {
+      let out : Array[json::JsonField] = []
+      for f in fields {
+        out.push(json::field(f.key, ntf_sanitize_card_url_value(f.value)))
+      }
+      json::JObj(out)
+    }
+    json::JArr(items) => {
+      let out : Array[json::JsonValue] = []
+      for item in items {
+        out.push(ntf_sanitize_card_url_value(item))
+      }
+      json::JArr(out)
+    }
+    _ => value
+  }
+}
+
+fn ntf_redact_str_value(v : json::JsonValue) -> Option[json::JsonValue] {
+  match v {
+    json::JStr(s) => Some(json::JStr(redact(s).text))
+    _ => None
+  }
+}
+
+fn ntf_redact_card_node(value : json::JsonValue, parent_key : Option[String]) -> json::JsonValue {
+  match value {
+    json::JArr(items) => {
+      let out : Array[json::JsonValue] = []
+      for item in items {
+        out.push(ntf_redact_card_node(item, parent_key))
+      }
+      json::JArr(out)
+    }
+    json::JObj(fields) => {
+      let tag = match json::obj_get(value, "tag") {
+        Some(json::JStr(t)) => t
+        _ => ""
+      }
+      let is_text_node = tag == "markdown" || tag == "plain_text" || tag == "lark_md"
+      let is_summary_node = match parent_key {
+        Some(p) => p == "summary"
+        None => false
+      }
+      let out : Array[json::JsonField] = []
+      for f in fields {
+        let k = f.key
+        let v = f.value
+        // Preserve callback values and style definitions intact.
+        if k == "behaviors" || k == "style" {
+          out.push(json::field(k, v))
+          continue
+        }
+        if k == "card_link" || k == "multi_url" || k == "open_url" {
+          out.push(json::field(k, ntf_sanitize_card_url_value(v)))
+          continue
+        }
+        if k == "text" || k == "placeholder" {
+          match ntf_redact_str_value(v) {
+            Some(r) => {
+              out.push(json::field(k, r))
+              continue
+            }
+            None => ()
+          }
+        }
+        if k == "content" && (is_text_node || is_summary_node) {
+          match ntf_redact_str_value(v) {
+            Some(r) => {
+              out.push(json::field(k, r))
+              continue
+            }
+            None => ()
+          }
+        }
+        if k == "i18n_content" && (is_text_node || is_summary_node) {
+          match v {
+            json::JObj(i18n_fields) => {
+              let red_i18n : Array[json::JsonField] = []
+              for lf in i18n_fields {
+                match ntf_redact_str_value(lf.value) {
+                  Some(r) => red_i18n.push(json::field(lf.key, r))
+                  None => red_i18n.push(json::field(lf.key, lf.value))
+                }
+              }
+              out.push(json::field(k, json::JObj(red_i18n)))
+              continue
+            }
+            _ => ()
+          }
+        }
+        out.push(json::field(k, ntf_redact_card_node(v, Some(k))))
+      }
+      json::JObj(out)
+    }
+    _ => value
+  }
+}
+
+/// Redacts card text nodes and sanitizes card URLs; trusted interactive callback fields
+/// (`behaviors`, `style`) are preserved byte-for-byte.
+pub fn redact_card_json(card_json : json::JsonValue) -> json::JsonValue {
+  ntf_redact_card_node(card_json, None)
+}

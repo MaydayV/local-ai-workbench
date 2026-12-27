@@ -1,0 +1,514 @@
+///| Reference in-memory `NotifyStore` (mirrors the SQL in core/src/notify.rs `db_*`).
+///| Used by the unit tests and as an executable specification for the SQLite adapter.
+///| `events` records the call order (e.g. `reserve_sending:<key>`, `record_sent:<key>`).
+
+pub struct NotifyMemRow {
+  pub mut status : String
+  pub mut channel : String
+  pub mut priority : String
+  pub mut title : String
+  pub mut body_summary : String
+  pub mut callback_token : String
+  pub mut callback_expires_at : Option[String]
+  pub mut callback_update_count : Int
+  pub mut open_message_id : String
+  pub created_at : String
+  pub mut updated_at : String
+}
+
+pub struct NotifyMemPending {
+  pub id : Int64
+  pub dedup_key : String
+  pub mut priority : String
+  pub mut title : String
+  pub mut payload_json : String
+  pub mut available_after : String
+  pub mut status : String
+  pub created_at : String
+  pub mut updated_at : String
+}
+
+pub struct NotifyMemStore {
+  pub rows : Map[String, NotifyMemRow]
+  pub pending : Array[NotifyMemPending]
+  pub mut next_pending_id : Int64
+  /// `runtime_kv['notify_consecutive_failures']`
+  pub mut kv_failures : Option[String]
+  pub events : Array[String]
+}
+
+pub fn notify_memstore_new() -> NotifyMemStore {
+  NotifyMemStore::{ rows: Map::new(), pending: [], next_pending_id: 1L, kv_failures: None, events: [] }
+}
+
+pub fn notify_memstore_status(s : NotifyMemStore, dedup_key : String) -> Option[String] {
+  match s.rows.get(dedup_key) {
+    Some(r) => Some(r.status)
+    None => None
+  }
+}
+
+pub fn notify_memstore_row(s : NotifyMemStore, dedup_key : String) -> Option[NotifyMemRow] {
+  s.rows.get(dedup_key)
+}
+
+pub fn notify_memstore_pending_status(s : NotifyMemStore, id : Int64) -> Option[String] {
+  for p in s.pending {
+    if p.id == id {
+      return Some(p.status)
+    }
+  }
+  None
+}
+
+/// Inserts a notification row directly (test seeding).
+pub fn notify_memstore_seed_row(s : NotifyMemStore, dedup_key : String, status : String, updated_at : String) -> Unit {
+  s.rows.set(dedup_key, ntf_mem_new_row("", "", dedup_key, "", status, "", None, updated_at))
+}
+
+fn ntf_mem_new_row(
+  channel : String,
+  priority : String,
+  title : String,
+  body : String,
+  status : String,
+  tok : String,
+  exp : Option[String],
+  now : String,
+) -> NotifyMemRow {
+  NotifyMemRow::{
+    status: status,
+    channel: channel,
+    priority: priority,
+    title: title,
+    body_summary: body,
+    callback_token: tok,
+    callback_expires_at: exp,
+    callback_update_count: 0,
+    open_message_id: "",
+    created_at: now,
+    updated_at: now,
+  }
+}
+
+fn ntf_mem_is_live_status(st : String) -> Bool {
+  st == "sending" || st == "sent" || st == "uncertain_timeout"
+}
+
+fn ntf_mem_pending_epoch(p : NotifyMemPending) -> Int64 {
+  parse_rfc3339_epoch_secs(p.created_at).unwrap_or(0L)
+}
+
+fn ntf_mem_upsert_pending(
+  s : NotifyMemStore,
+  req : NotifyRequest,
+  title : String,
+  payload_json : String,
+  available_after : String,
+  now : String,
+) -> Unit {
+  for p in s.pending {
+    if p.dedup_key == req.dedup_key {
+      p.priority = req.priority
+      p.title = title
+      p.payload_json = payload_json
+      p.available_after = available_after
+      p.status = "queued"
+      p.updated_at = now
+      return ()
+    }
+  }
+  let id = s.next_pending_id
+  s.next_pending_id = id + 1L
+  s.pending.push(NotifyMemPending::{
+    id: id,
+    dedup_key: req.dedup_key,
+    priority: req.priority,
+    title: title,
+    payload_json: payload_json,
+    available_after: available_after,
+    status: "queued",
+    created_at: now,
+    updated_at: now,
+  })
+}
+
+impl NotifyStore for NotifyMemStore {
+  fn is_key_blocked(self : NotifyMemStore, dedup_key~ : String) -> Result[Bool, CoreError] {
+    match self.rows.get(dedup_key) {
+      Some(r) => Ok(ntf_mem_is_live_status(r.status))
+      None => Ok(false)
+    }
+  }
+
+  fn count_queued(self : NotifyMemStore) -> Int {
+    let mut n = 0
+    for k in self.rows.keys() {
+      match self.rows.get(k) {
+        Some(r) => {
+          if r.status == "queued" {
+            n += 1
+          }
+        }
+        None => ()
+      }
+    }
+    n
+  }
+
+  fn mark_dry_run(self : NotifyMemStore, req~ : NotifyRequest, title~ : String, body~ : String, now~ : String) -> Result[Bool, CoreError] {
+    self.events.push("mark_dry_run:" + req.dedup_key)
+    match self.rows.get(req.dedup_key) {
+      Some(r) => {
+        if ntf_mem_is_live_status(r.status) {
+          return Ok(false)
+        }
+        if r.status == "dry_run" {
+          r.channel = req.channel
+          r.priority = req.priority
+          r.title = title
+          r.body_summary = body
+          r.updated_at = now
+          return Ok(true)
+        }
+        if r.status == "queued" || r.status == "failed" {
+          // Keep the live queued/failed row intact; preview lives under a namespaced key.
+          let dry_key = "dry_run:" + req.dedup_key
+          match self.rows.get(dry_key) {
+            Some(d) => {
+              if d.status == "dry_run" {
+                d.channel = req.channel
+                d.priority = req.priority
+                d.title = title
+                d.body_summary = body
+                d.updated_at = now
+              }
+            }
+            None => self.rows.set(dry_key, ntf_mem_new_row(req.channel, req.priority, title, body, "dry_run", "", None, now))
+          }
+          return Ok(true)
+        }
+        Ok(false)
+      }
+      None => {
+        self.rows.set(req.dedup_key, ntf_mem_new_row(req.channel, req.priority, title, body, "dry_run", "", None, now))
+        Ok(true)
+      }
+    }
+  }
+
+  fn defer_quiet_hours(
+    self : NotifyMemStore,
+    req~ : NotifyRequest,
+    title~ : String,
+    body~ : String,
+    callback_token~ : String,
+    callback_expires_at~ : Option[String],
+    payload_json~ : String,
+    available_after~ : String,
+    now~ : String,
+  ) -> Result[Bool, CoreError] {
+    self.events.push("defer_quiet_hours:" + req.dedup_key)
+    match self.rows.get(req.dedup_key) {
+      Some(r) => {
+        if r.status == "queued" || r.status == "failed" || r.status == "dry_run" {
+          r.channel = req.channel
+          r.priority = req.priority
+          r.title = title
+          r.body_summary = body
+          r.callback_token = callback_token
+          r.callback_update_count = 0
+          r.callback_expires_at = callback_expires_at
+          r.status = "queued"
+          r.updated_at = now
+        } else {
+          return Ok(false)
+        }
+      }
+      None => self.rows.set(
+        req.dedup_key,
+        ntf_mem_new_row(req.channel, req.priority, title, body, "queued", callback_token, callback_expires_at, now),
+      )
+    }
+    ntf_mem_upsert_pending(self, req, title, payload_json, available_after, now)
+    Ok(true)
+  }
+
+  fn reserve_sending(
+    self : NotifyMemStore,
+    req~ : NotifyRequest,
+    title~ : String,
+    body~ : String,
+    callback_token~ : String,
+    callback_expires_at~ : Option[String],
+    now~ : String,
+  ) -> Result[Bool, CoreError] {
+    self.events.push("reserve_sending:" + req.dedup_key + ":" + callback_token)
+    match self.rows.get(req.dedup_key) {
+      Some(r) => {
+        if r.status == "queued" || r.status == "failed" || r.status == "dry_run" {
+          r.channel = req.channel
+          r.priority = req.priority
+          r.title = title
+          r.body_summary = body
+          r.callback_token = callback_token
+          r.callback_update_count = 0
+          r.callback_expires_at = callback_expires_at
+          r.status = "sending"
+          r.updated_at = now
+          Ok(true)
+        } else {
+          Ok(false)
+        }
+      }
+      None => {
+        self.rows.set(
+          req.dedup_key,
+          ntf_mem_new_row(req.channel, req.priority, title, body, "sending", callback_token, callback_expires_at, now),
+        )
+        Ok(true)
+      }
+    }
+  }
+
+  fn record_sent(self : NotifyMemStore, dedup_key~ : String, open_message_id~ : String, done_at~ : String) -> Result[Bool, CoreError] {
+    self.events.push("record_sent:" + dedup_key)
+    match self.rows.get(dedup_key) {
+      Some(r) => {
+        if r.status == "sending" || r.status == "uncertain_timeout" {
+          r.status = "sent"
+          r.open_message_id = open_message_id
+          r.updated_at = done_at
+          self.kv_failures = Some("0")
+          Ok(true)
+        } else {
+          Ok(false)
+        }
+      }
+      None => Ok(false)
+    }
+  }
+
+  fn record_confirmed_failure(self : NotifyMemStore, dedup_key~ : String, done_at~ : String) -> Result[Option[Int], CoreError] {
+    self.events.push("record_confirmed_failure:" + dedup_key)
+    match self.rows.get(dedup_key) {
+      Some(r) => {
+        if r.status != "sending" {
+          return Ok(None)
+        }
+        r.status = "failed"
+        r.updated_at = done_at
+        let prev = match self.kv_failures {
+          Some(v) => notify_trim(v).to_int().unwrap_or(0)
+          None => 0
+        }
+        let next = prev + 1
+        self.kv_failures = Some(next.to_string())
+        Ok(Some(next))
+      }
+      None => Ok(None)
+    }
+  }
+
+  fn record_uncertain_timeout(self : NotifyMemStore, dedup_key~ : String, done_at~ : String) -> Result[Unit, CoreError] {
+    self.events.push("record_uncertain_timeout:" + dedup_key)
+    match self.rows.get(dedup_key) {
+      Some(r) => {
+        if r.status == "sending" {
+          r.status = "uncertain_timeout"
+          r.updated_at = done_at
+        }
+      }
+      None => ()
+    }
+    Ok(())
+  }
+
+  fn list_sending(self : NotifyMemStore) -> Result[Array[NotifySendingRow], CoreError] {
+    let out : Array[NotifySendingRow] = []
+    for k in self.rows.keys() {
+      match self.rows.get(k) {
+        Some(r) => {
+          if r.status == "sending" {
+            out.push(NotifySendingRow::{ dedup_key: k, updated_at: r.updated_at })
+          }
+        }
+        None => ()
+      }
+    }
+    Ok(out)
+  }
+
+  fn reap_stale_sending(self : NotifyMemStore, stale~ : Array[NotifySendingRow], now~ : String) -> Result[Int, CoreError] {
+    let mut reaped = 0
+    for st in stale {
+      match self.rows.get(st.dedup_key) {
+        Some(r) => {
+          if r.status == "sending" && r.updated_at == st.updated_at {
+            r.status = "uncertain_timeout"
+            r.updated_at = now
+            reaped += 1
+          }
+        }
+        None => ()
+      }
+    }
+    if reaped > 0 {
+      for p in self.pending {
+        if p.status == "queued" {
+          match self.rows.get(p.dedup_key) {
+            Some(r) => {
+              if r.status == "uncertain_timeout" {
+                p.status = "cancelled"
+                p.updated_at = now
+              }
+            }
+            None => ()
+          }
+        }
+      }
+    }
+    Ok(reaped)
+  }
+
+  fn fetch_pending(self : NotifyMemStore, now~ : String, force~ : Bool, item_id~ : Option[Int64]) -> Result[Array[NotifyPendingRow], CoreError] {
+    let now_secs = parse_rfc3339_epoch_secs(now).unwrap_or(0L)
+    let picked : Array[NotifyMemPending] = []
+    for p in self.pending {
+      if p.status != "queued" {
+        continue
+      }
+      if !force && parse_rfc3339_epoch_secs(p.available_after).unwrap_or(0L) > now_secs {
+        continue
+      }
+      match item_id {
+        Some(id) => {
+          if p.id != id {
+            continue
+          }
+        }
+        None => ()
+      }
+      picked.push(p)
+    }
+    // insertion sort by (created epoch, id)
+    let mut i = 1
+    while i < picked.length() {
+      let cur = picked[i]
+      let mut j = i - 1
+      while j >= 0 && (ntf_mem_pending_epoch(picked[j]) > ntf_mem_pending_epoch(cur) || (ntf_mem_pending_epoch(picked[j]) == ntf_mem_pending_epoch(cur) && picked[j].id > cur.id)) {
+        picked[j + 1] = picked[j]
+        j -= 1
+      }
+      picked[j + 1] = cur
+      i += 1
+    }
+    let out : Array[NotifyPendingRow] = []
+    for p in picked {
+      out.push(NotifyPendingRow::{
+        id: p.id,
+        dedup_key: p.dedup_key,
+        priority: p.priority,
+        title: p.title,
+        payload_json: p.payload_json,
+        created_at: p.created_at,
+      })
+    }
+    Ok(out)
+  }
+
+  fn mark_flood_flushed(self : NotifyMemStore, rows~ : Array[NotifyPendingRow], now~ : String) -> Result[Unit, CoreError] {
+    self.events.push("mark_flood_flushed:" + rows.length().to_string())
+    for row in rows {
+      for p in self.pending {
+        if p.id == row.id && p.status == "queued" {
+          p.status = "flushed"
+          p.updated_at = now
+        }
+      }
+      match self.rows.get(row.dedup_key) {
+        Some(r) => {
+          if r.status == "queued" || r.status == "failed" {
+            r.status = "sent"
+            r.updated_at = now
+          }
+        }
+        None => ()
+      }
+    }
+    Ok(())
+  }
+
+  fn reserve_pending_item(
+    self : NotifyMemStore,
+    id~ : Int64,
+    dedup_key~ : String,
+    is_interactive~ : Bool,
+    refreshed_expires_at~ : String,
+    now~ : String,
+  ) -> Result[Bool, CoreError] {
+    self.events.push("reserve_pending_item:" + dedup_key)
+    let mut reserved = false
+    match self.rows.get(dedup_key) {
+      Some(r) => {
+        if r.status == "queued" || r.status == "failed" {
+          r.status = "sending"
+          if is_interactive && r.callback_token != "" {
+            r.callback_expires_at = Some(refreshed_expires_at)
+          }
+          r.updated_at = now
+          reserved = true
+        }
+      }
+      None => ()
+    }
+    if !reserved {
+      for p in self.pending {
+        if p.id == id {
+          p.status = "cancelled"
+          p.updated_at = now
+        }
+      }
+    }
+    Ok(reserved)
+  }
+
+  fn mark_pending_flushed(self : NotifyMemStore, id~ : Int64, now~ : String) -> Result[Unit, CoreError] {
+    for p in self.pending {
+      if p.id == id {
+        p.status = "flushed"
+        p.updated_at = now
+      }
+    }
+    Ok(())
+  }
+
+  fn mark_pending_cancelled(self : NotifyMemStore, id~ : Int64, now~ : String) -> Result[Unit, CoreError] {
+    for p in self.pending {
+      if p.id == id {
+        p.status = "cancelled"
+        p.updated_at = now
+      }
+    }
+    Ok(())
+  }
+
+  fn cancel_malformed_pending_item(self : NotifyMemStore, id~ : Int64, dedup_key~ : String, now~ : String) -> Result[Unit, CoreError] {
+    for p in self.pending {
+      if p.id == id {
+        p.status = "cancelled"
+        p.updated_at = now
+      }
+    }
+    match self.rows.get(dedup_key) {
+      Some(r) => {
+        if r.status == "queued" {
+          r.status = "failed"
+          r.updated_at = now
+        }
+      }
+      None => ()
+    }
+    Ok(())
+  }
+}

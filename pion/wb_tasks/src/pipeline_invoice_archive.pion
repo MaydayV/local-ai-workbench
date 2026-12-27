@@ -1,0 +1,135 @@
+import "crypto"
+import "fs"
+import "wb_core"
+import "zip"
+
+pub struct ExtractedArchiveFile {
+  pub path : String
+  pub archive_rel_path : String
+  pub depth : Int
+  pub sha256 : String
+  pub size_bytes : Int
+  pub is_etc_trans : Bool
+  pub etc_group_id : String
+}
+
+struct InvArchive {
+  sha8 : String
+  max_depth : Int
+  mut entries_left : Int
+  mut bytes_left : Int
+  leaves : Array[(ExtractedArchiveFile,Bytes)]
+}
+
+fn inv_allowed(ext : String) -> Bool {
+  ["pdf","xml","ofd","jpg","jpeg","png","webp"].contains(ext)
+}
+
+fn inv_safe_rel(name : String) -> Result[String,wb_core::CoreError] {
+  if name.starts_with("/") || name.contains("\\") || name.contains(":") ||
+    wb_core::cfg_has_control_char(name) || !wb_core::llm_is_valid_utf8(name) {
+    return Err(wb_core::InvalidInput("unsafe archive entry path"))
+  }
+  let clean : Array[String] = []
+  for part in name.split("/") {
+    if part == ".." { return Err(wb_core::InvalidInput("archive traversal rejected")) }
+    if part != "" && part != "." { clean.push(part) }
+  }
+  if clean.is_empty() { return Err(wb_core::InvalidInput("empty archive path")) }
+  Ok(clean.join("/"))
+}
+
+fn inv_zip[T](r : Result[T,zip::ZipError]) -> Result[T,wb_core::CoreError] {
+  match r { Ok(v) => Ok(v), Err(e) => Err(wb_core::InvalidInput(zip::zip_error_message(e))) }
+}
+
+// Charge nested ZIP payloads as well as leaves. Every level mutates the same
+// counters. read_entry_with_limits caps the inflater and verifies size and CRC.
+fn inv_unpack(state : InvArchive, data : Bytes, dest : String, prefix : String, depth : Int) -> Result[Unit,wb_core::CoreError] {
+  if depth > state.max_depth || state.entries_left <= 0 {
+    return Err(wb_core::InvalidInput("archive depth or entry limit exceeded"))
+  }
+  let limits = zip::Limits::{max_entries:state.entries_left,max_entry_size:state.bytes_left.to_int64(),
+    max_total_size:state.bytes_left.to_int64(),max_compression_ratio:0,reject_duplicates:false,reject_overlaps:true}
+  let reader = inv_zip(zip::ZipReader::open_with_limits(data,limits))?
+  state.entries_left -= reader.len()
+  if state.entries_left < 0 { return Err(wb_core::InvalidInput("too many archive entries")) }
+  let entries = reader.entries()
+  for i in 0..entries.length() {
+    let entry = entries[i]
+    let rel = inv_safe_rel(entry.name)?
+    if entry.is_symlink() || ((entry.external_attr >> 16) & 0xF000U) == 0xA000U || (entry.flags & 0x41U) != 0U {
+      return Err(wb_core::InvalidInput("encrypted archive or symlink rejected"))
+    }
+    if entry.uncompressed_size < 0L || entry.uncompressed_size > state.bytes_left.to_int64() {
+      return Err(wb_core::InvalidInput("archive byte limit exceeded"))
+    }
+    let ext = inv_extension(rel)
+    if !entry.is_dir() && ext != "zip" && !inv_allowed(ext) {
+      return Err(wb_core::InvalidInput("disallowed archive file extension: "+ext))
+    }
+    let payload = inv_zip(reader.read_entry_with_limits(i,limits))?
+    state.bytes_left -= payload.length()
+    if state.bytes_left < 0 { return Err(wb_core::InvalidInput("archive byte limit exceeded")) }
+    if entry.is_dir() { continue }
+    let full = prefix+rel
+    if ext == "zip" {
+      let stem = rel.slice(0,rel.length()-4)
+      let _ = inv_safe_rel(stem)?
+      if wb_core::path_basename(stem) == "." || wb_core::path_basename(stem) == ".." {
+        return Err(wb_core::InvalidInput("unsafe nested archive name"))
+      }
+      inv_unpack(state,payload,wb_core::path_join(dest,stem),full+"/",depth+1)?
+      continue
+    }
+    let name = wb_core::ascii_lower(wb_core::path_basename(rel))
+    let detail = (name == "trans.pdf" || name.starts_with("trans_")) && (depth >= 2 || wb_core::ascii_lower(prefix).contains("detail"))
+    let parts = full.split("/")
+    let group = if parts.length() > 1 && !wb_core::ascii_lower(parts[0]).ends_with(".zip") { parts[0] } else { "root" }
+    let leaf = ExtractedArchiveFile::{path:wb_core::path_join(dest,rel),archive_rel_path:full,depth:depth,
+      sha256:crypto::sha256_hex(payload),size_bytes:payload.length(),is_etc_trans:detail,etc_group_id:state.sha8+":"+group}
+    state.leaves.push((leaf,payload))
+  }
+  Ok(())
+}
+
+fn inv_archive_leaf(w : World, leaf : ExtractedArchiveFile, data : Bytes) -> Result[ExtractedArchiveFile,wb_core::CoreError] {
+  let parent = wb_core::path_parent(leaf.path)
+  let dir = inv_dir(w,parent,true)?
+  let result = inv_publish(w,dir,wb_core::path_basename(leaf.path),data,true)
+  let _ = fs::dir_close(w,dir)
+  Ok(ExtractedArchiveFile::{..leaf,path:wb_core::path_join(parent,result?)})
+}
+
+fn inv_remove_leaf(w : World, path : String) -> Result[Unit,wb_core::CoreError] {
+  let dir = inv_dir(w,wb_core::path_parent(path),false)?
+  let res = fs::dir_remove_file(w,dir,wb_core::path_basename(path))
+  let _ = fs::dir_close(w,dir)
+  inv_io(res)
+}
+
+fn inv_extract(w : World, data : Bytes, sha : String, dest_dir : String, max_depth : Int, max_entries : Int, max_bytes : Int) -> Result[Array[ExtractedArchiveFile],wb_core::CoreError] {
+  let state = InvArchive::{sha8:sha.slice(0,8),max_depth:if max_depth == 0 { 2 } else { max_depth },
+    entries_left:if max_entries == 0 { 500 } else { max_entries },
+    bytes_left:if max_bytes == 0 { MAX_ATTACHMENT_BYTES } else { max_bytes },leaves:[]}
+  inv_unpack(state,data,dest_dir,"",1)?
+  inv_mkdir(w,dest_dir)?
+  let out : Array[ExtractedArchiveFile] = []
+  for pair in state.leaves {
+    match inv_archive_leaf(w,pair.0,pair.1) {
+      Ok(leaf) => out.push(leaf)
+      Err(e) => {
+        let mut failed = false
+        for item in out { if inv_remove_leaf(w,item.path).is_err() { failed = true } }
+        if failed { return Err(wb_core::Io("archive rollback incomplete: "+wb_core::core_error_message(e))) }
+        return Err(e)
+      }
+    }
+  }
+  Ok(out)
+}
+
+pub fn extract_archive_safe(w : World, zip_path : String, dest_dir : String, max_depth : Int, max_entries : Int, max_bytes : Int) -> Result[Array[ExtractedArchiveFile],wb_core::CoreError] {
+  let data = inv_read_bytes(w,zip_path,if max_bytes > MAX_ATTACHMENT_BYTES { max_bytes } else { MAX_ATTACHMENT_BYTES })?
+  inv_extract(w,data,crypto::sha256_hex(data),dest_dir,max_depth,max_entries,max_bytes)
+}

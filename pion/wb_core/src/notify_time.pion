@@ -1,0 +1,153 @@
+///| Local wall-clock instants for the notification state machine.
+///| `NotifyTime` = Unix seconds + the UTC offset that was in force at that instant
+///| (replaces chrono `DateTime<Local>`), plus the quiet-hours window helpers
+///| (core/src/notify.rs: `is_within_notify_window`, `next_window_start_local`).
+
+import "os"
+import "time"
+
+pub struct NotifyTime {
+  pub epoch_secs : Int64
+  pub offset_secs : Int
+}
+
+fn ntf_floor_div(a : Int64, b : Int64) -> Int64 {
+  let q = a / b
+  if (a % b != 0L) && ((a < 0L) != (b < 0L)) {
+    q - 1L
+  } else {
+    q
+  }
+}
+
+fn ntf_floor_mod(a : Int64, b : Int64) -> Int64 {
+  a - ntf_floor_div(a, b) * b
+}
+
+pub fn notify_time_new(epoch_secs : Int64, offset_secs : Int) -> NotifyTime {
+  NotifyTime::{ epoch_secs: epoch_secs, offset_secs: offset_secs }
+}
+
+/// Current instant with the local UTC offset in force right now.
+pub fn notify_time_now(w : World) -> NotifyTime {
+  let secs = clock_now_ms(w) / 1000L
+  let off = match os::utc_offset(w, secs) {
+    Ok(o) => o
+    Err(_) => 0
+  }
+  notify_time_new(secs, off)
+}
+
+/// Builds an instant from local civil fields at a fixed UTC offset (tests, callers with parsed dates).
+pub fn notify_time_from_civil(
+  year : Int,
+  month : Int,
+  day : Int,
+  hour : Int,
+  minute : Int,
+  second : Int,
+  offset_secs : Int,
+) -> Result[NotifyTime, CoreError] {
+  let d = match time::Date::new(year, month, day) {
+    Ok(v) => v
+    Err(_) => return Err(InvalidInput("invalid civil date"))
+  }
+  if hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59 {
+    return Err(InvalidInput("invalid civil time"))
+  }
+  let local = d.to_epoch_days().to_int64() * 86400L + (hour * 3600 + minute * 60 + second).to_int64()
+  Ok(notify_time_new(local - offset_secs.to_int64(), offset_secs))
+}
+
+pub fn notify_time_add_secs(t : NotifyTime, secs : Int64) -> NotifyTime {
+  notify_time_new(t.epoch_secs + secs, t.offset_secs)
+}
+
+/// RFC 3339 with the local offset (`2026-12-20T10:00:00+08:00`), like chrono `to_rfc3339`.
+pub fn notify_time_to_rfc3339(t : NotifyTime) -> String {
+  match (time::Timestamp::from_second(t.epoch_secs), time::Offset::from_seconds(t.offset_secs)) {
+    (Ok(ts), Ok(off)) => ts.to_rfc3339_with_offset(off)
+    _ => "1970-01-01T00:00:00Z"
+  }
+}
+
+/// Seconds since local midnight, 0..86399.
+pub fn notify_time_secs_of_day(t : NotifyTime) -> Int {
+  ntf_floor_mod(t.epoch_secs + t.offset_secs.to_int64(), 86400L).to_int()
+}
+
+/// Local `(year, month, day, hour, minute, second)`.
+pub fn notify_time_civil(t : NotifyTime) -> (Int, Int, Int, Int, Int, Int) {
+  let local = t.epoch_secs + t.offset_secs.to_int64()
+  let days = ntf_floor_div(local, 86400L).to_int()
+  let sod = ntf_floor_mod(local, 86400L).to_int()
+  let (y, m, d) = match time::Date::from_epoch_days(days) {
+    Ok(dt) => (dt.year, dt.month, dt.day)
+    Err(_) => (1970, 1, 1)
+  }
+  (y, m, d, sod / 3600, (sod % 3600) / 60, sod % 60)
+}
+
+fn ntf_pad2(n : Int) -> String {
+  if n < 10 {
+    "0" + n.to_string()
+  } else {
+    n.to_string()
+  }
+}
+
+fn ntf_pad4(n : Int) -> String {
+  let s = n.to_string()
+  if s.length() >= 4 {
+    s
+  } else {
+    "0000".slice(0, 4 - s.length()) + s
+  }
+}
+
+/// `%Y-%m-%d %H:%M` (flood summary heading).
+pub fn notify_time_format_minute(t : NotifyTime) -> String {
+  let (y, mo, d, h, mi, _) = notify_time_civil(t)
+  ntf_pad4(y) + "-" + ntf_pad2(mo) + "-" + ntf_pad2(d) + " " + ntf_pad2(h) + ":" + ntf_pad2(mi)
+}
+
+/// `%Y-%m-%d_%H%M%S` (flood archive file names).
+pub fn notify_time_format_file_stamp(t : NotifyTime) -> String {
+  let (y, mo, d, h, mi, s) = notify_time_civil(t)
+  ntf_pad4(y) + "-" + ntf_pad2(mo) + "-" + ntf_pad2(d) + "_" + ntf_pad2(h) + ntf_pad2(mi) + ntf_pad2(s)
+}
+
+/// True when `now` lies in the `HH:MM-HH:MM` window; windows crossing midnight (start > end) wrap.
+pub fn is_within_notify_window(now : NotifyTime, window_spec : String) -> Result[Bool, CoreError] {
+  let (start, end) = parse_notify_window(window_spec)?
+  let minute = notify_time_secs_of_day(now) / 60
+  if start <= end {
+    Ok(minute >= start && minute < end)
+  } else {
+    Ok(minute >= start || minute < end)
+  }
+}
+
+/// Next window start strictly after `now`, assuming the offset of `now` stays in force
+/// (pure; see `next_window_start_local` for the DST-aware variant).
+pub fn notify_next_window_start_fixed_offset(now : NotifyTime, start_min : Int) -> NotifyTime {
+  let sod = notify_time_secs_of_day(now)
+  let local_now = now.epoch_secs + now.offset_secs.to_int64()
+  let day_start_local = local_now - sod.to_int64()
+  let add_days = if sod < start_min * 60 { 0L } else { 86400L }
+  let target_local = day_start_local + add_days + (start_min * 60).to_int64()
+  notify_time_new(target_local - now.offset_secs.to_int64(), now.offset_secs)
+}
+
+/// Next local window start; the UTC offset is re-resolved at the target instant so a DST change
+/// between `now` and the target keeps the wall-clock start time.
+pub fn next_window_start_local(w : World, now : NotifyTime, window_spec : String) -> Result[NotifyTime, CoreError] {
+  let (start, _) = parse_notify_window(window_spec)?
+  let cand = notify_next_window_start_fixed_offset(now, start)
+  let target_local = cand.epoch_secs + now.offset_secs.to_int64()
+  let off2 = match os::utc_offset(w, cand.epoch_secs) {
+    Ok(o) => o
+    Err(_) => now.offset_secs
+  }
+  Ok(notify_time_new(target_local - off2.to_int64(), off2))
+}

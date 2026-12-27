@@ -1,0 +1,465 @@
+///| Filesystem-level tests for monitor_config.json load/save/rollback, rolling snapshots,
+///| unknown-key preservation, quarantine, locking hygiene and symlink hardening.
+
+import "fs"
+import "json"
+
+fn t_write(w : World, path : String, text : String) -> Unit {
+  match fs::write_file(w, path, text.to_bytes()) {
+    Ok(_) => ()
+    Err(e) => panic("write " + path + ": " + e.message)
+  }
+}
+
+fn t_read(w : World, path : String) -> String {
+  match fs::read_to_string(w, path) {
+    Ok(s) => s
+    Err(e) => panic("read " + path + ": " + e.message)
+  }
+}
+
+fn t_json(text : String) -> json::JsonValue {
+  match json::parse(text) {
+    Ok(v) => v
+    Err(e) => panic("json: " + e + " in " + text)
+  }
+}
+
+fn t_get(v : json::JsonValue, path : Array[String]) -> Option[json::JsonValue] {
+  let mut cur = v
+  for k in path {
+    match json::obj_get(cur, k) {
+      Some(x) => cur = x
+      None => return None
+    }
+  }
+  Some(cur)
+}
+
+fn t_has(v : json::JsonValue, path : Array[String]) -> Bool {
+  t_get(v, path).is_some()
+}
+
+fn t_ls(w : World, dir : String) -> Array[String] {
+  match fs::read_dir_names_unsorted(w, dir) {
+    Ok(names) => {
+      names.sort()
+      names
+    }
+    Err(_) => []
+  }
+}
+
+fn t_kind[T](r : Result[T, CoreError]) -> String {
+  match r {
+    Ok(_) => "Ok"
+    Err(e) => core_error_kind(e)
+  }
+}
+
+fn t_text(c : Config) -> String {
+  cfg_json_pretty(c.to_json())
+}
+
+fn t_save_text(w : World, home : String, c : Config) -> Unit {
+  t_write(w, path_join(home, "monitor_config.json"), t_text(c))
+}
+
+fn t_is_hex8(s : String) -> Bool {
+  if s.length() != 8 {
+    return false
+  }
+  for i in 0..8 {
+    let b = s[i]
+    if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) {
+      return false
+    }
+  }
+  true
+}
+
+fn t_snap_names(w : World, home : String) -> Array[String] {
+  let out : Array[String] = []
+  for n in t_ls(w, path_join(home, "config_snapshots")) {
+    if n.ends_with(".json") {
+      out.push(n)
+    }
+  }
+  out
+}
+
+fn t_check_snapshot_name_format(w : World, home : String, name : String) -> Unit {
+  assert(name.length() == 27, "snapshot name length 13+1+8+5: " + name)
+  for i in 0..13 {
+    assert(name[i] >= 48 && name[i] <= 57, "13 decimal digits: " + name)
+  }
+  assert(name[13] == 95, "underscore at 13: " + name)
+  assert(t_is_hex8(name.slice(14, 22)), "8 hex chars: " + name)
+  assert(name.ends_with(".json"), "json ext")
+  let bytes = match fs::read_file(w, path_join(path_join(home, "config_snapshots"), name)) {
+    Ok(b) => b
+    Err(e) => panic(e.message)
+  }
+  assert(cfg_sha256_hex(bytes).slice(0, 8) == name.slice(14, 22), "sha8 prefix must match raw bytes of " + name)
+}
+
+test "suite4_config_quarantine_fail_closed_and_ten_snapshot_pruning" (w : World) {
+  let home = t_tmp_dir(w, "quar")
+  let cfg_path = path_join(home, "monitor_config.json")
+
+  t_write(w, cfg_path, "{ not valid json !!!")
+  assert(t_kind(Config::load_snapshot(w, home)) == "CorruptState", "corrupt JSON => CorruptState")
+  assert(!fs_exists(w, cfg_path), "corrupt file must be moved aside, never overwritten")
+  let quarantined = t_ls(w, home).length()
+  let mut corrupt_count = 0
+  for n in t_ls(w, home) {
+    if n.contains(".corrupt.") {
+      corrupt_count += 1
+    }
+  }
+  assert(corrupt_count == 1 && quarantined >= 1, "exactly one quarantined file")
+
+  // schema/type failures: wrong-typed content is quarantined (serde error), bad values are ConfigInvalid
+  let bad_ver = t_base()
+  bad_ver.schema_version = 2
+  t_save_text(w, home, bad_ver)
+  assert(t_kind(Config::load_snapshot(w, home)) == "ConfigInvalid", "schema_version 2")
+  assert(fs_exists(w, cfg_path), "invalid-but-parsable config is not quarantined")
+  let bad_red = t_base()
+  bad_red.global.redact_outbound = false
+  t_save_text(w, home, bad_red)
+  assert(t_kind(Config::load_snapshot(w, home)) == "ConfigInvalid", "redact_outbound=false must fail closed on load")
+  assert(t_ls(w, path_join(home, "config_snapshots")).length() == 0, "invalid configs never create snapshots")
+  t_write(w, cfg_path, t_q("{'schema_version':'1','global':{},'llm':{'base_url':'x','default_model':'m'},'channels':{}}"))
+  assert(t_kind(Config::load_snapshot(w, home)) == "CorruptState", "type error => CorruptState")
+  assert(!fs_exists(w, cfg_path), "type-error file quarantined")
+  assert(t_kind(Config::load_snapshot(w, home)) == "NotFound", "missing file => NotFound")
+
+  // 12 distinct valid loads => at most 10 snapshots survive
+  for i in 1..13 {
+    let c = t_base()
+    c.llm.daily_call_cap = 10 + i
+    t_save_text(w, home, c)
+    match Config::load_snapshot(w, home) {
+      Ok(loaded) => assert(loaded.llm.daily_call_cap == 10 + i, "loaded value")
+      Err(e) => panic(core_error_message(e))
+    }
+  }
+  let snaps = t_snap_names(w, home)
+  assert(snaps.length() == 10, "snapshots must be pruned to at most 10, got " + snaps.length().to_string())
+  let mut prev = ""
+  for n in snaps {
+    t_check_snapshot_name_format(w, home, n)
+    assert(n > prev, "names strictly increasing (monotonic ms)")
+    prev = n
+  }
+  // oldest two were pruned: caps 13..=22 remain
+  let newest = t_read(w, path_join(path_join(home, "config_snapshots"), snaps[9]))
+  assert(newest.contains("\"daily_call_cap\": 22"), "newest snapshot is the last load")
+  let oldest = t_read(w, path_join(path_join(home, "config_snapshots"), snaps[0]))
+  assert(oldest.contains("\"daily_call_cap\": 13"), "oldest kept snapshot is the 3rd load")
+  // reloading identical content adds nothing
+  let _ = Config::load_snapshot(w, home)
+  assert(t_snap_names(w, home).length() == 10 && t_snap_names(w, home)[9] == snaps[9], "identical content is not re-snapshotted")
+  let listed = list_config_snapshots(w, home)
+  assert(listed.length() == 10 && listed[0] == snaps[9] && listed[9] == snaps[0], "list newest first")
+
+  // path traversal and bad names in rollback
+  for bad in ["../monitor_config.json", "a/b.json", "x\\y.json", "..", ".hidden.json", "nope.txt", "", "a..b.json", "/etc/passwd"] {
+    assert(t_kind(Config::rollback_snapshot(w, home, bad)) == "InvalidInput", "rollback name '" + bad + "' must be InvalidInput")
+  }
+  assert(t_kind(Config::rollback_snapshot(w, home, "0000000000000_deadbeef.json")) == "NotFound", "missing snapshot => NotFound")
+  t_rm(w, home)
+}
+
+test "save_atomic_and_rollback_leak_zero_snapshot_locks" (w : World) {
+  let home = t_tmp_dir(w, "lockhyg")
+  let cfg = t_cfg(t_q("{'schema_version':1,'global':{'redact_outbound':true,'dry_run':true},'llm':{'base_url':'https://api.example.com/v1','default_model':'gpt-4o-mini','daily_call_cap':100},'channels':{}}"))
+  match cfg.save_atomic(w, home) {
+    Ok(_) => ()
+    Err(e) => panic(core_error_message(e))
+  }
+  cfg.llm.daily_call_cap = 150
+  match cfg.save_atomic(w, home) {
+    Ok(_) => ()
+    Err(e) => panic(core_error_message(e))
+  }
+  let snaps = t_snap_names(w, home)
+  assert(snaps.length() == 2, "two snapshots, got " + snaps.length().to_string())
+  let rolled = match Config::rollback_snapshot(w, home, snaps[0]) {
+    Ok(c) => c
+    Err(e) => panic(core_error_message(e))
+  }
+  assert(rolled.llm.daily_call_cap == 100, "rolled back value")
+  let on_disk = t_cfg(t_read(w, path_join(home, "monitor_config.json")))
+  assert(on_disk.llm.daily_call_cap == 100, "live file rolled back")
+  let locks = t_ls(w, path_join(home, "locks"))
+  assert(locks.length() == 2 && locks[0] == "config_snapshots.lock" && locks[1] == "monitor_config.lock", "no per-snapshot lock files leak")
+  assert(t_snap_names(w, home).length() == 2, "rollback of already-snapshotted content adds no snapshot")
+  assert(t_ls(w, home).contains("monitor_config.json"), "live config present")
+  t_rm(w, home)
+}
+
+test "save_atomic_preserves_unknown_json_keys_and_replaces_user_maps" (w : World) {
+  let home = t_tmp_dir(w, "unknown")
+  let cfg_path = path_join(home, "monitor_config.json")
+  t_write(w, cfg_path, t_q("{'schema_version':1,'x_top':{'a':[1,2,3]},'global':{'redact_outbound':true,'x_global':'keep','ipc_socket_path':'/tmp/old.sock'},'llm':{'base_url':'https://api.example.com/v1','default_model':'m','task_models':{'old':'gone','keep':'k'},'x_llm':[1,2]},'tasks':{'t1':{'enabled':true,'x_task':7},'dropped':{'enabled':false,'x_dropped':1}},'channels':{'voice':{'x_voice':true,'hotword_aliases':{'a':['b']}},'x_channels':'c'},'groups':{'g1_products':{'P':['c1']},'x_groups':null},'persona':{'audience_overrides':{'oc1':'supplier'},'x_persona':1.5}}"))
+  let cfg = match Config::load_snapshot(w, home) {
+    Ok(c) => c
+    Err(e) => panic(core_error_message(e))
+  }
+  assert(cfg.global.ipc_socket_path == Some("/tmp/old.sock"), "ipc loaded")
+  // user edits: drop a task + task model + alias + group product + override, add new ones, clear ipc
+  cfg.llm.task_models.remove("old")
+  cfg.llm.task_models.set("new", "gpt-x")
+  cfg.tasks.remove("dropped")
+  match cfg.tasks.get("t1") {
+    Some(t) => t.interval_sec = 1234
+    None => panic("t1")
+  }
+  cfg.channels.voice.hotword_aliases.remove("a")
+  cfg.groups.g1_products.remove("P")
+  cfg.persona.audience_overrides.remove("oc1")
+  cfg.global.ipc_socket_path = None
+  cfg.llm.daily_call_cap = 77
+  match cfg.save_atomic(w, home) {
+    Ok(_) => ()
+    Err(e) => panic(core_error_message(e))
+  }
+  let v = t_json(t_read(w, cfg_path))
+  assert(t_has(v, ["x_top", "a"]), "unknown top-level key preserved")
+  assert(t_has(v, ["global", "x_global"]), "unknown global key preserved")
+  assert(t_has(v, ["llm", "x_llm"]), "unknown llm key preserved")
+  assert(t_has(v, ["tasks", "t1", "x_task"]), "unknown key inside a retained task preserved")
+  assert(t_has(v, ["channels", "voice", "x_voice"]), "unknown nested voice key preserved")
+  assert(t_has(v, ["channels", "x_channels"]), "unknown channels key preserved")
+  assert(t_has(v, ["groups", "x_groups"]), "unknown groups key preserved")
+  assert(t_has(v, ["persona", "x_persona"]), "unknown persona key preserved")
+  assert(!t_has(v, ["llm", "task_models", "old"]) && t_has(v, ["llm", "task_models", "new"]) && t_has(v, ["llm", "task_models", "keep"]), "task_models replaced wholesale (old removed, keep + new present)")
+  assert(!t_has(v, ["tasks", "dropped"]), "removed task must not resurrect (and its unknown keys go with it)")
+  assert(t_has(v, ["tasks", "t1"]), "task t1 kept")
+  assert(!t_has(v, ["channels", "voice", "hotword_aliases", "a"]), "hotword_aliases replaced wholesale")
+  assert(!t_has(v, ["groups", "g1_products", "P"]), "g1_products replaced wholesale")
+  assert(!t_has(v, ["persona", "audience_overrides", "oc1"]), "audience_overrides replaced wholesale")
+  assert(!t_has(v, ["global", "ipc_socket_path"]), "ipc_socket_path explicitly cleared => key removed")
+  let reloaded = match Config::load_snapshot(w, home) {
+    Ok(c) => c
+    Err(e) => panic(core_error_message(e))
+  }
+  assert(reloaded.llm.daily_call_cap == 77 && reloaded.global.ipc_socket_path.is_none(), "typed values persisted")
+  match reloaded.tasks.get("t1") {
+    Some(t) => assert(t.interval_sec == 1234, "task edit persisted")
+    None => panic("t1")
+  }
+  // setting it again writes it back
+  reloaded.global.ipc_socket_path = Some("$ASSISTANT_HOME/run/new.sock")
+  match reloaded.save_atomic(w, home) {
+    Ok(_) => ()
+    Err(e) => panic(core_error_message(e))
+  }
+  let v2 = t_json(t_read(w, cfg_path))
+  match t_get(v2, ["global", "ipc_socket_path"]) {
+    Some(json::JStr(s)) => assert(s == "$ASSISTANT_HOME/run/new.sock", "ipc written")
+    _ => panic("ipc_socket_path missing after set")
+  }
+  assert(t_has(v2, ["x_top", "a"]) && t_has(v2, ["tasks", "t1", "x_task"]), "unknown keys survive repeated saves")
+  t_rm(w, home)
+}
+
+test "save_atomic_rejects_redact_false_and_leaves_state_untouched" (w : World) {
+  let home = t_tmp_dir(w, "norf")
+  let c = t_base()
+  match c.save_atomic(w, home) {
+    Ok(_) => ()
+    Err(e) => panic(core_error_message(e))
+  }
+  let cfg_path = path_join(home, "monitor_config.json")
+  let before = t_read(w, cfg_path)
+  let snaps_before = t_snap_names(w, home)
+  c.global.redact_outbound = false
+  assert(t_kind(c.save_atomic(w, home)) == "ConfigInvalid", "redact_outbound=false must be rejected on save")
+  assert(t_read(w, cfg_path) == before, "file untouched")
+  assert(t_snap_names(w, home).length() == snaps_before.length(), "no snapshot for rejected config")
+  let c2 = t_base()
+  c2.global.notify_window = "nope"
+  assert(t_kind(c2.save_atomic(w, home)) == "ConfigInvalid", "invalid window rejected")
+  let c3 = t_base()
+  c3.channels.invoice.ledger_filename = "../evil.xlsx"
+  assert(t_kind(c3.save_atomic(w, home)) == "ConfigInvalid", "bad ledger name rejected")
+  let c4 = t_base()
+  c4.channels.invoice.root_dir = "/etc"
+  assert(t_kind(c4.save_atomic(w, home)) == "ConfigInvalid", "forbidden invoice root rejected")
+  let c5 = t_base()
+  c5.channels.wechat.mcp_url = "http://evil.example.com/mcp"
+  assert(t_kind(c5.save_atomic(w, home)) == "ConfigInvalid", "non-loopback mcp rejected")
+  assert(t_read(w, cfg_path) == before, "file still untouched")
+  t_rm(w, home)
+}
+
+test "save_atomic_snapshot_retention_permissions_and_corrupt_existing" (w : World) {
+  let home = t_tmp_dir(w, "retain")
+  let cfg_path = path_join(home, "monitor_config.json")
+  // corrupt existing file is overwritten without a snapshot of the garbage
+  t_write(w, cfg_path, "garbage{")
+  let c = t_base()
+  match c.save_atomic(w, home) {
+    Ok(_) => ()
+    Err(e) => panic(core_error_message(e))
+  }
+  let after_first = t_snap_names(w, home)
+  assert(after_first.length() == 1, "only the new content is snapshotted, got " + after_first.length().to_string())
+  // 15 distinct saves => capped at 10
+  for i in 1..16 {
+    c.llm.daily_call_cap = 100 + i
+    match c.save_atomic(w, home) {
+      Ok(_) => ()
+      Err(e) => panic(core_error_message(e))
+    }
+  }
+  let snaps = t_snap_names(w, home)
+  assert(snaps.length() == 10, "retention cap is 10, got " + snaps.length().to_string())
+  let mut prev = ""
+  for n in snaps {
+    t_check_snapshot_name_format(w, home, n)
+    assert(n > prev, "monotonic names")
+    prev = n
+  }
+  // saving the same content again does not create a snapshot
+  match c.save_atomic(w, home) {
+    Ok(_) => ()
+    Err(e) => panic(core_error_message(e))
+  }
+  assert(t_snap_names(w, home).length() == 10 && t_snap_names(w, home)[9] == snaps[9], "idempotent save adds no snapshot")
+  // permissions: 0600 files, 0700 snapshot dir
+  match file_mode_bits(cfg_path) {
+    Ok(m) => assert(m == 384, "monitor_config.json must be 0600, got " + m.to_string())
+    Err(e) => panic(core_error_message(e))
+  }
+  match file_mode_bits(path_join(path_join(home, "config_snapshots"), snaps[9])) {
+    Ok(m) => assert(m == 384, "snapshot must be 0600, got " + m.to_string())
+    Err(e) => panic(core_error_message(e))
+  }
+  match file_mode_bits(path_join(home, "config_snapshots")) {
+    Ok(m) => assert(m == 448, "snapshot dir must be 0700, got " + m.to_string())
+    Err(e) => panic(core_error_message(e))
+  }
+  // serialised form ends with a newline and is pretty JSON
+  let text = t_read(w, cfg_path)
+  assert(text.ends_with("}\n") && text.starts_with("{\n  \"schema_version\": 1,"), "pretty JSON with trailing newline")
+  t_rm(w, home)
+}
+
+test "rollback_snapshot_semantics" (w : World) {
+  let home = t_tmp_dir(w, "rollback")
+  let cfg_path = path_join(home, "monitor_config.json")
+  let c = t_base()
+  c.llm.daily_call_cap = 11
+  match c.save_atomic(w, home) {
+    Ok(_) => ()
+    Err(e) => panic(core_error_message(e))
+  }
+  c.llm.daily_call_cap = 12
+  match c.save_atomic(w, home) {
+    Ok(_) => ()
+    Err(e) => panic(core_error_message(e))
+  }
+  let snaps = t_snap_names(w, home)
+  assert(snaps.length() == 2, "two snaps")
+  let snap0_raw = t_read(w, path_join(path_join(home, "config_snapshots"), snaps[0]))
+  // an out-of-band valid edit (with an unknown key) is snapshotted before being overwritten by the rollback
+  let edited = c.clone()
+  edited.llm.daily_call_cap = 13
+  t_write(w, cfg_path, t_text(edited))
+  match Config::rollback_snapshot(w, home, snaps[0]) {
+    Ok(r) => assert(r.llm.daily_call_cap == 11, "rolled value")
+    Err(e) => panic(core_error_message(e))
+  }
+  assert(t_read(w, cfg_path) == snap0_raw, "live file is byte-exact copy of the snapshot")
+  let after = t_snap_names(w, home)
+  assert(after.length() == 3, "pre-rollback live config snapshotted, got " + after.length().to_string())
+  let mut found13 = false
+  for n in after {
+    if t_read(w, path_join(path_join(home, "config_snapshots"), n)).contains("\"daily_call_cap\": 13") {
+      found13 = true
+    }
+  }
+  assert(found13, "the replaced live config is recoverable")
+
+  // an invalid-but-parsable snapshot is refused and leaves the live config alone
+  let bad = t_base()
+  bad.global.redact_outbound = false
+  let bad_name = "9999999999999_aaaaaaaa.json"
+  t_write(w, path_join(path_join(home, "config_snapshots"), bad_name), t_text(bad))
+  let live_before = t_read(w, cfg_path)
+  assert(t_kind(Config::rollback_snapshot(w, home, bad_name)) == "ConfigInvalid", "redact=false snapshot cannot be rolled back")
+  assert(t_read(w, cfg_path) == live_before, "live config untouched by refused rollback")
+  // a corrupt snapshot is quarantined and the live config stays
+  let corrupt_name = "9999999999998_bbbbbbbb.json"
+  t_write(w, path_join(path_join(home, "config_snapshots"), corrupt_name), "{{{")
+  assert(t_kind(Config::rollback_snapshot(w, home, corrupt_name)) == "CorruptState", "corrupt snapshot => CorruptState")
+  assert(!fs_exists(w, path_join(path_join(home, "config_snapshots"), corrupt_name)), "corrupt snapshot moved aside")
+  assert(t_read(w, cfg_path) == live_before, "live config untouched by corrupt snapshot")
+  t_rm(w, home)
+}
+
+test "update_config_locked_read_modify_write" (w : World) {
+  let home = t_tmp_dir(w, "update")
+  let cfg_path = path_join(home, "monitor_config.json")
+  let r1 = update_config_locked(w, home, t_base(), fn(c : Config) -> Result[Unit, CoreError] {
+    c.llm.daily_call_cap = 31
+    Ok(())
+  })
+  match r1 {
+    Ok(c) => assert(c.llm.daily_call_cap == 31, "fallback mutated")
+    Err(e) => panic(core_error_message(e))
+  }
+  // externally add an unknown key; update must keep it and re-read the live values
+  let v = t_json(t_read(w, cfg_path))
+  t_write(w, cfg_path, cfg_json_pretty(cfg_obj_set(v, "x_external", json::JStr("hello"))))
+  let r2 = update_config_locked(w, home, t_base(), fn(c : Config) -> Result[Unit, CoreError] {
+    assert(c.llm.daily_call_cap == 31, "mutate sees the live (locked re-read) value, not the fallback")
+    c.llm.monthly_call_cap = 3000
+    Ok(())
+  })
+  match r2 {
+    Ok(c) => assert(c.llm.monthly_call_cap == 3000, "second mutate")
+    Err(e) => panic(core_error_message(e))
+  }
+  let v2 = t_json(t_read(w, cfg_path))
+  assert(t_has(v2, ["x_external"]), "unknown key preserved by locked update")
+  let before = t_read(w, cfg_path)
+  let r3 = update_config_locked(w, home, t_base(), fn(c : Config) -> Result[Unit, CoreError] {
+    c.global.redact_outbound = false
+    Ok(())
+  })
+  assert(t_kind(r3) == "ConfigInvalid", "update producing redact_outbound=false is rejected")
+  let r4 = update_config_locked(w, home, t_base(), fn(c : Config) -> Result[Unit, CoreError] {
+    c.llm.daily_call_cap = 1
+    Err(InvalidInput("abort"))
+  })
+  assert(t_kind(r4) == "InvalidInput", "mutate error propagates")
+  assert(t_read(w, cfg_path) == before, "failed updates leave the file untouched")
+  // a corrupt live file is quarantined, never silently replaced by the fallback
+  t_write(w, cfg_path, "oops{")
+  let r5 = update_config_locked(w, home, t_base(), fn(c : Config) -> Result[Unit, CoreError] {
+    c.llm.daily_call_cap = 2
+    Ok(())
+  })
+  assert(t_kind(r5) == "CorruptState", "corrupt live file => CorruptState")
+  assert(!fs_exists(w, cfg_path), "quarantined, not overwritten")
+  t_rm(w, home)
+}
+
+test "config_lock_symlink_is_refused" (w : World) {
+  let home = t_tmp_dir(w, "locksym")
+  let locks = path_join(home, "locks")
+  let _ = fs::create_dir_all(w, locks)
+  let target = path_join(home, "elsewhere.lock")
+  t_write(w, target, "")
+  let _ = fs::symlink_file(w, target, path_join(locks, "monitor_config.lock"))
+  t_save_text(w, home, t_base())
+  assert(t_kind(Config::load_snapshot(w, home)) != "Ok", "load must refuse a symlinked lock file")
+  assert(t_kind(t_base().save_atomic(w, home)) != "Ok", "save must refuse a symlinked lock file")
+  assert(t_snap_names(w, home).length() == 0, "nothing was snapshotted")
+  t_rm(w, home)
+}

@@ -1,0 +1,112 @@
+import "json"
+import "wb_core"
+
+fn inv_b64_value(b : Int) -> Int {
+  if b >= 65 && b <= 90 { return b-65 }
+  if b >= 97 && b <= 122 { return b-71 }
+  if b >= 48 && b <= 57 { return b+4 }
+  if b == 43 || b == 45 { return 62 }
+  if b == 47 || b == 95 { return 63 }
+  -1
+}
+
+fn inv_decode_base64(input : String, remaining : Int) -> Result[Bytes,wb_core::CoreError] {
+  let cap = ((remaining+2)/3)*4
+  let over = wb_core::InvalidInput("wechat attachment exceeds remaining 30 MiB budget")
+  if remaining < 0 || input.length() > cap+cap/32+16 { return Err(over) }
+  let buffer = Bytes::new((input.length()/4)*3+3)
+  let mut symbols = 0
+  let mut pad = 0
+  let mut acc = 0
+  let mut bits = 0
+  let mut used = 0
+  for i in 0..input.length() {
+    let b = input[i]
+    if b == 32 || b == 9 || b == 10 || b == 12 || b == 13 { continue }
+    if b == 61 { pad += 1; continue }
+    let n = inv_b64_value(b)
+    if pad > 0 || n < 0 { return Err(wb_core::Proc("invalid wechat MCP base64 or interior padding")) }
+    symbols += 1
+    acc = ((acc << 6) | n) & 65535
+    bits += 6
+    if bits >= 8 {
+      if used >= remaining { return Err(over) }
+      bits -= 8
+      buffer[used] = ((acc >> bits) & 255).to_byte()
+      used += 1
+    }
+  }
+  if symbols+pad > cap { return Err(over) }
+  if symbols%4 == 1 || pad > 2 || (pad > 0 && (symbols+pad)%4 != 0) {
+    return Err(wb_core::Proc("invalid wechat MCP base64 length or padding"))
+  }
+  Ok(buffer.slice(0,used))
+}
+
+struct InvMedia {
+  data : Bytes
+  name : String
+  mime : String
+}
+
+fn inv_mcp_read(w : World, mcp : InvMcp, media_ref : String, image : Bool) -> Result[InvMedia,wb_core::CoreError] {
+  let chunks : Array[Bytes] = []
+  let mut used = 0
+  let mut size = -1L
+  let mut version = ""
+  let mut name = ""
+  let mut mime = ""
+  let tool = if image { "messages.read_media" } else { "messages.read_file" }
+  for _ in 0..64 {
+    let args = [json::field("media_ref",json::JStr(media_ref)),json::field("allow_download",json::JBool(mcp.download && used == 0))]
+    if image { args.push(json::field("representation",json::JStr("source"))) }
+    else {
+      args.push(json::field("byte_offset",json::JInt(used.to_int64())))
+      args.push(json::field("byte_length",json::JInt(786432L)))
+      if !version.is_empty() { args.push(json::field("source_version",json::JStr(version))) }
+    }
+    let item = inv_mcp_call(w,mcp,tool,args)?
+    if !image {
+      match col_get(item,"total_size") {
+        json::JNull => ()
+        json::JInt(n) if n >= 0L && n <= MAX_ATTACHMENT_BYTES.to_int64() && (size < 0L || size == n) => size = n
+        _ => return Err(wb_core::InvalidInput("wechat invoice file total_size inconsistent or exceeds 30 MiB cap"))
+      }
+      let current = col_str(item,"source_version").trim()
+      if !current.is_empty() {
+        if !version.is_empty() && version != current { return Err(wb_core::Proc(tool+" source_version changed mid-read")) }
+        version = current
+      }
+    }
+    let resource = col_get(item,"resource")
+    if name.is_empty() { name = col_first([col_str(item,"file_name"),col_str(item,"filename"),col_str(item,"name"),col_str(resource,"name")]) }
+    if image { mime = col_first([col_str(item,"mimeType"),col_str(item,"mime_type"),col_str(resource,"mimeType")]) }
+    let encoded = match inv_mcp_blob(item) {
+      Some(s) => s
+      None => return Err(wb_core::Proc(tool+" missing base64 data"))
+    }
+    let chunk = inv_decode_base64(encoded,MAX_ATTACHMENT_BYTES-used)?
+    if chunk.length() == 0 { return Err(wb_core::Proc(tool+" returned empty chunk")) }
+    let offset = used.to_int64()
+    chunks.push(chunk)
+    used += chunk.length()
+    let eof = col_alias(item,["eof","is_eof"])
+    let more = col_get(item,"has_more")
+    let next = col_get(item,"next_offset")
+    let wants_more = (eof is json::JBool(false)) || (more is json::JBool(true)) || col_num(item,"next_offset") > offset
+    if image || (eof is json::JBool(true)) || (more is json::JBool(false)) || !wants_more || used.to_int64() >= size && size >= 0L {
+      if size >= 0L && used.to_int64() != size { return Err(wb_core::Proc(tool+" truncated or incorrect total_size")) }
+      let data = Bytes::new(used)
+      let mut pos = 0
+      for part in chunks {
+        part.blit_to(data,0,pos,part.length())
+        pos += part.length()
+      }
+      return Ok(InvMedia::{data,name,mime})
+    }
+    if !(next is json::JNull) && col_num(item,"next_offset") != used.to_int64() {
+      return Err(wb_core::Proc(tool+" next_offset is not contiguous"))
+    }
+  }
+  Err(wb_core::Proc(tool+" exceeded max chunk count"))
+}

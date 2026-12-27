@@ -1,0 +1,378 @@
+import "wb_core"
+import "json"
+
+struct StoredBatchCardRecord {
+  batch : ApprovalBatch
+  mut card_message_id : String
+  mut status : String
+  mut stale_recovered : Bool
+}
+
+fn batch_card_kv_key(id : String) -> String { "inv_batch_card:"+id }
+
+fn batch_fingerprint(b : ApprovalBatch) -> String {
+  inv_sha([b.reimburse_mode.trim(),approval_upper(b.currency.trim()),b.expense_type.trim(),
+    b.expense_content.trim(),approval_ids(b.job_ids)].join("|"))
+}
+
+fn batch_active_key(batch : ApprovalBatch) -> String { "inv_batch_active:"+batch_fingerprint(batch) }
+
+fn batch_active(status : String) -> Bool { ["pending_delivery","card_sent","processing"].contains(status.trim()) }
+
+fn batch_record_json(rec : StoredBatchCardRecord) -> String {
+  let b = rec.batch
+  let ids : Array[json::JsonValue] = []
+  for id in b.job_ids { ids.push(json::JInt(id)) }
+  let files : Array[json::JsonValue] = []
+  for file in b.attachment_paths { files.push(json::JStr(file)) }
+  let data = json::JObj([approval_field("batch_id",b.batch_id),approval_field("reimburse_mode",b.reimburse_mode),
+    approval_field("currency",b.currency),approval_field("expense_type",b.expense_type),approval_field("expense_content",b.expense_content),
+    json::field("job_ids",json::JArr(ids)),json::field("total_amount_cents",json::JInt(b.total_amount_cents)),
+    json::field("attachment_paths",json::JArr(files)),json::field("total_attachment_bytes",json::JInt(b.total_attachment_bytes.to_int64()))])
+  json::stringify(json::JObj([json::field("batch",data),approval_field("card_message_id",rec.card_message_id),
+    approval_field("status",rec.status),json::field("stale_recovered",json::JBool(rec.stale_recovered))]))
+}
+
+fn batch_record(raw : String) -> Option[StoredBatchCardRecord] {
+  let obj = col_json(raw)
+  let b = col_get(obj,"batch")
+  let ids : Array[Int64] = []
+  for v in col_arr(col_get(b,"job_ids")) {
+    if v is json::JInt(id) {
+      if id <= 0L || ids.contains(id) { return None }
+      ids.push(id)
+    } else { return None }
+  }
+  let files : Array[String] = []
+  for v in col_arr(col_get(b,"attachment_paths")) {
+    if v is json::JStr(name) { files.push(name) } else { return None }
+  }
+  let size = col_num(b,"total_attachment_bytes")
+  if ids.is_empty() || size < 0L || size > MAX_ATTACHMENT_BYTES.to_int64() ||
+    !(col_get(b,"total_amount_cents") is json::JInt(_)) || !(col_get(b,"total_attachment_bytes") is json::JInt(_)) ||
+    !(col_get(b,"attachment_paths") is json::JArr(_)) || !(col_get(obj,"card_message_id") is json::JStr(_)) { return None }
+  let batch = ApprovalBatch::{batch_id:col_str(b,"batch_id"),reimburse_mode:col_str(b,"reimburse_mode"),
+    currency:col_str(b,"currency"),expense_type:col_str(b,"expense_type"),expense_content:col_str(b,"expense_content"),
+    job_ids:ids,total_amount_cents:col_num(b,"total_amount_cents"),attachment_paths:files,total_attachment_bytes:size.to_int()}
+  if approval_check_batch(batch).is_err() { return None }
+  Some(StoredBatchCardRecord::{batch:batch,card_message_id:col_str(obj,"card_message_id"),
+    status:col_str(obj,"status"),stale_recovered:col_bool(obj,"stale_recovered")})
+}
+
+fn batch_matches(raw : String, fp : String, b : ApprovalBatch) -> Bool {
+  if batch_record(raw) is Some(rec) {
+    return batch_active(rec.status) && !rec.stale_recovered && rec.batch.total_amount_cents == b.total_amount_cents &&
+      batch_fingerprint(rec.batch) == fp && approval_ids(rec.batch.job_ids) == approval_ids(b.job_ids)
+  }
+  false
+}
+
+fn has_active_batch_card(store : wb_core::Store, batch : ApprovalBatch) -> Result[Bool,wb_core::CoreError] {
+  let fp = batch_fingerprint(batch)
+  if wb_core::get_kv(store,batch_active_key(batch))? is Some(id) {
+    if wb_core::get_kv(store,batch_card_kv_key(id.trim()))? is Some(raw) {
+      if batch_matches(raw,fp,batch) { return Ok(true) }
+    }
+  }
+  for row in inv_select(store,"SELECT v FROM runtime_kv WHERE k GLOB 'inv_batch_card:*'",[],1)? {
+    if batch_matches(row[0],fp,batch) { return Ok(true) }
+  }
+  Ok(false)
+}
+
+fn batch_update(db : wb_core::SqliteDb, rec : StoredBatchCardRecord, now : String) -> Result[Unit,wb_core::CoreError] {
+  let id = rec.batch.batch_id
+  if inv_exec(db,"UPDATE runtime_kv SET v=?,updated_at=? WHERE k=?",[IT(batch_record_json(rec)),IT(now),IT(batch_card_kv_key(id))])? != 1 {
+    return Err(wb_core::Db("batch card record update failed"))
+  }
+  if !batch_active(rec.status) || rec.stale_recovered {
+    let _ = inv_exec(db,"DELETE FROM runtime_kv WHERE k=? AND v=?",[IT(batch_active_key(rec.batch)),IT(id)])?
+  }
+  Ok(())
+}
+
+fn batch_archived(db : wb_core::SqliteDb, batch : ApprovalBatch) -> Result[Bool,wb_core::CoreError] {
+  for id in batch.job_ids {
+    if inv_rows(db,"SELECT id FROM invoice_jobs WHERE id=? AND status='archived_excel'",[INum(id)],1)?.is_empty() {
+      return Ok(false)
+    }
+  }
+  Ok(!batch.job_ids.is_empty())
+}
+
+// Caller owns invoice_batch.lock. Never retry a processing record whose jobs crossed the fence.
+fn reconcile_stale_processing_batch_cards(w : World, store : wb_core::Store) -> Result[Int,wb_core::CoreError] {
+  let now = wb_core::now_rfc3339_local(w)
+  inv_tx(store,fn(db : wb_core::SqliteDb) -> Result[Int,wb_core::CoreError] {
+    let mut count = 0
+    for row in inv_rows(db,"SELECT k,v FROM runtime_kv WHERE k GLOB 'inv_batch_card:*'",[],2)? {
+      if batch_record(row[1]) is Some(rec) {
+        if rec.status.trim() != "processing" || row[0] != batch_card_kv_key(rec.batch.batch_id) { continue }
+        rec.stale_recovered = batch_archived(db,rec.batch)?
+        rec.status = if rec.stale_recovered { "card_sent" } else { "pending_submit" }
+        batch_update(db,rec,now)?
+        count += 1
+      }
+    }
+    Ok(count)
+  })
+}
+
+fn batch_replay_keys(p : CardCallbackPayload) -> Array[String] {
+  let keys : Array[String] = []
+  if !p.event_id.trim().is_empty() { keys.push("inv_cb_seen:evt:"+p.event_id.trim()) }
+  if !p.callback_token.trim().is_empty() { keys.push("inv_cb_seen:tok:"+p.callback_token.trim()) }
+  keys
+}
+
+// Read the binding and replay markers in the same transaction as the claim.
+// A quiet-hours card becomes actionable only after its delivery is recorded.
+fn batch_binding(db : wb_core::SqliteDb, p : CardCallbackPayload) -> Result[StoredBatchCardRecord,wb_core::CoreError] {
+  let id = p.batch_id.trim()
+  let mid = p.open_message_id.trim()
+  if id.is_empty() || mid.is_empty() { return Err(wb_core::InvalidInput("missing batch_id or open_message_id")) }
+  let rows = inv_rows(db,"SELECT v FROM runtime_kv WHERE k=?",[IT(batch_card_kv_key(id))],1)?
+  if rows.is_empty() { return Err(wb_core::NotFound("batch submit card not found")) }
+  let rec = match batch_record(rows[0][0]) {
+    Some(r) => r
+    None => return Err(wb_core::InvalidInput("corrupt batch submit card record"))
+  }
+  if rec.batch.batch_id != id { return Err(wb_core::InvalidInput("batch card record id mismatch")) }
+  if rec.status == "pending_delivery" && rec.card_message_id.trim().is_empty() {
+    let found = inv_rows(db,"SELECT open_message_id FROM notifications WHERE dedup_key=? AND status!='dry_run' AND channel='invoice'",
+      [IT("inv-batch-card-"+id)],1)?
+    if !found.is_empty() && !found[0][0].trim().is_empty() {
+      rec.card_message_id = found[0][0].trim()
+      rec.status = "card_sent"
+    }
+  }
+  if rec.card_message_id.trim() != mid { return Err(wb_core::InvalidInput("batch card callback open_message_id mismatch")) }
+  if rec.status != "card_sent" { return Err(wb_core::InvalidInput("batch status does not accept callbacks")) }
+  for k in batch_replay_keys(p) {
+    if !inv_rows(db,"SELECT 1 FROM runtime_kv WHERE k=?",[IT(k)],1)?.is_empty() {
+      return Err(wb_core::InvalidInput("replayed batch card callback rejected"))
+    }
+  }
+  Ok(rec)
+}
+
+fn validate_batch_card_callback(w : World, store : wb_core::Store, p : CardCallbackPayload, dry_run : Bool) -> Result[Unit,wb_core::CoreError] {
+  if dry_run {
+    return inv_db(store,false,fn(db : wb_core::SqliteDb) -> Result[Unit,wb_core::CoreError] {
+      let _ = batch_binding(db,p)?
+      Ok(())
+    })
+  }
+  let now = wb_core::now_rfc3339_local(w)
+  inv_tx(store,fn(db : wb_core::SqliteDb) -> Result[Unit,wb_core::CoreError] {
+    let rec = batch_binding(db,p)?
+    batch_update(db,rec,now)
+  })
+}
+
+fn batch_register(store : wb_core::Store, b : ApprovalBatch, outcome : wb_core::NotifyOutcome, now : String) -> Result[Unit,wb_core::CoreError] {
+  inv_tx(store,fn(db : wb_core::SqliteDb) -> Result[Unit,wb_core::CoreError] {
+    let key = batch_card_kv_key(b.batch_id)
+    let mut mid = ""
+    match outcome {
+      wb_core::Sent(id) => {
+        mid = id.trim()
+        if mid.is_empty() { return Ok(()) }
+      }
+      wb_core::DeferredQuietHours => ()
+      wb_core::Deduplicated => {
+        if !inv_rows(db,"SELECT 1 FROM runtime_kv WHERE k=?",[IT(key)],1)?.is_empty() { return Ok(()) }
+        let rows = inv_rows(db,"SELECT status,open_message_id FROM notifications WHERE dedup_key=? AND channel='invoice'",
+          [IT("inv-batch-card-"+b.batch_id)],2)?
+        if rows.is_empty() { return Ok(()) }
+        let row = rows[0]
+        if row[0] == "sent" && !row[1].trim().is_empty() { mid = row[1].trim() }
+        else if row[0] != "queued" { return Ok(()) }
+      }
+      _ => return Ok(())
+    }
+    let rec = StoredBatchCardRecord::{batch:b,card_message_id:mid,stale_recovered:false,
+      status:if mid.is_empty() { "pending_delivery" } else { "card_sent" }}
+    col_set_kv(db,key,batch_record_json(rec),now)?
+    col_set_kv(db,batch_active_key(b),b.batch_id,now)
+  })
+}
+
+pub fn send_batch_submit_card(w : World, ctx : TaskContext, store : wb_core::Store, batch : ApprovalBatch) -> Result[wb_core::NotifyOutcome,wb_core::CoreError] {
+  approval_check_batch(batch)?
+  let id = batch.batch_id.trim()
+  let lines : Array[String] = []
+  for job_id in batch.job_ids {
+    let j = approval_job(store,job_id)?
+    let amount = match j.amount_cents { Some(n) => format_cents_amount(n), None => "待确认" }
+    lines.push([(lines.length()+1).to_string()+". #"+job_id.to_string(),col_first([j.invoice_date,"未知日期"]),
+      col_first([j.seller_name,"未知商户"]),col_first([j.item_content,"未填写用途"]),amount+" "+col_first([j.currency,batch.currency])].join(" | "))
+  }
+  let mode = if batch.reimburse_mode == "real" { "真实报销 (real)" } else { "抵票报销 (offset)" }
+  let category = wb_core::redact(batch.expense_type.trim()).text
+  let content = wb_core::redact(batch.expense_content.trim()).text
+  let count = batch.job_ids.length().to_string()
+  let total = format_cents_amount(batch.total_amount_cents)
+  let currency = approval_upper(batch.currency.trim())
+  let card = wb_core::render_card_template(INVOICE_BATCH_SUBMIT_CARD_TEMPLATE,[
+    ("batch_id",id),("reimburse_mode",mode),("expense_type",category),("expense_content",content),("item_count",count),
+    ("total_amount",total),("currency",currency),("details_markdown",wb_core::redact(lines.join("\n")).text),
+  ])?
+  let req = wb_core::NotifyRequest::{dedup_key:"inv-batch-card-"+id,channel:"invoice",priority:"P1",
+    title:"待确认报销批次提交："+id+"（"+count+" 笔 / "+total+" "+currency+"）",
+    body_summary:"模式="+mode+" | 费用="+category+"/"+content+" | 合计="+total+" "+currency,is_hard_p0:false,dry_run:inv_dry(ctx)}
+  let outcome = wb_core::dispatch_card_at(w,ctx.notifier,store,wb_core::notify_settings_from_config(ctx.config),ctx.assistant_home,req,card,
+    wb_core::notify_time_new(ctx.now_epoch_secs,col_offset(ctx.now_rfc3339)))?
+  if !req.dry_run { batch_register(store,batch,outcome,wb_core::now_rfc3339_local(w))? }
+  Ok(outcome)
+}
+
+fn batch_submit_locked(w : World, ctx : TaskContext, store : wb_core::Store, p : CardCallbackPayload,
+  confirm : Bool) -> Result[BatchCardOutcome,wb_core::CoreError] {
+  let id = p.batch_id.trim()
+  let now = wb_core::now_rfc3339_local(w)
+  let rec = inv_tx(store,fn(db : wb_core::SqliteDb) -> Result[StoredBatchCardRecord,wb_core::CoreError] {
+    let record = batch_binding(db,p)?
+    for k in batch_replay_keys(p) {
+      if inv_exec(db,"INSERT INTO runtime_kv(k,v,updated_at) VALUES(?,?,?)",[IT(k),IT(id),IT(now)])? != 1 {
+        return Err(wb_core::Db("batch replay marker not persisted"))
+      }
+    }
+    record.status = if confirm { "processing" } else { "cancelled" }
+    batch_update(db,record,now)?
+    Ok(record)
+  })?
+  if !confirm { return Ok(Cancelled(id)) }
+  let result = submit_approval_batch(w,ctx,store,rec.batch)
+  let done = wb_core::now_rfc3339_local(w)
+  let save = inv_tx(store,fn(db : wb_core::SqliteDb) -> Result[Unit,wb_core::CoreError] {
+    rec.status = match result {
+      Ok(Submitted(_)) => "submitted"
+      Ok(PendingSubmitUncertain(_)) => "pending_submit"
+      Ok(DryRunPreview) => "card_sent"
+      Err(_) => if batch_archived(db,rec.batch)? { "card_sent" } else { "pending_submit" }
+    }
+    batch_update(db,rec,done)
+  })
+  if save is Err(e) {
+    if result is Err(cause) {
+      return Err(wb_core::Internal("batch submit failed ("+col_error(cause)+") and compensation kv update failed ("+col_error(e)+")"))
+    }
+    return Err(e)
+  }
+  Ok(BatchSubmitted(id,result?))
+}
+
+pub fn handle_batch_card_callback(w : World, ctx : TaskContext, store : wb_core::Store,
+  payload : CardCallbackPayload) -> Result[BatchCardOutcome,wb_core::CoreError] {
+  let owner = ctx.config.channels.feishu.user_open_id.trim()
+  if owner.is_empty() || payload.operator_open_id.trim() != owner {
+    return Err(wb_core::InvalidInput("unauthorized batch card callback operator.open_id"))
+  }
+  let confirm = match payload.action.trim() {
+    "confirm_submit_batch" | "confirm_batch_submit" => true
+    "cancel_batch" | "cancel_batch_submit" => false
+    _ => return Err(wb_core::InvalidInput("unsupported batch card callback action"))
+  }
+  if inv_dry(ctx) {
+    validate_batch_card_callback(w,store,payload,true)?
+    let id = payload.batch_id.trim()
+    return Ok(if confirm { BatchSubmitted(id,DryRunPreview) } else { Cancelled(id) })
+  }
+  let lock = wb_core::flock_acquire(w,wb_core::resolve_lock_path(w,ctx.assistant_home,"invoice_batch.lock"),false)?
+  let result = batch_submit_locked(w,ctx,store,payload,confirm)
+  wb_core::flock_release(lock)
+  result
+}
+
+let INVOICE_BATCH_SUBMIT_CARD_TEMPLATE : String =
+  #|{
+  #|  "schema": "2.0",
+  #|  "config": {
+  #|    "update_multi": true
+  #|  },
+  #|  "header": {
+  #|    "template": "orange",
+  #|    "title": {
+  #|      "tag": "plain_text",
+  #|      "content": "报销批次审批提交确认"
+  #|    }
+  #|  },
+  #|  "body": {
+  #|    "direction": "vertical",
+  #|    "vertical_spacing": "8px",
+  #|    "elements": [
+  #|      {
+  #|        "tag": "markdown",
+  #|        "content": "**批次 ID**：{{batch_id}}\n**报销性质**：{{reimburse_mode}}\n**费用类型 / 内容**：{{expense_type}} / {{expense_content}}\n**凭证数量**：{{item_count}} 笔\n**合计金额**：{{total_amount}} ({{currency}})\n\n**明细清单**：\n{{details_markdown}}"
+  #|      },
+  #|      {
+  #|        "tag": "hr"
+  #|      },
+  #|      {
+  #|        "tag": "column_set",
+  #|        "flex_mode": "none",
+  #|        "horizontal_spacing": "8px",
+  #|        "columns": [
+  #|          {
+  #|            "tag": "column",
+  #|            "width": "weighted",
+  #|            "weight": 1,
+  #|            "elements": [
+  #|              {
+  #|                "tag": "button",
+  #|                "text": {
+  #|                  "tag": "plain_text",
+  #|                  "content": "确认提交飞书审批"
+  #|                },
+  #|                "type": "primary_filled",
+  #|                "width": "fill",
+  #|                "behaviors": [
+  #|                  {
+  #|                    "type": "callback",
+  #|                    "value": {
+  #|                      "kind": "invoice_batch",
+  #|                      "action": "confirm_submit_batch",
+  #|                      "batch_id": "{{batch_id}}"
+  #|                    }
+  #|                  }
+  #|                ]
+  #|              }
+  #|            ]
+  #|          },
+  #|          {
+  #|            "tag": "column",
+  #|            "width": "weighted",
+  #|            "weight": 1,
+  #|            "elements": [
+  #|              {
+  #|                "tag": "button",
+  #|                "text": {
+  #|                  "tag": "plain_text",
+  #|                  "content": "取消本次提单"
+  #|                },
+  #|                "type": "danger",
+  #|                "width": "fill",
+  #|                "behaviors": [
+  #|                  {
+  #|                    "type": "callback",
+  #|                    "value": {
+  #|                      "kind": "invoice_batch",
+  #|                      "action": "cancel_batch",
+  #|                      "batch_id": "{{batch_id}}"
+  #|                    }
+  #|                  }
+  #|                ]
+  #|              }
+  #|            ]
+  #|          }
+  #|        ]
+  #|      },
+  #|      {
+  #|        "tag": "markdown",
+  #|        "text_size": "notation",
+  #|        "content": "<font color='grey'>真实报销与抵票报销严格分单；仅在点击确认后调用飞书审批创建接口。</font>"
+  #|      }
+  #|    ]
+  #|  }
+  #|}

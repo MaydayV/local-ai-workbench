@@ -1,0 +1,1085 @@
+///| Native Feishu Long-Connection WebSocket client (`pbbp2.Frame` protobuf codec,
+///| multi-part fragment reassembly, `/callback/ws/endpoint` WSS vetting, single-owner
+///| Sans-IO `websocket 0.3.2` + `std/tls` loop, and persistent approval subscription, F12–F15).
+
+import "json"
+import "net"
+import "rand"
+import "tls"
+import "websocket"
+
+let FEISHU_WS_MAX_MESSAGE_BYTES : Int = 2097152 // 2 MiB
+let FEISHU_WS_MAX_FRAG_GROUPS : Int = 32
+let FEISHU_WS_MAX_FRAG_SUM : Int = 64
+let FEISHU_WS_FRAG_TTL_MS : Int64 = 30000L // 30s
+let FEISHU_WS_HANDSHAKE_TIMEOUT_MS : Int = 15000
+let FEISHU_WS_READ_SLICE_MS : Int = 250
+
+// ---------------------------------------------------------------------------
+// Pure-Pion `pbbp2.Frame` Protobuf Codec (F14)
+// ---------------------------------------------------------------------------
+
+pub struct Pbbp2Header {
+  pub key : String
+  pub value : String
+}
+
+pub struct Pbbp2Frame {
+  pub seq_id : UInt64
+  pub log_id : UInt64
+  pub service : Int
+  pub method : Int // 0 = control (ping/pong), 1 = data (event/card)
+  pub headers : Array[Pbbp2Header]
+  pub payload_encoding : String
+  pub payload_type : String
+  pub payload : Bytes
+  pub log_id_new : String
+}
+
+pub fn pbbp2_find_header(f : Pbbp2Frame, key : String) -> Option[String] {
+  for h in f.headers {
+    if h.key == key {
+      return Some(h.value)
+    }
+  }
+  None
+}
+
+pub fn pbbp2_get_header(f : Pbbp2Frame, key : String) -> String {
+  pbbp2_find_header(f, key).unwrap_or("")
+}
+
+fn pb_write_varint(out : Array[Byte], v0 : UInt64) -> Unit {
+  let mut v = v0
+  while v >= 128UL {
+    out.push(((v & 127UL) | 128UL).to_int().to_byte())
+    v = v >> 7
+  }
+  out.push((v & 127UL).to_int().to_byte())
+}
+
+fn pb_write_tag(out : Array[Byte], field_num : Int, wire_type : Int) -> Unit {
+  let tag = ((field_num << 3) | (wire_type & 7)).to_int64().reinterpret_as_uint64()
+  pb_write_varint(out, tag)
+}
+
+fn pb_write_bytes_field(out : Array[Byte], field_num : Int, data : Bytes) -> Unit {
+  pb_write_tag(out, field_num, 2)
+  pb_write_varint(out, data.length().to_int64().reinterpret_as_uint64())
+  for i in 0..data.length() {
+    out.push(data[i])
+  }
+}
+
+fn pb_write_string_field(out : Array[Byte], field_num : Int, s : String) -> Unit {
+  pb_write_bytes_field(out, field_num, s.to_bytes())
+}
+
+fn pb_array_to_bytes(arr : Array[Byte]) -> Bytes {
+  let b = Bytes::new(arr.length())
+  for i in 0..arr.length() {
+    b[i] = arr[i]
+  }
+  b
+}
+
+pub fn pbbp2_encode_frame(f : Pbbp2Frame) -> Bytes {
+  let out : Array[Byte] = []
+  // Proto2 required fields 1-4 MUST always be encoded even when zero (F6).
+  pb_write_tag(out, 1, 0)
+  pb_write_varint(out, f.seq_id)
+  pb_write_tag(out, 2, 0)
+  pb_write_varint(out, f.log_id)
+  pb_write_tag(out, 3, 0)
+  pb_write_varint(out, f.service.to_int64().reinterpret_as_uint64())
+  pb_write_tag(out, 4, 0)
+  pb_write_varint(out, f.method.to_int64().reinterpret_as_uint64())
+  let hbuf : Array[Byte] = []
+  for h in f.headers {
+    hbuf.clear()
+    // Header proto2 required fields 1 (key) and 2 (value) MUST always be encoded even when empty (F6).
+    pb_write_string_field(hbuf, 1, h.key)
+    pb_write_string_field(hbuf, 2, h.value)
+    pb_write_bytes_field(out, 5, pb_array_to_bytes(hbuf))
+  }
+  if f.payload_encoding.length() > 0 {
+    pb_write_string_field(out, 6, f.payload_encoding)
+  }
+  if f.payload_type.length() > 0 {
+    pb_write_string_field(out, 7, f.payload_type)
+  }
+  if f.payload.length() > 0 {
+    pb_write_bytes_field(out, 8, f.payload)
+  }
+  if f.log_id_new.length() > 0 {
+    pb_write_string_field(out, 9, f.log_id_new)
+  }
+  pb_array_to_bytes(out)
+}
+
+fn pb_read_varint(data : Bytes, pos : Int, end : Int) -> Result[(UInt64, Int), String] {
+  let mut res = 0UL
+  let mut shift = 0
+  let mut p = pos
+  while p < end && shift < 64 {
+    let b = data[p].to_int()
+    p += 1
+    // F11: On the 10th byte (shift == 63), only bit 0 is valid (0 or 1, no continuation bit).
+    if shift == 63 && b > 1 {
+      return Err("overflowing 64-bit protobuf varint")
+    }
+    res = res | (((b & 127).to_int64().reinterpret_as_uint64()) << shift)
+    if (b & 128) == 0 {
+      return Ok((res, p))
+    }
+    shift += 7
+  }
+  Err("truncated or malformed protobuf varint")
+}
+
+fn pb_read_tag(data : Bytes, pos : Int, end : Int) -> Result[(Int, Int, Int), String] {
+  let (tag, p1) = pb_read_varint(data, pos, end)?
+  let fn_u = tag >> 3
+  // F11: Valid protobuf field numbers are 1 .. (2^29 - 1).
+  if fn_u == 0UL || fn_u > 536870911UL {
+    return Err("invalid protobuf field number")
+  }
+  let wire_type = (tag & 7UL).to_int()
+  Ok((fn_u.to_int(), wire_type, p1))
+}
+
+fn pb_skip_field(data : Bytes, pos : Int, end : Int, wire_type : Int) -> Result[Int, String] {
+  if wire_type == 0 {
+    let (_, np) = pb_read_varint(data, pos, end)?
+    Ok(np)
+  } else if wire_type == 1 {
+    if pos + 8 > end { Err("truncated fixed64 field") } else { Ok(pos + 8) }
+  } else if wire_type == 2 {
+    let (len_u, np) = pb_read_varint(data, pos, end)?
+    if len_u > (end - np).to_int64().reinterpret_as_uint64() {
+      return Err("truncated length-delimited field")
+    }
+    Ok(np + len_u.to_int())
+  } else if wire_type == 5 {
+    if pos + 4 > end { Err("truncated fixed32 field") } else { Ok(pos + 4) }
+  } else {
+    Err("unsupported protobuf wire type: " + wire_type.to_string())
+  }
+}
+
+fn pb_slice_bytes(data : Bytes, start : Int, len : Int) -> Bytes {
+  let out = Bytes::new(len)
+  if len > 0 {
+    data.blit_to(out, start, 0, len)
+  }
+  out
+}
+
+fn pb_decode_header(data : Bytes, start : Int, end : Int) -> Result[Pbbp2Header, String] {
+  let mut pos = start
+  let mut key = ""
+  let mut hval = ""
+  let mut has_key = false
+  let mut has_val = false
+  while pos < end {
+    let (field_num, wire_type, p1) = pb_read_tag(data, pos, end)?
+    if field_num == 1 || field_num == 2 {
+      if wire_type != 2 {
+        return Err("unexpected wire type for Header field")
+      }
+      let (len_u, p2) = pb_read_varint(data, p1, end)?
+      if len_u > (end - p2).to_int64().reinterpret_as_uint64() {
+        return Err("truncated Header string field")
+      }
+      let slen = len_u.to_int()
+      let s = pb_slice_bytes(data, p2, slen).to_string()
+      if field_num == 1 {
+        key = s
+        has_key = true
+      } else {
+        hval = s
+        has_val = true
+      }
+      pos = p2 + slen
+    } else {
+      pos = pb_skip_field(data, p1, end, wire_type)?
+    }
+  }
+  if !has_key || !has_val {
+    return Err("pbbp2 Header missing required key or value")
+  }
+  Ok(Pbbp2Header::{ key: key, value: hval })
+}
+
+pub fn pbbp2_decode_frame(data : Bytes) -> Result[Pbbp2Frame, String] {
+  let end = data.length()
+  let mut pos = 0
+  let mut seq_id = 0UL
+  let mut log_id = 0UL
+  let mut service = 0
+  let mut method = 0
+  let mut has_seq = false
+  let mut has_log = false
+  let mut has_service = false
+  let mut has_method = false
+  let headers : Array[Pbbp2Header] = []
+  let mut payload_encoding = ""
+  let mut payload_type = ""
+  let mut payload = Bytes::new(0)
+  let mut log_id_new = ""
+
+  while pos < end {
+    let (field_num, wire_type, p1) = pb_read_tag(data, pos, end)?
+    if field_num >= 1 && field_num <= 4 {
+      if wire_type != 0 {
+        return Err("unexpected wire type for Frame varint field")
+      }
+      let (v, p2) = pb_read_varint(data, p1, end)?
+      if field_num == 1 {
+        seq_id = v
+        has_seq = true
+      } else if field_num == 2 {
+        log_id = v
+        has_log = true
+      } else if field_num == 3 {
+        service = v.reinterpret_as_int64().to_int()
+        has_service = true
+      } else {
+        method = v.reinterpret_as_int64().to_int()
+        has_method = true
+      }
+      pos = p2
+    } else if field_num == 5 {
+      if wire_type != 2 {
+        return Err("unexpected wire type for Frame headers field")
+      }
+      let (len_u, p2) = pb_read_varint(data, p1, end)?
+      if len_u > (end - p2).to_int64().reinterpret_as_uint64() {
+        return Err("truncated Header submessage")
+      }
+      let hlen = len_u.to_int()
+      if headers.length() >= 128 {
+        return Err("too many pbbp2 headers")
+      }
+      let h = pb_decode_header(data, p2, p2 + hlen)?
+      headers.push(h)
+      pos = p2 + hlen
+    } else if field_num >= 6 && field_num <= 9 {
+      if wire_type != 2 {
+        return Err("unexpected wire type for Frame bytes field")
+      }
+      let (len_u, p2) = pb_read_varint(data, p1, end)?
+      if len_u > (end - p2).to_int64().reinterpret_as_uint64() {
+        return Err("truncated Frame bytes field")
+      }
+      let flen = len_u.to_int()
+      let b = pb_slice_bytes(data, p2, flen)
+      if field_num == 6 {
+        payload_encoding = b.to_string()
+      } else if field_num == 7 {
+        payload_type = b.to_string()
+      } else if field_num == 8 {
+        payload = b
+      } else {
+        log_id_new = b.to_string()
+      }
+      pos = p2 + flen
+    } else {
+      pos = pb_skip_field(data, p1, end, wire_type)?
+    }
+  }
+  if !has_seq || !has_log || !has_service || !has_method {
+    return Err("pbbp2 Frame missing required SeqID/LogID/service/method")
+  }
+  Ok(Pbbp2Frame::{
+    seq_id: seq_id,
+    log_id: log_id,
+    service: service,
+    method: method,
+    headers: headers,
+    payload_encoding: payload_encoding,
+    payload_type: payload_type,
+    payload: payload,
+    log_id_new: log_id_new,
+  })
+}
+
+pub fn pbbp2_make_ping(service_id : Int) -> Pbbp2Frame {
+  Pbbp2Frame::{
+    seq_id: 0UL,
+    log_id: 0UL,
+    service: service_id,
+    method: 0,
+    headers: [Pbbp2Header::{ key: "type", value: "ping" }],
+    payload_encoding: "",
+    payload_type: "",
+    payload: Bytes::new(0),
+    log_id_new: "",
+  }
+}
+
+pub fn pbbp2_make_ack(req : Pbbp2Frame, status_code : Int, biz_rt_ms : Int64) -> Pbbp2Frame {
+  let headers : Array[Pbbp2Header] = []
+  for h in req.headers {
+    headers.push(h)
+  }
+  headers.push(Pbbp2Header::{ key: "biz_rt", value: biz_rt_ms.to_string() })
+  let ack_json = json::stringify(json::JObj([
+    json::field("code", json::JInt(status_code.to_int64())),
+  ]))
+  Pbbp2Frame::{
+    seq_id: req.seq_id,
+    log_id: req.log_id,
+    service: req.service,
+    method: req.method,
+    headers: headers,
+    payload_encoding: req.payload_encoding,
+    payload_type: req.payload_type,
+    payload: ack_json.to_bytes(),
+    log_id_new: req.log_id_new,
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Bounded Multi-Part Fragment Reassembly Cache (`sum`/`seq`/`message_id`, F14)
+// ---------------------------------------------------------------------------
+
+struct FeishuFragGroup {
+  message_id : String
+  sum : Int
+  created_ms : Int64
+  mut total_bytes : Int
+  mut received_count : Int
+  parts : Array[Option[Bytes]]
+}
+
+pub struct FeishuFragmentCache {
+  groups : Array[FeishuFragGroup]
+}
+
+pub fn feishu_fragment_cache_new() -> FeishuFragmentCache {
+  FeishuFragmentCache::{ groups: [] }
+}
+
+fn feishu_frag_prune_expired(cache : FeishuFragmentCache, now_ms : Int64) -> Unit {
+  let kept : Array[FeishuFragGroup] = []
+  for g in cache.groups {
+    if now_ms - g.created_ms <= FEISHU_WS_FRAG_TTL_MS {
+      kept.push(g)
+    }
+  }
+  if kept.length() != cache.groups.length() {
+    cache.groups.clear()
+    for g in kept {
+      cache.groups.push(g)
+    }
+  }
+}
+
+fn pb_bytes_equal(a : Bytes, b : Bytes) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  for i in 0..a.length() {
+    if a[i] != b[i] {
+      return false
+    }
+  }
+  true
+}
+
+fn feishu_frag_drop_index(cache : FeishuFragmentCache, drop_idx : Int) -> Unit {
+  let kept : Array[FeishuFragGroup] = []
+  for i in 0..cache.groups.length() {
+    if i != drop_idx {
+      kept.push(cache.groups[i])
+    }
+  }
+  cache.groups.clear()
+  for g in kept {
+    cache.groups.push(g)
+  }
+}
+
+/// Strictly parses fragment headers (`message_id`, `sum`, `seq`) distinguishing absent vs malformed (F10).
+pub fn feishu_parse_frag_headers(frame : Pbbp2Frame) -> Result[(String, Int, Int), String] {
+  let msg_id = pbbp2_get_header(frame, "message_id").trim()
+  let sum = match pbbp2_find_header(frame, "sum") {
+    None => 1
+    Some(raw) => {
+      let t = raw.trim()
+      if t.length() == 0 {
+        return Err("empty sum header")
+      }
+      match t.to_int() {
+        Some(n) => if n >= 1 && n <= FEISHU_WS_MAX_FRAG_SUM { n } else { return Err("out-of-range sum header") }
+        None => return Err("malformed sum header")
+      }
+    }
+  }
+  let seq = match pbbp2_find_header(frame, "seq") {
+    None => 0
+    Some(raw) => {
+      let t = raw.trim()
+      if t.length() == 0 {
+        return Err("empty seq header")
+      }
+      match t.to_int() {
+        Some(n) => if n >= 0 && n < sum { n } else { return Err("out-of-range seq header") }
+        None => return Err("malformed seq header")
+      }
+    }
+  }
+  if sum == 1 && seq != 0 {
+    return Err("single-part frame has non-zero seq")
+  }
+  Ok((msg_id, sum, seq))
+}
+
+/// Inserts a fragment `(message_id, sum, seq, payload)` into the bounded cache.
+/// Returns `Ok(Some(full_bytes))` when complete, `Ok(None)` when awaiting remaining fragments,
+/// or `Err(...)` when bounds/indices/duplicate contents are invalid (F10).
+pub fn feishu_fragment_cache_push(
+  cache : FeishuFragmentCache,
+  message_id : String,
+  sum : Int,
+  seq : Int,
+  payload : Bytes,
+  now_ms : Int64,
+) -> Result[Option[Bytes], String] {
+  if sum < 1 || sum > FEISHU_WS_MAX_FRAG_SUM || seq < 0 || seq >= sum {
+    return Err("invalid fragment sum/seq bounds")
+  }
+  if payload.length() > FEISHU_WS_MAX_MESSAGE_BYTES {
+    return Err("fragment payload exceeds 2 MiB limit")
+  }
+  if sum == 1 {
+    if seq != 0 {
+      return Err("single-part frame must have seq=0")
+    }
+    // R2-F10: Check for an active multi-part group sharing the same message_id; conflict drops poisoned group.
+    if message_id.trim().length() > 0 {
+      feishu_frag_prune_expired(cache, now_ms)
+      for i in 0..cache.groups.length() {
+        if cache.groups[i].message_id == message_id {
+          feishu_frag_drop_index(cache, i)
+          return Err("conflicting sum=1 for active multi-part message_id")
+        }
+      }
+    }
+    return Ok(Some(payload))
+  }
+  if message_id.trim().length() == 0 {
+    return Err("multi-part frame missing message_id")
+  }
+
+  feishu_frag_prune_expired(cache, now_ms)
+
+  let mut idx = -1
+  for i in 0..cache.groups.length() {
+    if cache.groups[i].message_id == message_id {
+      idx = i
+      break
+    }
+  }
+  if idx < 0 {
+    if cache.groups.length() >= FEISHU_WS_MAX_FRAG_GROUPS {
+      feishu_frag_drop_index(cache, 0)
+    }
+    let parts : Array[Option[Bytes]] = []
+    for _ in 0..sum {
+      parts.push(None)
+    }
+    cache.groups.push(FeishuFragGroup::{
+      message_id: message_id,
+      sum: sum,
+      created_ms: now_ms,
+      total_bytes: 0,
+      received_count: 0,
+      parts: parts,
+    })
+    idx = cache.groups.length() - 1
+  }
+
+  let g = cache.groups[idx]
+  if g.sum != sum {
+    feishu_frag_drop_index(cache, idx)
+    return Err("conflicting fragment sum for message_id")
+  }
+  match g.parts[seq] {
+    Some(existing) => {
+      if !pb_bytes_equal(existing, payload) {
+        feishu_frag_drop_index(cache, idx)
+        return Err("conflicting duplicate fragment payload for message_id")
+      }
+    }
+    None => {
+      if g.total_bytes + payload.length() > FEISHU_WS_MAX_MESSAGE_BYTES {
+        feishu_frag_drop_index(cache, idx)
+        return Err("reassembled multi-part message exceeds 2 MiB limit")
+      }
+      g.parts[seq] = Some(payload)
+      g.total_bytes += payload.length()
+      g.received_count += 1
+    }
+  }
+
+  if g.received_count < g.sum {
+    return Ok(None)
+  }
+
+  let out = Bytes::new(g.total_bytes)
+  let mut off = 0
+  for p_opt in g.parts {
+    match p_opt {
+      Some(pb) => {
+        if pb.length() > 0 {
+          pb.blit_to(out, 0, off, pb.length())
+          off += pb.length()
+        }
+      }
+      None => return Err("internal: missing fragment on complete count")
+    }
+  }
+
+  let kept : Array[FeishuFragGroup] = []
+  for i in 0..cache.groups.length() {
+    if i != idx { kept.push(cache.groups[i]) }
+  }
+  cache.groups.clear()
+  for item in kept { cache.groups.push(item) }
+  Ok(Some(out))
+}
+
+// ---------------------------------------------------------------------------
+// `/callback/ws/endpoint` & Strict WSS URL Validation (F13)
+// ---------------------------------------------------------------------------
+
+pub struct FeishuWsEndpointInfo {
+  pub url : String
+  pub service_id : Int
+  pub ping_interval_sec : Int
+  pub reconnect_interval_sec : Int
+  pub reconnect_count : Int
+  pub reconnect_nonce_sec : Int
+}
+
+struct FeishuWsTarget {
+  scheme : String
+  host : String
+  port : Int
+  path_and_query : String
+}
+
+fn feishu_ws_host_allowed(host : String, allow_loopback_test : Bool) -> Bool {
+  let h = ascii_lower(host.trim())
+  if h == "open.feishu.cn" || h == "open.larksuite.com" ||
+    h.ends_with(".feishu.cn") || h.ends_with(".larksuite.com") {
+    return !h.starts_with(".") && !h.contains("..")
+  }
+  allow_loopback_test && (h == "127.0.0.1" || h == "localhost")
+}
+
+/// Redacts signed query parameters from a Feishu WSS URL for safe logging (F13).
+pub fn feishu_redact_ws_url(raw : String) -> String {
+  let q = raw.index_of("?")
+  if q >= 0 { raw.slice(0, q) + "?<redacted>" } else { raw }
+}
+
+pub fn feishu_parse_query_int(path_and_query : String, key : String) -> Int {
+  let q = path_and_query.index_of("?")
+  if q < 0 { return 0 }
+  let qs = path_and_query.slice(q + 1, path_and_query.length())
+  let prefix = key + "="
+  for part in qs.split("&") {
+    if part.starts_with(prefix) {
+      let qval = part.slice(prefix.length(), part.length()).trim()
+      return qval.to_int().unwrap_or(0)
+    }
+  }
+  0
+}
+
+fn feishu_validate_ws_url(raw : String, allow_loopback_test : Bool) -> Result[FeishuWsTarget, String] {
+  let s = raw.trim()
+  let (scheme, rest) = if s.starts_with("wss://") {
+    ("wss", s.slice(6, s.length()))
+  } else if allow_loopback_test && s.starts_with("ws://") {
+    ("ws", s.slice(5, s.length()))
+  } else {
+    return Err("Feishu WS endpoint must use wss:// (got " + feishu_redact_ws_url(s) + ")")
+  }
+  if rest.contains("#") || llm_has_ctl_bytes(rest) || rest.contains(" ") {
+    return Err("Feishu WS URL contains fragment, whitespace, or control chars")
+  }
+  let slash = rest.index_of("/")
+  let (authority, path_and_query) = if slash >= 0 {
+    (rest.slice(0, slash), rest.slice(slash, rest.length()))
+  } else {
+    (rest, "/")
+  }
+  if authority.contains("@") || authority.length() == 0 {
+    return Err("Feishu WS URL authority invalid or contains userinfo")
+  }
+  let colon = authority.index_of(":")
+  let (host, port) = if colon >= 0 {
+    let h = authority.slice(0, colon)
+    let p_str = authority.slice(colon + 1, authority.length())
+    let p = match p_str.to_int() {
+      Some(v) => if v >= 1 && v <= 65535 { v } else { return Err("invalid port in Feishu WS URL") }
+      None => return Err("invalid port in Feishu WS URL")
+    }
+    (h, p)
+  } else {
+    (authority, if scheme == "wss" { 443 } else { 80 })
+  }
+  if !feishu_ws_host_allowed(host, allow_loopback_test) {
+    return Err("Feishu WS host not in frontier allowlist: " + host)
+  }
+  if !allow_loopback_test && (scheme != "wss" || port != 443) {
+    return Err("Feishu production WS endpoint requires wss:// on port 443")
+  }
+  Ok(FeishuWsTarget::{
+    scheme: scheme,
+    host: ascii_lower(host),
+    port: port,
+    path_and_query: path_and_query,
+  })
+}
+
+/// Calls `POST /callback/ws/endpoint` with `{"AppID", "AppSecret"}` to obtain the signed WSS URL
+/// and `ClientConfig` (F13).
+pub fn feishu_fetch_ws_endpoint_ex(
+  w : World,
+  endpoints : FeishuEndpoints,
+  cs : FeishuCredStore,
+  app_id : String,
+) -> Result[FeishuWsEndpointInfo, CoreError] {
+  let id = app_id.trim()
+  if id.length() == 0 {
+    return Err(ConfigInvalid("channels.feishu.bot_app_id is empty"))
+  }
+  let secret = feishu_get_app_secret_in(w, cs, id)?
+  let body = json::stringify(json::JObj([
+    json::field("AppID", json::JStr(id)),
+    json::field("AppSecret", json::JStr(secret)),
+  ]))
+  let resp = match feishu_http_exchange(w, FeishuHttpRequest::{
+    method: "POST",
+    base_url: endpoints.open_base,
+    path: "/callback/ws/endpoint",
+    query: [],
+    headers: [
+      ("Content-Type", "application/json; charset=utf-8"),
+      ("locale", "zh"),
+    ],
+    body: body.to_bytes(),
+    timeout_ms: 15000,
+    max_body_bytes: 65536,
+    allow_loopback_test: endpoints.allow_loopback_test,
+  }) {
+    Ok(r) => r
+    Err(e) => return Err(Io("feishu /callback/ws/endpoint request failed: " + redact(e.message).text))
+  }
+  let parsed = match feishu_parse_openapi_envelope(resp) {
+    Ok(v) => v
+    Err((_, code, msg)) => return Err(Io("feishu /callback/ws/endpoint rejected (code=" + code.to_string() + "): " + msg))
+  }
+  let data = match json::obj_get(parsed, "data") {
+    Some(d) => match d {
+      json::JObj(_) => d
+      _ => return Err(Io("feishu /callback/ws/endpoint data is not an object"))
+    }
+    None => return Err(Io("feishu /callback/ws/endpoint missing data"))
+  }
+  let ws_url = json_opt_str(data, "URL", json_opt_str(data, "url", "")).trim()
+  let target = match feishu_validate_ws_url(ws_url, endpoints.allow_loopback_test) {
+    Ok(t) => t
+    Err(e) => return Err(Io(e))
+  }
+  let ccfg = json::obj_get(data, "ClientConfig").unwrap_or(json::JNull)
+  let raw_ping = json_opt_int(ccfg, "PingInterval", 120)
+  let ping_sec = if raw_ping < 10 { 10 } else if raw_ping > 600 { 600 } else { raw_ping }
+  let raw_reconn = json_opt_int(ccfg, "ReconnectInterval", 120)
+  let reconn_sec = if raw_reconn < 5 { 5 } else if raw_reconn > 600 { 600 } else { raw_reconn }
+  let reconn_cnt = json_opt_int(ccfg, "ReconnectCount", -1)
+  let reconn_nonce = json_opt_int(ccfg, "ReconnectNonce", 30)
+  let svc_id = feishu_parse_query_int(target.path_and_query, "service_id")
+  Ok(FeishuWsEndpointInfo::{
+    url: ws_url,
+    service_id: svc_id,
+    ping_interval_sec: ping_sec,
+    reconnect_interval_sec: reconn_sec,
+    reconnect_count: reconn_cnt,
+    reconnect_nonce_sec: if reconn_nonce < 0 { 0 } else { reconn_nonce },
+  })
+}
+
+/// Registers app-level persistent Feishu approval event subscription
+/// (`POST /open-apis/approval/v4/approvals/:approval_code/subscribe`) using Bot `tenant_access_token` (F2/F15).
+/// Official Feishu codes: `0` = subscribed, `1390007` = already subscribed (idempotent success);
+/// `1390001` is parameter error and MUST fail loudly.
+pub fn feishu_direct_subscribe_approval_ex(
+  w : World,
+  endpoints : FeishuEndpoints,
+  cs : FeishuCredStore,
+  app_id : String,
+  approval_code : String,
+) -> Result[Unit, String] {
+  let code_trim = approval_code.trim()
+  if code_trim.length() == 0 {
+    return Err("invoice.approval_code is empty")
+  }
+  let path = "/open-apis/approval/v4/approvals/" + feishu_url_encode(code_trim) + "/subscribe"
+  let resp = match feishu_bot_json_request_ex(
+    w, endpoints, cs, app_id, "POST", path, [], "{}", 15000, true,
+  ) {
+    Ok(r) => r
+    Err(e) => return Err("approval subscription request failed: " + redact(e.message).text)
+  }
+  match feishu_parse_openapi_envelope(resp) {
+    Ok(_) => Ok(())
+    Err((_, biz_code, msg)) => {
+      // 1390007 = already subscribed for this approval_code (idempotent success).
+      if biz_code == 1390007L {
+        Ok(())
+      } else {
+        Err("approval subscription failed (code=" + biz_code.to_string() + "): " + msg)
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Single-Owner WebSocket Connection Loop (`websocket 0.3.2` + `std/tls`, F12)
+// ---------------------------------------------------------------------------
+
+fn feishu_ws_random_mask(w : World) -> UInt {
+  let b = match rand::random_bytes(w, 4) {
+    Ok(xs) => xs
+    Err(_) => return 0x5A3C96E1U
+  }
+  if b.length() < 4 {
+    return 0x5A3C96E1U
+  }
+  ((b[0].to_int().to_uint() << 24) |
+   (b[1].to_int().to_uint() << 16) |
+   (b[2].to_int().to_uint() << 8) |
+   b[3].to_int().to_uint())
+}
+
+fn feishu_ws_write_frame(w : World, c : LlmNetConn, msg : websocket::Message) -> Result[Unit, String] {
+  let mask = feishu_ws_random_mask(w)
+  let wire = websocket::encode_message(msg, Some(mask))
+  let dl = clock_now_ms(w) + 5000L
+  feishu_write_all_bytes(w, c, wire, dl)
+}
+
+fn feishu_ws_host_header(t : FeishuWsTarget) -> String {
+  let def_port = if t.scheme == "wss" { 443 } else { 80 }
+  if t.port == def_port { t.host } else { t.host + ":" + t.port.to_string() }
+}
+
+/// Runs a single-owner Feishu WebSocket session until `stop_flag != 0` or connection close/error (F12, F13, F14).
+/// - `on_connected`: invoked once RFC 6455 handshake succeeds.
+/// - `on_event(event_type, payload_utf8)`: synchronous fast admission callback returning HTTP-style ACK code
+///   (`200` on admitted/deduped; `503` on full queue / rejected so server retries instead of dropping).
+pub fn feishu_ws_run_connection_ex(
+  w : World,
+  ws_url : String,
+  service_id : Int,
+  initial_ping_sec : Int,
+  allow_loopback_test : Bool,
+  stop_flag : AtomicInt,
+  on_connected : () -> Unit,
+  on_event : (String, String) -> Int,
+) -> Result[Unit, String] {
+  let target = feishu_validate_ws_url(ws_url, allow_loopback_test)?
+  let deadline = clock_now_ms(w) + FEISHU_WS_HANDSHAKE_TIMEOUT_MS.to_int64()
+  let strict_loopback = allow_loopback_test && llm_is_loopback_host(target.host)
+
+  // 1. DNS resolve & SSRF-vet all IPs.
+  let resolved : Array[String] = if llm_is_ip_literal_host(target.host) {
+    [target.host]
+  } else {
+    match llm_default_resolver(w, target.host) {
+      Ok(a) => a
+      Err(e) => return Err("WS DNS resolution failed: " + e)
+    }
+  }
+  let addrs = vet_resolved_addrs(target.host, resolved, strict_loopback)?
+
+  // 2. Dial vetted IP directly.
+  let fd = match llm_dial_vetted(w, addrs, target.port, deadline) {
+    Ok(f) => f
+    Err(e) => return Err("WS dial failed: " + e.message)
+  }
+
+  // 3. Wrap TLS (with original frontier hostname SNI + cert check) or plain loopback socket.
+  let conn = if target.scheme == "wss" {
+    let rem = llm_remaining_ms(w, deadline)
+    if rem <= 0 {
+      tcp_close(w, fd)
+      return Err("timed out before WS TLS handshake")
+    }
+    let tcfg = tls::TlsConfig::{
+      verify_cert: true,
+      connect_timeout_ms: rem,
+      read_timeout_ms: 0,
+      write_timeout_ms: rem,
+      alpn: ["http/1.1"],
+    }
+    match tls::tls_wrap_fd_with(w, fd, target.host, target.port, tcfg) {
+      Ok(t) => LlmNetConn::{ fd: fd, conn_tls: Some(t), poller: None }
+      Err(e) => {
+        tcp_close(w, fd)
+        return Err("WS TLS handshake failed: " + e)
+      }
+    }
+  } else {
+    let p = match net::poller_new(w) {
+      Ok(p) => p
+      Err(e) => {
+        tcp_close(w, fd)
+        return Err("WS poller error: " + e)
+      }
+    }
+    let nb = net::tcp_set_nonblock_result(w, fd, true)
+    if nb.is_err() || !net::poller_add(w, p, fd, net::interest(true, false)) {
+      net::poller_close(w, p)
+      tcp_close(w, fd)
+      return Err("WS failed to set non-blocking loopback socket")
+    }
+    LlmNetConn::{ fd: fd, conn_tls: None, poller: Some(p) }
+  }
+
+  // 4. Perform RFC 6455 HTTP Upgrade handshake.
+  let key_bytes = match rand::random_bytes(w, 16) {
+    Ok(kb) => kb
+    Err(e) => {
+      llm_conn_close(w, conn)
+      return Err("WS CSPRNG failed: " + e.message)
+    }
+  }
+  let sec_key = websocket::base64_encode(key_bytes)
+  let req_str = match websocket::try_build_client_handshake(
+    feishu_ws_host_header(target), target.path_and_query, sec_key, [],
+  ) {
+    Ok(s) => s
+    Err(e) => {
+      llm_conn_close(w, conn)
+      return Err(websocket::ws_error_string(e))
+    }
+  }
+  match feishu_write_all_bytes(w, conn, req_str.to_bytes(), deadline) {
+    Ok(_) => ()
+    Err(e) => {
+      llm_conn_close(w, conn)
+      return Err("WS handshake write failed: " + e)
+    }
+  }
+
+  // Read 101 Switching Protocols response head.
+  let head_acc = StringBuilder::with_capacity(2048)
+  let mut head_raw = ""
+  let mut leftover = Bytes::new(0)
+  let mut got_head = false
+  while !got_head {
+    if stop_flag.load() != 0 {
+      llm_conn_close(w, conn)
+      return Ok(())
+    }
+    match llm_conn_read(w, conn, deadline) {
+      LlmReadStep::Data(b) => head_acc.write_bytes(b)
+      LlmReadStep::Eof => {
+        llm_conn_close(w, conn)
+        return Err("WS EOF during handshake")
+      }
+      LlmReadStep::Timeout => {
+        llm_conn_close(w, conn)
+        return Err("WS handshake timed out")
+      }
+      LlmReadStep::Failed(e) => {
+        llm_conn_close(w, conn)
+        return Err("WS handshake read failed: " + e)
+      }
+    }
+    let raw = head_acc.to_bytes()
+    let mut sep = -1
+    let mut i = 0
+    while i + 3 < raw.length() {
+      if raw[i].to_int() == 13 && raw[i + 1].to_int() == 10 && raw[i + 2].to_int() == 13 && raw[i + 3].to_int() == 10 {
+        sep = i
+        break
+      }
+      i += 1
+    }
+    if sep >= 0 {
+      head_raw = pb_slice_bytes(raw, 0, sep + 4).to_string()
+      let rem_len = raw.length() - (sep + 4)
+      leftover = pb_slice_bytes(raw, sep + 4, rem_len)
+      got_head = true
+    } else if raw.length() > 16384 {
+      llm_conn_close(w, conn)
+      return Err("WS handshake response head too large")
+    }
+  }
+  match websocket::verify_server_handshake(head_raw, sec_key, []) {
+    Ok(_) => ()
+    Err(e) => {
+      llm_conn_close(w, conn)
+      return Err("WS handshake verify failed: " + websocket::ws_error_string(e))
+    }
+  }
+
+  on_connected()
+
+  // 5. Single-owner read/ping/ACK loop (no concurrent TLS access).
+  let dec = websocket::Decoder::new(websocket::Role::Client, FEISHU_WS_MAX_MESSAGE_BYTES)
+  if leftover.length() > 0 {
+    dec.feed(leftover)
+  }
+  let frags = feishu_fragment_cache_new()
+  let mut ping_interval_ms = (if initial_ping_sec < 10 { 10 } else { initial_ping_sec }).to_int64() * 1000L
+  let mut last_ping_ms = clock_now_ms(w)
+  let mut last_rx_ms = last_ping_ms
+  let mut exit_err = ""
+
+  while stop_flag.load() == 0 {
+    // Drain all complete messages currently buffered in Decoder.
+    let mut fatal = false
+    while true {
+      match dec.next_message() {
+        Ok(None) => break
+        Err(e) => {
+          exit_err = "WS decode error: " + websocket::ws_error_string(e)
+          fatal = true
+          break
+        }
+        Ok(Some(msg)) => {
+          last_rx_ms = clock_now_ms(w)
+          match msg {
+            websocket::Message::Ping(p) => {
+              if feishu_ws_write_frame(w, conn, websocket::Message::Pong(p)) is Err(e) {
+                exit_err = "WS pong write failed: " + e
+                fatal = true
+                break
+              }
+            }
+            websocket::Message::Pong(_) => ()
+            websocket::Message::Close(_) => {
+              let _ = feishu_ws_write_frame(w, conn, websocket::Message::Close(Some(websocket::CloseFrame::new(1000, ""))))
+              exit_err = "WS server closed connection"
+              fatal = true
+              break
+            }
+            websocket::Message::Text(_) => ()
+            websocket::Message::Binary(bin) => {
+              let frame = match pbbp2_decode_frame(bin) {
+                Ok(f) => f
+                Err(e) => {
+                  exit_err = "pbbp2 decode error: " + e
+                  fatal = true
+                  break
+                }
+              }
+              let ftype = pbbp2_get_header(frame, "type")
+              if frame.method == 0 {
+                // Control frame: pong may carry updated ClientConfig JSON
+                if ftype == "pong" && frame.payload.length() > 0 {
+                  if let Ok(cfg_j) = json::parse(frame.payload.to_string()) {
+                    let pi = json_opt_int(cfg_j, "PingInterval", 0)
+                    if pi >= 10 && pi <= 600 {
+                      ping_interval_ms = pi.to_int64() * 1000L
+                    }
+                  }
+                } else if ftype == "ping" {
+                  let pong_f = Pbbp2Frame::{
+                    ..frame,
+                    headers: [Pbbp2Header::{ key: "type", value: "pong" }],
+                    payload: Bytes::new(0),
+                  }
+                  if feishu_ws_write_frame(w, conn, websocket::Message::Binary(pbbp2_encode_frame(pong_f))) is Err(e) {
+                    exit_err = "WS pbbp2 pong write failed: " + e
+                    fatal = true
+                    break
+                  }
+                }
+              } else if frame.method == 1 {
+                // Data frame: strictly parse sum/seq, reassemble fragments if sum > 1, admit synchronously, and ACK within 3s!
+                let t0 = clock_now_ms(w)
+                match feishu_parse_frag_headers(frame) {
+                  Err(_) => {
+                    let ack_frame = pbbp2_make_ack(frame, 500, 0L)
+                    let _ = feishu_ws_write_frame(w, conn, websocket::Message::Binary(pbbp2_encode_frame(ack_frame)))
+                  }
+                  Ok((msg_id, sum, seq)) => {
+                    match feishu_fragment_cache_push(frags, msg_id, sum, seq, frame.payload, t0) {
+                      Ok(Some(full_payload)) => {
+                        let ack_code = on_event(ftype, full_payload.to_string())
+                        let rt_ms = clock_now_ms(w) - t0
+                        let ack_frame = pbbp2_make_ack(frame, ack_code, if rt_ms < 0L { 0L } else { rt_ms })
+                        if feishu_ws_write_frame(w, conn, websocket::Message::Binary(pbbp2_encode_frame(ack_frame))) is Err(e) {
+                          exit_err = "WS ACK write failed: " + e
+                          fatal = true
+                          break
+                        }
+                      }
+                      Ok(None) => ()
+                      Err(_) => {
+                        // Invalid/conflicting fragment: send 500 ACK rather than silently dropping.
+                        let ack_frame = pbbp2_make_ack(frame, 500, 0L)
+                        let _ = feishu_ws_write_frame(w, conn, websocket::Message::Binary(pbbp2_encode_frame(ack_frame)))
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    if fatal || stop_flag.load() != 0 {
+      break
+    }
+
+    // Periodic application-level pbbp2 Binary Ping & liveness watchdog.
+    let now_m = clock_now_ms(w)
+    if now_m - last_ping_ms >= ping_interval_ms {
+      let ping_bytes = pbbp2_encode_frame(pbbp2_make_ping(service_id))
+      if feishu_ws_write_frame(w, conn, websocket::Message::Binary(ping_bytes)) is Err(e) {
+        exit_err = "WS pbbp2 ping failed: " + e
+        break
+      }
+      last_ping_ms = now_m
+    }
+    if now_m - last_rx_ms > ping_interval_ms * 3L {
+      exit_err = "WS heartbeat liveness timeout"
+      break
+    }
+
+    // Short-slice read so stop_flag & ping timer stay responsive on a single owner thread.
+    let slice_dl = clock_now_ms(w) + FEISHU_WS_READ_SLICE_MS.to_int64()
+    match llm_conn_read(w, conn, slice_dl) {
+      LlmReadStep::Data(chunk) => dec.feed(chunk)
+      LlmReadStep::Timeout => ()
+      LlmReadStep::Eof => {
+        exit_err = "WS EOF from server"
+        break
+      }
+      LlmReadStep::Failed(e) => {
+        exit_err = "WS read error: " + e
+        break
+      }
+    }
+  }
+
+  if stop_flag.load() != 0 {
+    let _ = feishu_ws_write_frame(w, conn, websocket::Message::Close(Some(websocket::CloseFrame::new(1000, "shutdown"))))
+    llm_conn_close(w, conn)
+    return Ok(())
+  }
+  llm_conn_close(w, conn)
+  if exit_err.length() > 0 { Err(exit_err) } else { Ok(()) }
+}

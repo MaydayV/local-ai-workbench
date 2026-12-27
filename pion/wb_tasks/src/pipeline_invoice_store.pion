@@ -1,0 +1,161 @@
+import "wb_core"
+import "crypto"
+
+pub let MAX_ATTACHMENT_BYTES : Int = 31457280
+
+fn inv_sha(s : String) -> String {
+  crypto::sha256_hex(s.to_bytes())
+}
+
+fn inv_dry(ctx : TaskContext) -> Bool {
+  ctx.dry_run || ctx.config.global.dry_run || match ctx.config.tasks.get("pipeline_invoice") {
+    Some(task) => task.dry_run
+    None => false
+  }
+}
+
+// The public Store API owns single-job operations. Multi-table state transitions need
+// a single connection and a BEGIN IMMEDIATE spanning validation and mutation.
+enum InvArg {
+  IT(String)
+  INum(Int64)
+  INull
+}
+
+fn inv_db[T](store : wb_core::Store, write : Bool, op : (wb_core::SqliteDb) -> Result[T,wb_core::CoreError]) -> Result[T,wb_core::CoreError] {
+  let flags = if write { wb_core::SQLITE_OPEN_READWRITE } else { wb_core::SQLITE_OPEN_READONLY }
+  let db = wb_core::sqlite_open_flags(store.db_path, flags | wb_core::SQLITE_OPEN_FULLMUTEX | 16777216)?
+  let res = match wb_core::sqlite_busy_timeout(db,5000) {
+    Err(e) => Err(e)
+    Ok(_) => op(db)
+  }
+  wb_core::sqlite_close(db)?
+  res
+}
+
+fn inv_tx[T](store : wb_core::Store, op : (wb_core::SqliteDb) -> Result[T,wb_core::CoreError]) -> Result[T,wb_core::CoreError] {
+  inv_db(store,true,fn(db : wb_core::SqliteDb) -> Result[T,wb_core::CoreError] {
+    wb_core::sqlite_exec(db,"PRAGMA foreign_keys=ON; BEGIN IMMEDIATE")?
+    match op(db) {
+      Ok(v) => {
+        wb_core::sqlite_exec(db,"COMMIT")?
+        Ok(v)
+      }
+      Err(e) => {
+        wb_core::sqlite_exec(db,"ROLLBACK")?
+        Err(e)
+      }
+    }
+  })
+}
+
+fn inv_query[T](db : wb_core::SqliteDb, sql : String, args : Array[InvArg], read : (wb_core::SqliteStmt) -> T) -> Result[Array[T],wb_core::CoreError] {
+  let st = wb_core::sqlite_prepare(db,sql)?
+  let result = inv_collect(st,args,read)
+  wb_core::stmt_finalize(st)
+  result
+}
+
+fn inv_collect[T](st : wb_core::SqliteStmt, args : Array[InvArg], read : (wb_core::SqliteStmt) -> T) -> Result[Array[T],wb_core::CoreError] {
+  for i in 0..args.length() {
+    match args[i] {
+      IT(s) => wb_core::stmt_bind_text(st,i+1,s)?
+      INum(n) => wb_core::stmt_bind_int64(st,i+1,n)?
+      INull => wb_core::stmt_bind_null(st,i+1)?
+    }
+  }
+  let out : Array[T] = []
+  while wb_core::stmt_step(st)? { out.push(read(st)) }
+  Ok(out)
+}
+
+fn inv_rows(db : wb_core::SqliteDb, sql : String, args : Array[InvArg], cols : Int) -> Result[Array[Array[String]],wb_core::CoreError] {
+  inv_query(db,sql,args,fn(st : wb_core::SqliteStmt) -> Array[String] {
+    let row : Array[String] = []
+    for i in 0..cols { row.push(wb_core::stmt_col_text(st,i)) }
+    row
+  })
+}
+
+fn inv_exec(db : wb_core::SqliteDb, sql : String, args : Array[InvArg]) -> Result[Int,wb_core::CoreError] {
+  let _ = inv_rows(db,sql,args,0)?
+  Ok(wb_core::sqlite_changes(db))
+}
+
+fn inv_select(store : wb_core::Store, sql : String, args : Array[InvArg], cols : Int) -> Result[Array[Array[String]],wb_core::CoreError] {
+  inv_db(store,false,fn(db : wb_core::SqliteDb) -> Result[Array[Array[String]],wb_core::CoreError] {
+    inv_rows(db,sql,args,cols)
+  })
+}
+
+fn inv_update(store : wb_core::Store, sql : String, args : Array[InvArg]) -> Result[Int,wb_core::CoreError] {
+  inv_tx(store,fn(db : wb_core::SqliteDb) -> Result[Int,wb_core::CoreError] { inv_exec(db,sql,args) })
+}
+let INV_COLUMNS : String = "id, source_sha256, item_index, invoice_code, invoice_number, invoice_date, source_msg_id, file_path, " +
+"doc_kind, reimburse_mode, expense_type, expense_content, payment_method, target_folder, buyer_name, " +
+"buyer_tax_id, seller_name, seller_tax_id, item_content, amount_cents, currency, has_invoice, " +
+"needs_manual_amount, remarks, batch_id, etc_group_id, excel_writeback_status, status, " +
+"approval_instance_code, card_message_id, error_msg, created_at, updated_at"
+
+fn inv_job_row(s : wb_core::SqliteStmt) -> wb_core::InvoiceJobRow {
+  wb_core::InvoiceJobRow::{
+    id: wb_core::stmt_col_int64(s, 0),
+    source_sha256: wb_core::stmt_col_text(s, 1),
+    item_index: wb_core::stmt_col_int64(s, 2),
+    invoice_code: wb_core::stmt_col_text(s, 3),
+    invoice_number: wb_core::stmt_col_text(s, 4),
+    invoice_date: wb_core::stmt_col_text(s, 5),
+    source_msg_id: wb_core::stmt_col_text(s, 6),
+    file_path: wb_core::stmt_col_text(s, 7),
+    doc_kind: wb_core::stmt_col_text(s, 8),
+    reimburse_mode: wb_core::stmt_col_opt_text(s, 9),
+    expense_type: wb_core::stmt_col_text(s, 10),
+    expense_content: wb_core::stmt_col_text(s, 11),
+    payment_method: wb_core::stmt_col_text(s, 12),
+    target_folder: wb_core::stmt_col_text(s, 13),
+    buyer_name: wb_core::stmt_col_text(s, 14),
+    buyer_tax_id: wb_core::stmt_col_text(s, 15),
+    seller_name: wb_core::stmt_col_text(s, 16),
+    seller_tax_id: wb_core::stmt_col_text(s, 17),
+    item_content: wb_core::stmt_col_text(s, 18),
+    amount_cents: wb_core::stmt_col_opt_int64(s, 19),
+    currency: wb_core::stmt_col_text(s, 20),
+    has_invoice: wb_core::stmt_col_int64(s, 21) != 0L,
+    needs_manual_amount: wb_core::stmt_col_int64(s, 22) != 0L,
+    remarks: wb_core::stmt_col_text(s, 23),
+    batch_id: wb_core::stmt_col_text(s, 24),
+    etc_group_id: wb_core::stmt_col_text(s, 25),
+    excel_writeback_status: wb_core::stmt_col_text(s, 26),
+    status: wb_core::stmt_col_text(s, 27),
+    approval_instance_code: wb_core::stmt_col_text(s, 28),
+    card_message_id: wb_core::stmt_col_text(s, 29),
+    error_msg: wb_core::stmt_col_text(s, 30),
+    created_at: wb_core::stmt_col_text(s, 31),
+    updated_at: wb_core::stmt_col_text(s, 32),
+  }
+}
+
+fn inv_jobs(store : wb_core::Store, suffix : String, args : Array[InvArg]) -> Result[Array[wb_core::InvoiceJobRow],wb_core::CoreError] {
+  inv_db(store,false,fn(db : wb_core::SqliteDb) -> Result[Array[wb_core::InvoiceJobRow],wb_core::CoreError] {
+    inv_query(db,"SELECT "+INV_COLUMNS+" FROM invoice_jobs "+suffix,args,inv_job_row)
+  })
+}
+
+pub fn get_invoice_job(store : wb_core::Store, id : Int64) -> Result[Option[wb_core::InvoiceJobRow],wb_core::CoreError] {
+  wb_core::get_invoice_job(store,id)
+}
+
+pub fn insert_invoice_job_if_new(w : World, store : wb_core::Store, sha : String, file : String,
+  msg : String, group : String, c : ParsedInvoiceCandidate) -> Result[Option[Int64],wb_core::CoreError] {
+  let now = wb_core::now_rfc3339_local(w)
+  // Store redacts item_content, removes privileged buyer markers and enforces both unique indexes.
+  wb_core::insert_invoice_job_if_new(store,wb_core::NewInvoiceJob::{
+    source_sha256:sha,item_index:c.item_index,invoice_code:c.invoice_code,invoice_number:c.invoice_number,
+    invoice_date:c.invoice_date,source_msg_id:msg,file_path:file,doc_kind:c.doc_kind,reimburse_mode:None,
+    expense_type:"",expense_content:"",payment_method:"",target_folder:"",buyer_name:c.buyer_name,
+    buyer_tax_id:c.buyer_tax_id,seller_name:c.seller_name,seller_tax_id:c.seller_tax_id,item_content:c.item_content,
+    amount_cents:c.amount_cents,currency:c.currency,has_invoice:c.has_invoice,needs_manual_amount:c.needs_manual_amount,
+    remarks:c.remarks,batch_id:"",etc_group_id:group,excel_writeback_status:"pending",status:"classified_pending",
+    approval_instance_code:"",card_message_id:"",error_msg:"",created_at:now,updated_at:now,
+  })
+}

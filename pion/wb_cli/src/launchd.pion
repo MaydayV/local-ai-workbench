@@ -1,0 +1,412 @@
+///| macOS LaunchAgent plist template generator and verifier matching cli/src/launchd.rs (R26).
+
+import "fs"
+import "json"
+import "os"
+import "wb_core"
+
+let DEFAULT_LAUNCHD_PATH : String = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+enum LaunchdSchedule {
+  KeepAlive
+  StartInterval(Int64)
+}
+
+struct LaunchdJobSpec {
+  suffix : String
+  subcommand : String
+  schedule : LaunchdSchedule
+  stdout_name : String
+  stderr_name : String
+}
+
+fn launchd_job_specs() -> Array[LaunchdJobSpec] {
+  [
+    LaunchdJobSpec::{
+      suffix: "daemon",
+      subcommand: "daemon",
+      schedule: KeepAlive,
+      stdout_name: "daemon.stdout.log",
+      stderr_name: "daemon.stderr.log",
+    },
+    LaunchdJobSpec::{
+      suffix: "scheduler",
+      subcommand: "tick",
+      schedule: StartInterval(900L),
+      stdout_name: "scheduler.stdout.log",
+      stderr_name: "scheduler.stderr.log",
+    },
+    LaunchdJobSpec::{
+      suffix: "watchdog",
+      subcommand: "watchdog",
+      schedule: StartInterval(3600L),
+      stdout_name: "watchdog.stdout.log",
+      stderr_name: "watchdog.stderr.log",
+    },
+  ]
+}
+
+fn is_ascii_alnum(b : Int) -> Bool {
+  (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+fn validate_label_prefix(label_prefix : String) -> Result[Unit, wb_core::CoreError] {
+  let n = label_prefix.length()
+  if n == 0 || n > 128 {
+    return Err(wb_core::InvalidInput("label_prefix must be 1..=128 ASCII characters"))
+  }
+  if label_prefix.starts_with(".") || label_prefix.ends_with(".") ||
+    label_prefix.starts_with("-") || label_prefix.ends_with("-") ||
+    label_prefix.contains("..") {
+    return Err(wb_core::InvalidInput("label_prefix has invalid leading/trailing punctuation or '..'"))
+  }
+  for i in 0..n {
+    let b = label_prefix[i]
+    if !is_ascii_alnum(b) && b != 46 && b != 45 && b != 95 {
+      return Err(wb_core::InvalidInput("label_prefix may only contain ASCII [A-Za-z0-9._-]"))
+    }
+  }
+  Ok(())
+}
+
+fn validate_path_str(raw : String, field : String) -> Result[String, wb_core::CoreError] {
+  if raw.trim().length() == 0 {
+    return Err(wb_core::InvalidInput(field + " must not be empty"))
+  }
+  for i in 0..raw.length() {
+    let b = raw[i]
+    if b < 32 || b == 127 {
+      return Err(wb_core::InvalidInput(field + " must not contain control characters"))
+    }
+  }
+  Ok(raw)
+}
+
+fn normalize_launchd_path(w : World, raw : String, field : String) -> Result[String, wb_core::CoreError] {
+  let _ = validate_path_str(raw, field)?
+  let abs = if raw.starts_with("/") {
+    raw
+  } else {
+    let cwd = match os::cwd(w) {
+      Ok(c) => c
+      Err(e) => return Err(wb_core::Io("os::cwd failed: " + e.message))
+    }
+    wb_core::path_join(cwd, raw)
+  }
+
+  let segs : Array[String] = []
+  let n = abs.length()
+  let mut start = 0
+  for i in 0..=n {
+    if i == n || abs[i] == 47 {
+      if i > start {
+        let seg = abs.slice(start, i)
+        if seg == "." {
+          ()
+        } else if seg == ".." {
+          if segs.length() == 0 {
+            return Err(wb_core::InvalidInput(field + " path traverses above root"))
+          }
+          let _ = segs.pop()
+        } else {
+          segs.push(seg)
+        }
+      }
+      start = i + 1
+    }
+  }
+
+  if segs.length() == 0 {
+    return Ok("/")
+  }
+  Ok("/" + segs.join("/"))
+}
+
+fn xml_escape(s : String) -> String {
+  let sb = StringBuilder::with_capacity(s.length() + 16)
+  for i in 0..s.length() {
+    let b = s[i]
+    if b == 38 {
+      sb.write_string("&amp;")
+    } else if b == 60 {
+      sb.write_string("&lt;")
+    } else if b == 62 {
+      sb.write_string("&gt;")
+    } else if b == 34 {
+      sb.write_string("&quot;")
+    } else if b == 39 {
+      sb.write_string("&apos;")
+    } else {
+      sb.write_byte(b.to_byte())
+    }
+  }
+  sb.to_string()
+}
+
+fn build_plist_xml(
+  label : String,
+  bin : String,
+  home : String,
+  stdout_path : String,
+  stderr_path : String,
+  spec : LaunchdJobSpec,
+) -> String {
+  let sb = StringBuilder::with_capacity(1024)
+  sb.write_string("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+  sb.write_string("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n")
+  sb.write_string("<plist version=\"1.0\">\n")
+  sb.write_string("<dict>\n")
+  sb.write_string("\t<key>EnvironmentVariables</key>\n")
+  sb.write_string("\t<dict>\n")
+  sb.write_string("\t\t<key>ASSISTANT_HOME</key>\n")
+  sb.write_string("\t\t<string>")
+  sb.write_string(xml_escape(home))
+  sb.write_string("</string>\n")
+  sb.write_string("\t\t<key>PATH</key>\n")
+  sb.write_string("\t\t<string>")
+  sb.write_string(xml_escape(DEFAULT_LAUNCHD_PATH))
+  sb.write_string("</string>\n")
+  sb.write_string("\t</dict>\n")
+
+  match spec.schedule {
+    KeepAlive => {
+      sb.write_string("\t<key>KeepAlive</key>\n")
+      sb.write_string("\t<dict>\n")
+      sb.write_string("\t\t<key>SuccessfulExit</key>\n")
+      sb.write_string("\t\t<false/>\n")
+      sb.write_string("\t</dict>\n")
+    }
+    StartInterval(_) => ()
+  }
+
+  sb.write_string("\t<key>Label</key>\n")
+  sb.write_string("\t<string>")
+  sb.write_string(xml_escape(label))
+  sb.write_string("</string>\n")
+  sb.write_string("\t<key>ProcessType</key>\n")
+  sb.write_string("\t<string>Background</string>\n")
+  sb.write_string("\t<key>ProgramArguments</key>\n")
+  sb.write_string("\t<array>\n")
+  sb.write_string("\t\t<string>")
+  sb.write_string(xml_escape(bin))
+  sb.write_string("</string>\n")
+  sb.write_string("\t\t<string>")
+  sb.write_string(xml_escape(spec.subcommand))
+  sb.write_string("</string>\n")
+  sb.write_string("\t</array>\n")
+
+  match spec.schedule {
+    KeepAlive => {
+      sb.write_string("\t<key>RunAtLoad</key>\n")
+      sb.write_string("\t<true/>\n")
+    }
+    StartInterval(secs) => {
+      sb.write_string("\t<key>StartInterval</key>\n")
+      sb.write_string("\t<integer>")
+      sb.write_string(secs.to_string())
+      sb.write_string("</integer>\n")
+    }
+  }
+
+  sb.write_string("\t<key>StandardErrorPath</key>\n")
+  sb.write_string("\t<string>")
+  sb.write_string(xml_escape(stderr_path))
+  sb.write_string("</string>\n")
+  sb.write_string("\t<key>StandardOutPath</key>\n")
+  sb.write_string("\t<string>")
+  sb.write_string(xml_escape(stdout_path))
+  sb.write_string("</string>\n")
+  sb.write_string("</dict>\n")
+  sb.write_string("</plist>\n")
+  sb.to_string()
+}
+
+fn verify_plist_with_plutil(
+  w : World,
+  plist_path : String,
+  expected_label : String,
+  expected_bin : String,
+  expected_home : String,
+) -> Result[Unit, wb_core::CoreError] {
+  let req = wb_core::ProcRequest::{
+    program: "/usr/bin/plutil",
+    args: ["-convert", "json", "-o", "-", plist_path],
+    cwd: "",
+    extra_env: [],
+    timeout_ms: 10000,
+    max_output_bytes: 262144,
+  }
+  let out = wb_core::run_command(w, req)?
+  if out.timed_out || out.exit_code != 0 {
+    return Err(wb_core::Internal("plutil plist verification failed for " + plist_path))
+  }
+  let parsed = match json::parse(out.stdout.to_string()) {
+    Ok(v) => v
+    Err(e) => return Err(wb_core::Internal("plutil returned invalid JSON: " + e))
+  }
+  let got_label = match json::obj_get(parsed, "Label") {
+    Some(json::JStr(s)) => s
+    _ => ""
+  }
+  if got_label != expected_label {
+    return Err(wb_core::Internal("plist Label round-trip mismatch"))
+  }
+  let got_bin = match json::obj_get(parsed, "ProgramArguments") {
+    Some(json::JArr(arr)) => {
+      if arr.length() >= 1 {
+        match arr[0] {
+          json::JStr(s) => s
+          _ => ""
+        }
+      } else {
+        ""
+      }
+    }
+    _ => ""
+  }
+  if got_bin != expected_bin {
+    return Err(wb_core::Internal("plist ProgramArguments[0] round-trip mismatch"))
+  }
+  let got_home = match json::obj_get(parsed, "EnvironmentVariables") {
+    Some(env_obj) => {
+      match json::obj_get(env_obj, "ASSISTANT_HOME") {
+        Some(json::JStr(s)) => s
+        _ => ""
+      }
+    }
+    None => ""
+  }
+  if got_home != expected_home {
+    return Err(wb_core::Internal("plist ASSISTANT_HOME round-trip mismatch"))
+  }
+  Ok(())
+}
+
+fn path_is_dir(w : World, p : String) -> Bool {
+  match fs::stat(w, p) {
+    Ok(m) => match m.kind { fs::Dir => true; _ => false }
+    Err(_) => false
+  }
+}
+
+fn path_exists_any(w : World, p : String) -> Bool {
+  match fs::stat(w, p) {
+    Ok(_) => true
+    Err(_) => false
+  }
+}
+
+pub fn run_launchd_templates(
+  w : World,
+  out : String,
+  bin : String,
+  home : String,
+  label_prefix : String,
+) -> Result[Array[String], wb_core::CoreError] {
+  validate_label_prefix(label_prefix)?
+
+  let out_dir = normalize_launchd_path(w, out, "out")?
+  let bin_path = normalize_launchd_path(w, bin, "bin")?
+  let home_dir = normalize_launchd_path(w, home, "home")?
+
+  if out_dir == "/" {
+    return Err(wb_core::InvalidInput("out directory must not be filesystem root"))
+  }
+  if path_exists_any(w, out_dir) && !path_is_dir(w, out_dir) {
+    return Err(wb_core::InvalidInput("out path exists and is not a directory: " + out_dir))
+  }
+
+  if bin_path == "/" || wb_core::path_basename(bin_path).length() == 0 {
+    return Err(wb_core::InvalidInput("bin path must refer to a binary file"))
+  }
+  if path_exists_any(w, bin_path) && path_is_dir(w, bin_path) {
+    return Err(wb_core::InvalidInput("bin path exists and is a directory: " + bin_path))
+  }
+
+  if home_dir == "/" {
+    return Err(wb_core::InvalidInput("home directory must not be filesystem root"))
+  }
+  if path_exists_any(w, home_dir) && !path_is_dir(w, home_dir) {
+    return Err(wb_core::InvalidInput("home path exists and is not a directory: " + home_dir))
+  }
+
+  let logs_dir = wb_core::path_join(home_dir, "logs")
+  match fs::create_dir_all(w, out_dir) {
+    Ok(_) => ()
+    Err(e) => return Err(wb_core::Io("create_dir_all(" + out_dir + "): " + e.message))
+  }
+  if !path_is_dir(w, out_dir) {
+    return Err(wb_core::InvalidInput("out path is not a directory: " + out_dir))
+  }
+
+  let written : Array[String] = []
+  for spec in launchd_job_specs() {
+    let label = label_prefix + "." + spec.suffix
+    let stdout_path = wb_core::path_join(logs_dir, spec.stdout_name)
+    let stderr_path = wb_core::path_join(logs_dir, spec.stderr_name)
+    let xml = build_plist_xml(label, bin_path, home_dir, stdout_path, stderr_path, spec)
+    let dest = wb_core::path_join(out_dir, label + ".plist")
+    let _ = wb_core::atomic_write_private_str(w, dest, xml, 420)? // 0o644
+    verify_plist_with_plutil(w, dest, label, bin_path, home_dir)?
+    written.push(dest)
+  }
+  Ok(written)
+}
+
+test "launchd_rejects_invalid_inputs" (w : World) {
+  let dir = "/tmp/wb-launchd-inv-" + os::pid(w).to_string() + "-" + clock_now_ms(w).to_string()
+  let _ = fs::create_dir_all(w, dir)
+  let out = wb_core::path_join(dir, "out")
+  let bin = "/tmp/fake-bin"
+  let home = wb_core::path_join(dir, "home")
+
+  let bad_prefixes = ["", "../evil", "com/example/bad", ".leading.dot", "trailing.dot.", "a..b", "has space"]
+  for bp in bad_prefixes {
+    match run_launchd_templates(w, out, bin, home, bp) {
+      Ok(_) => {
+        let _ = fs::remove_all(w, dir)
+        panic("should reject bad prefix: " + bp)
+      }
+      Err(_) => ()
+    }
+  }
+  for pair in [("", home), ("/", home), (bin, "/"), (dir, home)] {
+    match run_launchd_templates(w, out, pair.0, pair.1, "com.example.wb") {
+      Ok(_) => {
+        let _ = fs::remove_all(w, dir)
+        panic("should reject invalid bin/home")
+      }
+      Err(_) => ()
+    }
+  }
+  let file_as_home = wb_core::path_join(dir, "not-a-dir")
+  let _ = fs::write_file(w, file_as_home, "x".to_bytes())
+  match run_launchd_templates(w, out, bin, file_as_home, "com.example.wb") {
+    Ok(_) => {
+      let _ = fs::remove_all(w, dir)
+      panic("should reject file as home")
+    }
+    Err(_) => ()
+  }
+  let _ = fs::remove_all(w, dir)
+}
+
+test "launchd_escapes_xml_special_characters_and_verifies_plutil" (w : World) {
+  let dir = "/tmp/wb-launchd-xml-" + os::pid(w).to_string() + "-" + clock_now_ms(w).to_string()
+  let _ = fs::create_dir_all(w, dir)
+  let out = wb_core::path_join(dir, "out")
+  let bin = wb_core::path_join(dir, "bin & <test>")
+  let home = wb_core::path_join(dir, "home'&\"dir")
+
+  let paths = match run_launchd_templates(w, out, bin, home, "com.example.wb") {
+    Ok(p) => p
+    Err(e) => {
+      let _ = fs::remove_all(w, dir)
+      panic(wb_core::core_error_message(e))
+    }
+  }
+  let _ = fs::remove_all(w, dir)
+  if paths.length() != 3 {
+    panic("expected 3 plists, got " + paths.length().to_string())
+  }
+}

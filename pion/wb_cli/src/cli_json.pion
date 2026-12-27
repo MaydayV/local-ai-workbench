@@ -1,0 +1,212 @@
+///| JSON serializers matching Rust serde::Serialize schemas for all wb_cli outputs.
+
+import "json"
+import "wb_core"
+import "wb_tasks"
+
+pub fn json_opt_str_val(opt : Option[String]) -> json::JsonValue {
+  match opt {
+    Some(s) => json::JStr(s)
+    None => json::JNull
+  }
+}
+
+pub fn integrity_report_to_json(r : wb_core::IntegrityReport) -> json::JsonValue {
+  json::JObj([
+    json::field("sqlite_integrity_ok", json::JBool(r.sqlite_integrity_ok)),
+    json::field("fts_integrity_ok", json::JBool(r.fts_integrity_ok)),
+    json::field("events_count", json::JInt(r.events_count)),
+    json::field("fts_docsize_count", json::JInt(r.fts_docsize_count)),
+    json::field("counts_match", json::JBool(r.counts_match)),
+  ])
+}
+
+pub fn event_row_to_json(r : wb_core::EventRow) -> json::JsonValue {
+  json::JObj([
+    json::field("id", json::JInt(r.id)),
+    json::field("channel", json::JStr(r.channel)),
+    json::field("chat_id", json::JStr(r.chat_id)),
+    json::field("msg_id", json::JStr(r.msg_id)),
+    json::field("sender", json::JStr(r.sender)),
+    json::field("occurred_at", json::JStr(r.occurred_at)),
+    json::field("source_updated_at", json::JStr(r.source_updated_at)),
+    json::field("fetched_at", json::JStr(r.fetched_at)),
+    json::field("provenance", json::JStr(r.provenance)),
+    json::field("body", json::JStr(r.body)),
+    json::field("body_truncated", json::JBool(r.body_truncated)),
+    json::field("source_ref", json::JStr(r.source_ref)),
+    json::field("group_id", json::JStr(r.group_id)),
+    json::field("archived_at", json_opt_str_val(r.archived_at)),
+    json::field("is_self", json::JBool(r.is_self)),
+  ])
+}
+
+pub fn event_rows_to_json(rows : Array[wb_core::EventRow]) -> json::JsonValue {
+  let out : Array[json::JsonValue] = []
+  for r in rows {
+    out.push(event_row_to_json(r))
+  }
+  json::JArr(out)
+}
+
+pub fn item_row_to_json(r : wb_core::ItemRow) -> json::JsonValue {
+  json::JObj([
+    json::field("id", json::JInt(r.id)),
+    json::field("channel", json::JStr(r.channel)),
+    json::field("chat_id", json::JStr(r.chat_id)),
+    json::field("priority", json::JStr(r.priority)),
+    json::field("kind", json::JStr(r.kind)),
+    json::field("relation", json::JStr(r.relation)),
+    json::field("title", json::JStr(r.title)),
+    json::field("summary", json::JStr(r.summary)),
+    json::field("source_ref", json::JStr(r.source_ref)),
+    json::field("status", json::JStr(r.status)),
+    json::field("occurred_at", json::JStr(r.occurred_at)),
+    json::field("entity", json::JStr(r.entity)),
+    json::field("action_needed", json::JStr(r.action_needed)),
+    json::field("owner", json::JStr(r.owner)),
+    json::field("due", json::JStr(r.due)),
+    json::field("resolution_note", json::JStr(r.resolution_note)),
+    json::field("snoozed_until", json::JStr(r.snoozed_until)),
+  ])
+}
+
+pub fn promise_row_to_json(r : wb_core::PromiseRow) -> json::JsonValue {
+  json::JObj([
+    json::field("id", json::JInt(r.id)),
+    json::field("direction", json::JStr(r.direction)),
+    json::field("status", json::JStr(r.status)),
+    json::field("text", json::JStr(r.text)),
+    json::field("counterpart", json::JStr(r.counterpart)),
+    json::field("owner", json::JStr(r.owner)),
+    json::field("due", json::JStr(r.due)),
+    json::field("source_ref", json::JStr(r.source_ref)),
+    json::field("created_at", json::JStr(r.created_at)),
+    json::field("resolution_note", json::JStr(r.resolution_note)),
+  ])
+}
+
+pub fn promise_rows_to_json(rows : Array[wb_core::PromiseRow]) -> json::JsonValue {
+  let out : Array[json::JsonValue] = []
+  for r in rows {
+    out.push(promise_row_to_json(r))
+  }
+  json::JArr(out)
+}
+
+pub fn recurring_issue_row_to_json(r : wb_core::RecurringIssueRow) -> json::JsonValue {
+  json::JObj([
+    json::field("id", json::JInt(r.id)),
+    json::field("bucket", json::JStr(r.bucket)),
+    json::field("model_or_vendor", json::JStr(r.model_or_vendor)),
+    json::field("symptom", json::JStr(r.symptom)),
+    json::field("root_cause_or_fix", json::JStr(r.root_cause_or_fix)),
+    json::field("occurrence_count", json::JInt(r.occurrence_count)),
+    json::field("last_seen_at", json::JStr(r.last_seen_at)),
+    json::field("source_ref", json::JStr(r.source_ref)),
+  ])
+}
+
+pub fn recurring_issue_rows_to_json(rows : Array[wb_core::RecurringIssueRow]) -> json::JsonValue {
+  let out : Array[json::JsonValue] = []
+  for r in rows {
+    out.push(recurring_issue_row_to_json(r))
+  }
+  json::JArr(out)
+}
+
+pub fn notification_row_to_json(r : wb_core::NotificationRow) -> json::JsonValue {
+  json::JObj([
+    json::field("id", json::JInt(r.id)),
+    json::field("dedup_key", json::JStr(r.dedup_key)),
+    json::field("channel", json::JStr(r.channel)),
+    json::field("priority", json::JStr(r.priority)),
+    json::field("title", json::JStr(r.title)),
+    json::field("body_summary", json::JStr(r.body_summary)),
+    json::field("open_message_id", json::JStr(r.open_message_id)),
+    json::field("status", json::JStr(r.status)),
+    json::field("created_at", json::JStr(r.created_at)),
+    json::field("updated_at", json::JStr(r.updated_at)),
+  ])
+}
+
+pub fn notification_rows_to_json(rows : Array[wb_core::NotificationRow]) -> json::JsonValue {
+  let out : Array[json::JsonValue] = []
+  for r in rows {
+    out.push(notification_row_to_json(r))
+  }
+  json::JArr(out)
+}
+
+pub fn run_row_to_json(r : wb_core::RunRow) -> json::JsonValue {
+  json::JObj([
+    json::field("id", json::JInt(r.id)),
+    json::field("task_id", json::JStr(r.task_id)),
+    json::field("started_at", json::JStr(r.started_at)),
+    json::field("finished_at", json::JStr(r.finished_at)),
+    json::field("duration_ms", json::JInt(r.duration_ms)),
+    json::field("exit_code", json::JInt(r.exit_code.to_int64())),
+    json::field("status", json::JStr(r.status)),
+    json::field("fetched_count", json::JInt(r.fetched_count)),
+    json::field("inserted_count", json::JInt(r.inserted_count)),
+    json::field("skipped_count", json::JInt(r.skipped_count)),
+    json::field("redacted_count", json::JInt(r.redacted_count)),
+    json::field("llm_calls", json::JInt(r.llm_calls)),
+    json::field("error_summary", json::JStr(r.error_summary)),
+  ])
+}
+
+pub fn run_rows_to_json(rows : Array[wb_core::RunRow]) -> json::JsonValue {
+  let out : Array[json::JsonValue] = []
+  for r in rows {
+    out.push(run_row_to_json(r))
+  }
+  json::JArr(out)
+}
+
+pub fn persona_rule_row_to_json(r : wb_core::PersonaRuleRow) -> json::JsonValue {
+  json::JObj([
+    json::field("id", json::JInt(r.id)),
+    json::field("audience_bucket", json::JStr(r.audience_bucket)),
+    json::field("category", json::JStr(r.category)),
+    json::field("rule_text", json::JStr(r.rule_text)),
+    json::field("evidence_count", json::JInt(r.evidence_count)),
+    json::field("status", json::JStr(r.status)),
+    json::field("source_note", json::JStr(r.source_note)),
+    json::field("created_at", json::JStr(r.created_at)),
+    json::field("updated_at", json::JStr(r.updated_at)),
+  ])
+}
+
+pub fn str_array_to_json(items : Array[String]) -> json::JsonValue {
+  let out : Array[json::JsonValue] = []
+  for s in items {
+    out.push(json::JStr(s))
+  }
+  json::JArr(out)
+}
+
+pub fn tick_report_to_json(r : TickReport) -> json::JsonValue {
+  let outs : Array[json::JsonValue] = []
+  for o in r.outcomes {
+    outs.push(wb_tasks::task_outcome_to_json(o))
+  }
+  json::JObj([
+    json::field("paused", json::JBool(r.paused)),
+    json::field("offline", json::JBool(r.offline)),
+    json::field("flushed_pending", json::JInt(r.flushed_pending.to_int64())),
+    json::field("flood_collapsed", json::JBool(r.flood_collapsed)),
+    json::field("failed_tasks", json::JInt(r.failed_tasks.to_int64())),
+    json::field("outcomes", json::JArr(outs)),
+  ])
+}
+
+pub fn watchdog_report_to_json(r : WatchdogReport) -> json::JsonValue {
+  json::JObj([
+    json::field("healthy", json::JBool(r.healthy)),
+    json::field("daemon_running", json::JBool(r.daemon_running)),
+    json::field("reasons", str_array_to_json(r.reasons)),
+    json::field("fallback_notified", json::JBool(r.fallback_notified)),
+    json::field("assistant_home", json::JStr(r.assistant_home)),
+  ])
+}

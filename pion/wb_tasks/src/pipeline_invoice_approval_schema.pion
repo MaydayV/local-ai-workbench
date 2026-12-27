@@ -1,0 +1,330 @@
+import "wb_core"
+import "json"
+
+pub struct ApprovalFormSchema {
+  pub mut fetched_at : String
+  pub mut expense_type_widget_id : String
+  pub mut expense_type_widget_type : String
+  pub mut expense_content_widget_id : String
+  pub mut expense_content_widget_type : String
+  pub mut summary_widget_id : String
+  pub mut details_widget_id : String
+  pub mut attachment_widget_id : String
+  pub mut attachment_widget_type : String
+  pub mut detail_date_widget_id : String
+  pub mut detail_payment_widget_id : String
+  pub mut detail_payment_widget_type : String
+  pub mut detail_amount_widget_id : String
+  pub mut detail_content_widget_id : String
+  pub mut detail_content_widget_type : String
+  pub mut detail_has_invoice_widget_id : String
+  pub mut detail_has_invoice_widget_type : String
+  pub widget_options : Map[String,Map[String,String]]
+}
+
+fn approval_field(k : String, v : String) -> json::JsonField { json::field(k,json::JStr(v)) }
+
+fn approval_schema_json(s : ApprovalFormSchema) -> String {
+  let widgets : Array[json::JsonField] = []
+  for id in s.widget_options.keys() {
+    let fields : Array[json::JsonField] = []
+    if s.widget_options.get(id) is Some(opts) {
+      for k in opts.keys() { fields.push(approval_field(k,opts.get(k).unwrap_or(""))) }
+    }
+    widgets.push(json::field(id,json::JObj(fields)))
+  }
+  json::stringify(json::JObj([
+    approval_field("fetched_at",s.fetched_at),
+    approval_field("expense_type_widget_id",s.expense_type_widget_id),
+    approval_field("expense_type_widget_type",s.expense_type_widget_type),
+    approval_field("expense_content_widget_id",s.expense_content_widget_id),
+    approval_field("expense_content_widget_type",s.expense_content_widget_type),
+    approval_field("summary_widget_id",s.summary_widget_id),
+    approval_field("details_widget_id",s.details_widget_id),
+    approval_field("attachment_widget_id",s.attachment_widget_id),
+    approval_field("attachment_widget_type",s.attachment_widget_type),
+    approval_field("detail_date_widget_id",s.detail_date_widget_id),
+    approval_field("detail_payment_widget_id",s.detail_payment_widget_id),
+    approval_field("detail_payment_widget_type",s.detail_payment_widget_type),
+    approval_field("detail_amount_widget_id",s.detail_amount_widget_id),
+    approval_field("detail_content_widget_id",s.detail_content_widget_id),
+    approval_field("detail_content_widget_type",s.detail_content_widget_type),
+    approval_field("detail_has_invoice_widget_id",s.detail_has_invoice_widget_id),
+    approval_field("detail_has_invoice_widget_type",s.detail_has_invoice_widget_type),
+    json::field("widget_options",json::JObj(widgets)),
+  ]))
+}
+
+fn approval_schema_from_json(obj : json::JsonValue) -> ApprovalFormSchema {
+  let options : Map[String,Map[String,String]] = Map::new()
+  if col_get(obj,"widget_options") is json::JObj(fields) {
+    for f in fields { options.set(f.key,col_map(f.value)) }
+  }
+  ApprovalFormSchema::{
+    fetched_at:col_str(obj,"fetched_at"),
+    expense_type_widget_id:col_str(obj,"expense_type_widget_id"),
+    expense_type_widget_type:col_str(obj,"expense_type_widget_type"),
+    expense_content_widget_id:col_str(obj,"expense_content_widget_id"),
+    expense_content_widget_type:col_str(obj,"expense_content_widget_type"),
+    summary_widget_id:col_str(obj,"summary_widget_id"),
+    details_widget_id:col_str(obj,"details_widget_id"),
+    attachment_widget_id:col_str(obj,"attachment_widget_id"),
+    attachment_widget_type:col_str(obj,"attachment_widget_type"),
+    detail_date_widget_id:col_str(obj,"detail_date_widget_id"),
+    detail_payment_widget_id:col_str(obj,"detail_payment_widget_id"),
+    detail_payment_widget_type:col_str(obj,"detail_payment_widget_type"),
+    detail_amount_widget_id:col_str(obj,"detail_amount_widget_id"),
+    detail_content_widget_id:col_str(obj,"detail_content_widget_id"),
+    detail_content_widget_type:col_str(obj,"detail_content_widget_type"),
+    detail_has_invoice_widget_id:col_str(obj,"detail_has_invoice_widget_id"),
+    detail_has_invoice_widget_type:col_str(obj,"detail_has_invoice_widget_type"),
+    widget_options:options,
+  }
+}
+
+fn approval_complete(s : ApprovalFormSchema) -> Bool {
+  for id in [s.expense_type_widget_id,s.expense_content_widget_id,s.details_widget_id,s.attachment_widget_id,
+    s.detail_date_widget_id,s.detail_payment_widget_id,s.detail_amount_widget_id,s.detail_content_widget_id] {
+    if id.trim().is_empty() { return false }
+  }
+  true
+}
+
+fn approval_check(resp : json::JsonValue, context : String) -> Result[Unit,wb_core::CoreError] {
+  if !(resp is json::JObj(_)) { return Err(wb_core::Proc(context+" invalid JSON object")) }
+  if col_get(resp,"ok") is json::JBool(false) || col_num(resp,"code") != 0L {
+    let msg = json::stringify(col_alias(resp,["error","msg"]))
+    return Err(wb_core::Proc(context+" failed: "+wb_core::redact(msg).text))
+  }
+  Ok(())
+}
+
+fn approval_data(resp : json::JsonValue) -> json::JsonValue {
+  json::obj_get(resp,"data").unwrap_or(resp)
+}
+
+fn approval_read_options(s : ApprovalFormSchema, id : String, widget : json::JsonValue) -> Map[String,String] {
+  let opts : Map[String,String] = Map::new()
+  for entry in col_arr(col_alias(widget,["option","options"])) {
+    let label = col_scalar(col_alias(entry,["text","label","name"])).trim()
+    let value = col_scalar(col_alias(entry,["value","id","key"])).trim()
+    if !label.is_empty() && !value.is_empty() { opts.set(label,value) }
+  }
+  if opts.length() > 0 { s.widget_options.set(id,opts) }
+  opts
+}
+
+fn approval_read_children(s : ApprovalFormSchema, children : Array[json::JsonValue]) -> Unit {
+  for child in children {
+    let id = col_str(child,"id").trim()
+    if id.is_empty() { continue }
+    let name = col_str(child,"name").trim()
+    let kind = col_str(child,"type").trim()
+    match kind {
+      "date" if s.detail_date_widget_id.is_empty() => s.detail_date_widget_id = id
+      "amount" if s.detail_amount_widget_id.is_empty() => s.detail_amount_widget_id = id
+      "input" | "textarea" => {
+        if s.detail_content_widget_id.is_empty() {
+          s.detail_content_widget_id = id
+          s.detail_content_widget_type = kind
+        }
+      }
+      "radio" | "radioV2" => {
+        let opts = approval_read_options(s,id,child)
+        let pay = name.contains("付款") || opts.get("对公支付") is Some(_) ||
+          opts.get("汇款") is Some(_) || opts.get("微信/支付宝") is Some(_)
+        let invoice = name.contains("发票") || opts.get("有发票") is Some(_) || opts.get("无发票") is Some(_)
+        if pay && s.detail_payment_widget_id.is_empty() {
+          s.detail_payment_widget_id = id
+          s.detail_payment_widget_type = kind
+        } else if invoice && s.detail_has_invoice_widget_id.is_empty() {
+          s.detail_has_invoice_widget_id = id
+          s.detail_has_invoice_widget_type = kind
+        }
+      }
+      _ => ()
+    }
+  }
+}
+
+fn parse_approval_form_schema(resp : json::JsonValue, cfg : wb_core::Config, fetched_at : String) -> Result[ApprovalFormSchema,wb_core::CoreError] {
+  approval_check(resp,"approval approvals get")?
+  let data = approval_data(resp)
+  if col_bool(data,"is_external") || col_bool(resp,"is_external") {
+    return Err(wb_core::InvalidInput("external approval definitions cannot be submitted via native instances create"))
+  }
+  let form = match col_get(data,"form") { json::JStr(raw) => col_json(raw), x => x }
+  if !(form is json::JArr(_)) { return Err(wb_core::Proc("invalid approval data.form")) }
+  let ids = cfg.channels.invoice.widgets
+  let s = approval_schema_from_json(json::JNull)
+  s.fetched_at = fetched_at
+  for widget in col_arr(form) {
+    let id = col_str(widget,"id").trim()
+    if id.is_empty() { continue }
+    let kind = col_str(widget,"type").trim()
+    let name = col_str(widget,"name").trim()
+    match kind {
+      "radio" | "radioV2" => {
+        approval_read_options(s,id,widget)
+        if id == ids.expense_type.trim() ||
+          (id != ids.expense_content.trim() && s.expense_type_widget_id.is_empty() && name.contains("费用类型")) {
+          s.expense_type_widget_id = id
+          s.expense_type_widget_type = kind
+        } else if id == ids.expense_content.trim() || (s.expense_content_widget_id.is_empty() && name.contains("费用内容")) {
+          s.expense_content_widget_id = id
+          s.expense_content_widget_type = kind
+        }
+      }
+      "formula" => {
+        if id == ids.summary.trim() || s.summary_widget_id.is_empty() { s.summary_widget_id = id }
+      }
+      "attachment" | "attachmentV2" => {
+        if id == ids.attachment.trim() || s.attachment_widget_id.is_empty() {
+          s.attachment_widget_id = id
+          s.attachment_widget_type = kind
+        }
+      }
+      "fieldList" => {
+        if s.details_widget_id.is_empty() && (ids.details.trim().is_empty() || id == ids.details.trim()) {
+          s.details_widget_id = id
+          approval_read_children(s,col_arr(col_get(widget,"children")))
+        }
+      }
+      _ => ()
+    }
+  }
+  if !approval_complete(s) { return Err(wb_core::InvalidInput("approval form definition missing required reimbursement widgets")) }
+  Ok(s)
+}
+
+fn approval_option(s : ApprovalFormSchema, id : String, label : String) -> String {
+  if s.widget_options.get(id) is Some(opts) { return opts.get(label).unwrap_or("") }
+  ""
+}
+
+fn approval_supports(s : ApprovalFormSchema, category : String, content : String, methods : Array[String], labels : Array[String]) -> Bool {
+  if !approval_complete(s) || approval_option(s,s.expense_type_widget_id,category).is_empty() ||
+    approval_option(s,s.expense_content_widget_id,content).is_empty() { return false }
+  for m in methods { if approval_option(s,s.detail_payment_widget_id,m).is_empty() { return false } }
+  if !s.detail_has_invoice_widget_id.is_empty() {
+    for l in labels { if approval_option(s,s.detail_has_invoice_widget_id,l).is_empty() { return false } }
+  }
+  true
+}
+
+fn approval_command(w : World, ctx : TaskContext, args : Array[String], timeout : Int, limit : Int) -> Result[String,wb_core::CoreError] {
+  let bin = resolve_executable_bin(w,ctx.config.channels.integrations.lark_cli_bin,ctx.assistant_home)
+  let out = wb_core::run_command(w,wb_core::ProcRequest::{..wb_core::proc_request(bin,args),timeout_ms:timeout,max_output_bytes:limit})?
+  if out.timed_out || out.exit_code != 0 || out.output_truncated {
+    return Err(wb_core::Proc("approval "+args[2]+" failed (exit="+out.exit_code.to_string()+", timeout="+out.timed_out.to_string()+
+      ", truncated="+out.output_truncated.to_string()+"): "+wb_core::redact(wb_core::proc_stderr_str(out)).text))
+  }
+  Ok(wb_core::proc_stdout_str(out))
+}
+
+fn approval_json(w : World, ctx : TaskContext, args : Array[String], timeout : Int, limit : Int) -> Result[json::JsonValue,wb_core::CoreError] {
+  let value = col_json(approval_command(w,ctx,args,timeout,limit)?)
+  approval_check(value,"approval "+args[2])?
+  Ok(value)
+}
+
+fn approval_definition(ctx : TaskContext) -> Result[String,wb_core::CoreError] {
+  let code = ctx.config.channels.invoice.approval_code.trim()
+  if code.is_empty() { return Err(wb_core::ConfigInvalid("invoice.approval_code is empty")) }
+  Ok(code)
+}
+
+/// Direct OpenAPI Approval v4 calls use Bot `tenant_access_token` per official Feishu docs (A-F1):
+/// `approvals/:code`, `POST instances`, `GET instances`, `GET instances/:code`.
+/// Write requests (`POST`) are blocked in dry_run mode.
+fn approval_direct_bot_json(
+  w : World,
+  ctx : TaskContext,
+  method : String,
+  path : String,
+  query : Array[(String, String)],
+  body_json : String,
+  timeout_ms : Int,
+) -> Result[json::JsonValue, wb_core::CoreError] {
+  let fcfg = ctx.config.channels.feishu
+  if inv_dry(ctx) && method != "GET" {
+    return Err(wb_core::InvalidInput("feishu direct approval write blocked in dry_run mode"))
+  }
+  let resp = match wb_core::feishu_bot_json_request_ex(
+    w, wb_core::feishu_endpoints_default(), wb_core::feishu_cred_store_keychain(),
+    fcfg.bot_app_id, method, path, query, body_json, timeout_ms, method == "GET",
+  ) {
+    Ok(r) => r
+    Err(e) => return Err(wb_core::Proc("feishu direct approval " + path + " error: " + wb_core::redact(e.message).text))
+  }
+  match wb_core::feishu_parse_openapi_envelope(resp) {
+    Ok(v) => Ok(v)
+    Err((_, code, msg)) => Err(wb_core::Proc("feishu direct approval " + path + " failed (code=" + code.to_string() + "): " + msg))
+  }
+}
+
+/// Ensures `user_open_id` is configured and verifies local OAuth record binding (R2-F1).
+/// Rejects unreadable/corrupt OAuth records and app_id/open_id mismatches while permitting absent record.
+fn approval_verify_direct_user_binding(w : World, ctx : TaskContext) -> Result[String, wb_core::CoreError] {
+  let fcfg = ctx.config.channels.feishu
+  let uid = fcfg.user_open_id.trim()
+  if uid.is_empty() {
+    return Err(wb_core::ConfigInvalid("channels.feishu.user_open_id is empty for direct approval submit"))
+  }
+  wb_core::feishu_verify_local_user_binding_ex(
+    w, wb_core::feishu_cred_store_keychain(), ctx.assistant_home, fcfg.bot_app_id, uid,
+  )?
+  Ok(uid)
+}
+
+pub fn resolve_approval_option_map(w : World, ctx : TaskContext, store : wb_core::Store, expense_type : String, expense_content : String,
+  payment_methods : Array[String], has_invoice_labels : Array[String]) -> Result[ApprovalFormSchema,wb_core::CoreError] {
+  let code = approval_definition(ctx)?
+  let key = "approval_form_schema:"+code
+  if wb_core::get_kv(store,key)? is Some(raw) {
+    let cached = approval_schema_from_json(col_json(raw))
+    if wb_core::parse_rfc3339_epoch_secs(cached.fetched_at) is Some(ts) {
+      if ts <= ctx.now_epoch_secs && ctx.now_epoch_secs-ts < 86400L &&
+        approval_supports(cached,expense_type,expense_content,payment_methods,has_invoice_labels) { return Ok(cached) }
+    }
+  }
+  let resp = if wb_core::feishu_is_direct_api(ctx.config.channels.feishu) {
+    approval_direct_bot_json(w, ctx, "GET", "/open-apis/approval/v4/approvals/" + wb_core::feishu_url_encode(code), [], "", 30000)?
+  } else {
+    approval_json(w,ctx,["approval","approvals","get","--approval-code",code,"--as","user","--json"],30000,2097152)?
+  }
+  let s = parse_approval_form_schema(resp,ctx.config,ctx.now_rfc3339)?
+  wb_core::set_kv(store,key,approval_schema_json(s))?
+  if !approval_supports(s,expense_type,expense_content,payment_methods,has_invoice_labels) {
+    return Err(wb_core::InvalidInput("approval form schema missing radio option ID"))
+  }
+  Ok(s)
+}
+
+pub fn upload_approval_attachment_bytes(w : World, ctx : TaskContext, name : String, bytes : Bytes) -> Result[String, wb_core::CoreError] {
+  if name.trim().is_empty() { return Err(wb_core::InvalidInput("approval attachment missing filename")) }
+  wb_core::feishu_direct_upload_approval_file_ex(
+    w, wb_core::feishu_endpoints_default(), wb_core::feishu_cred_store_keychain(),
+    ctx.config.channels.feishu.bot_app_id, name, bytes,
+  )
+}
+
+pub fn upload_approval_attachment(w : World, ctx : TaskContext, path : String) -> Result[String,wb_core::CoreError] {
+  let size = match approval_size(w,path) { Some(n) => n, None => return Err(wb_core::NotFound("approval attachment missing")) }
+  if size > MAX_ATTACHMENT_BYTES.to_int64() { return Err(wb_core::InvalidInput("approval attachment exceeds 30 MiB cap")) }
+  let parts = path.split("/")
+  let name = parts[parts.length()-1]
+  if name.trim().is_empty() { return Err(wb_core::InvalidInput("approval attachment missing filename")) }
+  if wb_core::feishu_is_direct_api(ctx.config.channels.feishu) {
+    // F10: FD-safe O_NOFOLLOW regular-file read + Bot multipart upload to www.feishu.cn/approval/openapi/v2/file/upload.
+    let bytes = wb_core::read_regular_file_nofollow(path, MAX_ATTACHMENT_BYTES.to_int64())?
+    return upload_approval_attachment_bytes(w, ctx, name, bytes)
+  }
+  let data = json::stringify(json::JObj([approval_field("name",name),approval_field("type","attachment")]))
+  let resp = approval_json(w,ctx,["api","POST","/approval/openapi/v2/file/upload","--as","bot","--file","content="+path,
+    "--data",data,"--json"],60000,1048576)?
+  let obj = col_get(resp,"data")
+  let code = col_first([col_str(obj,"code"),col_str(obj,"file_code"),col_str(resp,"code")])
+  if code.is_empty() { return Err(wb_core::Proc("approval file upload response missing data.code")) }
+  Ok(code)
+}

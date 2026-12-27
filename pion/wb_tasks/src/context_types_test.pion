@@ -1,0 +1,206 @@
+///| Tests for context_types.pion: serde-equivalent lenient decoding of LLM triage / digest output.
+
+import "json"
+
+fn tt_q(s : String) -> String {
+  s.replace("'", "\"")
+}
+
+fn tt_batch(text : String) -> TriageBatchOutput {
+  match triage_batch_output_from_str(tt_q(text)) {
+    Ok(o) => o
+    Err(e) => panic("parse failed: " + e)
+  }
+}
+
+fn tt_batch_err(text : String) -> Bool {
+  triage_batch_output_from_str(tt_q(text)).is_err()
+}
+
+test "ctx_types_triaged_item_defaults_null_and_action_needed" {
+  let o = tt_batch("{'items':[{}, {'priority':null,'kind':null,'title':'T'}, {'priority':'P0','kind':'risk','action_needed':true}," +
+    "{'action_needed':' Yes '},{'action_needed':false},{'action_needed':null},{'action_needed':0},{'action_needed':1.5},{'action_needed':[1]},{'action_needed':{'a':1}}]}")
+  assert(o.items.length() == 10, "10 items")
+  // missing => serde field defaults
+  assert(o.items[0].priority == "P2" && o.items[0].kind == "action" && o.items[0].title == "", "missing => defaults P2/action")
+  // explicit null => empty string (de_opt_string), NOT the default fn
+  assert(o.items[1].priority == "" && o.items[1].kind == "" && o.items[1].title == "T", "null => empty")
+  assert(o.items[2].priority == "P0" && o.items[2].kind == "risk" && o.items[2].action_needed == "true", "bool true => 'true'")
+  assert(o.items[3].action_needed == "Yes", "string trimmed")
+  assert(o.items[4].action_needed == "" && o.items[5].action_needed == "", "false / null => empty")
+  assert(o.items[6].action_needed == "0", "number to_string")
+  assert(o.items[7].action_needed == "1.5", "float to_string")
+  assert(o.items[8].action_needed == "" && o.items[9].action_needed == "", "array/object => empty")
+  // requires_action
+  assert(o.items[2].requires_action(), "true requires action")
+  assert(o.items[3].requires_action(), "Yes requires action")
+  assert(!o.items[4].requires_action() && !o.items[5].requires_action(), "empty does not")
+  assert(!o.items[6].requires_action(), "'0' does not")
+  assert(o.items[7].requires_action(), "1.5 does")
+  for neg in ["false", "No", "NONE", "0", "N/A", "  n/a "] {
+    let it = TriagedItem::{ ..triaged_item_default(), action_needed: neg }
+    assert(!it.requires_action(), "must not require action: " + neg)
+  }
+  let it2 = TriagedItem::{ ..triaged_item_default(), action_needed: "reply to customer" }
+  assert(it2.requires_action(), "free text requires action")
+}
+
+test "ctx_types_type_errors_fail_like_serde" {
+  assert(tt_batch_err("{'items':[{'priority':5}]}"), "non-string priority is an error")
+  assert(tt_batch_err("{'items':null}"), "null Vec is an error for items")
+  assert(tt_batch_err("{'items':{}}"), "object where array expected")
+  assert(tt_batch_err("{'items':[1]}"), "non-object element")
+  assert(tt_batch_err("{'group':3}"), "group number")
+  assert(tt_batch_err("{'risks':[1]}"), "risks must be strings")
+  assert(tt_batch_err("{'risks':null}"), "risks null (plain Vec)")
+  assert(tt_batch_err("{'need_backfill':null}"), "need_backfill null")
+  assert(tt_batch_err("{'recurring_issues':[],'issues':[]}"), "field + alias => duplicate field")
+  assert(tt_batch_err("[]"), "root must be object")
+  assert(tt_batch_err("not json"), "garbage")
+  assert(!tt_batch_err("{}"), "empty object ok")
+  assert(!tt_batch_err("{'unknown':1,'items':[]}"), "unknown fields ignored")
+}
+
+test "ctx_types_flexible_ids_and_updates" {
+  let o = tt_batch("{'item_updates':[{'id':7,'status':'done','summary':'S'},{'id':'[#12]'},{'id':' #3 '},{'id':'abc'},{'id':2.0},{'id':true},{},{'id':'+5'},{'id':'-9'},{'id':'99999999999999999999'},{'id':'[[8]]'}]," +
+    "'promise_updates':[{'id':'4','note_update':'N'},{'resolution_note':'R'},{'note':'X'}]}")
+  let u = o.item_updates
+  assert(u.length() == 11, "11 updates")
+  assert(u[0].id == 7L && u[0].status == "done" && u[0].summary_update == "S", "alias summary => summary_update")
+  assert(u[1].id == 12L, "[#12] => 12")
+  assert(u[2].id == 3L, " #3 => 3")
+  assert(u[3].id == 0L, "garbage => 0")
+  assert(u[4].id == 0L, "float => 0 (as_i64 None)")
+  assert(u[5].id == 0L && u[6].id == 0L, "bool / missing => 0")
+  assert(u[7].id == 5L && u[8].id == -9L, "signed")
+  assert(u[9].id == 0L, "i64 overflow => 0")
+  assert(u[10].id == 8L, "multiple brackets stripped")
+  let p = o.promise_updates
+  assert(p.length() == 3, "3 promise updates")
+  assert(p[0].id == 4L && p[0].note == "N", "alias note_update")
+  assert(p[1].note == "R", "alias resolution_note")
+  assert(p[2].note == "X", "note")
+  let n = tt_batch("{'item_updates':null,'promise_updates':null}")
+  assert(n.item_updates.length() == 0 && n.promise_updates.length() == 0, "null => empty for *_updates")
+  assert(tt_batch_err("{'item_updates':{}}"), "object where array expected")
+  assert(tt_batch_err("{'item_updates':['x']}"), "non-object element")
+  // both alias and field => duplicate
+  assert(tt_batch_err("{'item_updates':[{'summary_update':'a','summary':'b'}]}"), "alias duplicate")
+}
+
+test "ctx_types_promises_flexible" {
+  let o = tt_batch("{'promises':['  ship by Fri  ','',  '   ', {'text':'obj'}, {'direction':'inbound','status':'doing','text':'x'}," +
+    "{'direction':'  ','status':'','text':'blank'}, {'text':5}, 7, null, [1], {'direction':null,'text':'nul'}]}")
+  let p = o.promises
+  assert(p.length() == 5, "5 promises: " + p.length().to_string())
+  assert(p[0].text == "ship by Fri" && p[0].direction == "i_owe" && p[0].status == "todo", "string promise")
+  assert(p[1].text == "obj" && p[1].direction == "i_owe" && p[1].status == "todo", "serde defaults for missing")
+  assert(p[2].direction == "inbound" && p[2].status == "doing", "explicit kept")
+  assert(p[3].text == "blank" && p[3].direction == "i_owe" && p[3].status == "todo", "blank => default")
+  assert(p[4].text == "nul" && p[4].direction == "i_owe", "null direction => '' => default")
+  let q = tt_batch("{'promises':{'text':'x'}}")
+  assert(q.promises.length() == 0, "non-array => empty")
+  let r = tt_batch("{'promises':null}")
+  assert(r.promises.length() == 0, "null => empty")
+}
+
+test "ctx_types_digest_entry_untagged_and_group_fields" {
+  let o = tt_batch("{'group':'G1','urgent_p0':['plain',{'title':'T','detail':'D','source_ref':'R'},{'title':'only'},{}]," +
+    "'pending_p1':[{'x':1}],'risks':['a','b'],'issues':[{'bucket':'B','symptom':'S'}],'need_backfill':[{'chat_id':'c','keyword':'k'}]}")
+  assert(o.group == "G1", "group")
+  assert(o.urgent_p0.length() == 4, "4 entries")
+  assert(o.urgent_p0[0].title == "plain" && o.urgent_p0[0].detail == "" && o.urgent_p0[0].source_ref == "", "string entry")
+  assert(o.urgent_p0[1].title == "T" && o.urgent_p0[1].detail == "D" && o.urgent_p0[1].source_ref == "R", "object entry")
+  assert(o.urgent_p0[2].title == "only" && o.urgent_p0[2].detail == "", "partial object")
+  assert(o.urgent_p0[3].title == "", "empty object")
+  assert(o.pending_p1.length() == 1 && o.pending_p1[0].title == "", "unknown keys ignored")
+  assert(o.risks.length() == 2, "risks")
+  assert(o.recurring_issues.length() == 1 && o.recurring_issues[0].bucket == "B" && o.recurring_issues[0].symptom == "S", "alias issues")
+  assert(o.need_backfill.length() == 1 && o.need_backfill[0].chat_id == "c" && o.need_backfill[0].keyword == "k" && o.need_backfill[0].reason == "", "need_backfill")
+  assert(tt_batch_err("{'urgent_p0':[7]}"), "number entry fails untagged enum")
+  assert(tt_batch_err("{'urgent_p0':[{'title':null}]}"), "null title fails untagged enum")
+  assert(tt_batch_err("{'urgent_p0':[[1]]}"), "array entry fails")
+  assert(tt_batch_err("{'urgent_p0':['a',null]}"), "null entry fails")
+}
+
+test "ctx_types_digest_group_summary_and_final_output" {
+  match digest_group_summary_from_str("{\"urgent_p0\":[]}") {
+    Ok(_) => panic("group is required")
+    Err(e) => assert(e == "missing field `group`", "error text: " + e)
+  }
+  match digest_group_summary_from_str("{\"group\":null}") {
+    Ok(_) => panic("null group invalid")
+    Err(_) => ()
+  }
+  match digest_group_summary_from_str("{\"group\":\"G2\",\"urgent_p0\":[\"u\"],\"pending_p1\":[{\"title\":\"p\"}],\"promises\":[\"x\"],\"risks\":[\"r\"]}") {
+    Ok(g) => {
+      assert(g.group == "G2" && g.urgent_p0[0].title == "u" && g.pending_p1[0].title == "p", "group summary entries")
+      assert(g.promises.length() == 1 && g.risks[0] == "r", "group summary strings")
+    }
+    Err(e) => panic(e)
+  }
+  match digest_final_output_from_str("{\"headline\":\"H\",\"p0_actions\":[\"a\"],\"calendar_agenda\":[\"c\"],\"health_notes\":[]}") {
+    Ok(f) => {
+      assert(f.headline == "H" && f.p0_actions[0].title == "a" && f.calendar_agenda[0] == "c", "final output")
+      assert(f.p1_followup.length() == 0 && f.rd_product.length() == 0 && f.supply_chain.length() == 0, "defaults")
+      assert(f.clients_sales.length() == 0 && f.management_ops.length() == 0 && f.calendar_conflicts.length() == 0, "defaults 2")
+    }
+    Err(e) => panic(e)
+  }
+  match digest_final_output_from_str("{}") {
+    Ok(f) => assert(f.headline == "", "all defaults")
+    Err(e) => panic(e)
+  }
+  match digest_final_output_from_str("{\"headline\":null}") {
+    Ok(_) => panic("plain String field rejects null")
+    Err(_) => ()
+  }
+}
+
+test "ctx_types_serialize_roundtrip_declaration_order" {
+  let o = tt_batch("{'group':'G','items':[{'priority':'P1','title':'T','action_needed':'do'}],'item_updates':[{'id':5,'status':'done'}]," +
+    "'promises':['p'],'promise_updates':[{'id':6,'note':'n'}],'recurring_issues':[{'bucket':'B'}],'need_backfill':[{'chat_id':'c'}]," +
+    "'urgent_p0':['u'],'pending_p1':[{'title':'t','detail':'d','source_ref':'r'}],'risks':['x']}")
+  let text = json::stringify(triage_batch_output_to_json(o))
+  let expected_prefix = "{\"group\":\"G\",\"items\":[{\"priority\":\"P1\",\"kind\":\"action\",\"relation\":\"\",\"entity\":\"\",\"title\":\"T\",\"summary\":\"\",\"action_needed\":\"do\",\"owner\":\"\",\"due\":\"\",\"source_ref\":\"\",\"channel\":\"\",\"chat_id\":\"\"}],"
+  assert(text.starts_with(expected_prefix), "item field order: " + text)
+  assert(text.contains("\"item_updates\":[{\"id\":5,\"status\":\"done\",\"summary_update\":\"\",\"action_needed\":\"\",\"owner\":\"\",\"due\":\"\"}]"), "item_updates: " + text)
+  assert(text.contains("\"promises\":[{\"direction\":\"i_owe\",\"status\":\"todo\",\"text\":\"p\",\"counterpart\":\"\",\"owner\":\"\",\"due\":\"\",\"source_ref\":\"\"}]"), "promises: " + text)
+  assert(text.contains("\"promise_updates\":[{\"id\":6,\"status\":\"\",\"note\":\"n\",\"due\":\"\"}]"), "promise_updates")
+  assert(text.contains("\"recurring_issues\":[{\"bucket\":\"B\",\"model_or_vendor\":\"\",\"symptom\":\"\",\"root_cause_or_fix\":\"\",\"source_ref\":\"\"}]"), "recurring_issues key (not alias)")
+  assert(text.contains("\"need_backfill\":[{\"chat_id\":\"c\",\"keyword\":\"\",\"reason\":\"\"}]"), "need_backfill")
+  assert(text.contains("\"urgent_p0\":[{\"title\":\"u\",\"detail\":\"\",\"source_ref\":\"\"}]"), "digest entry serialised as object")
+  assert(text.ends_with("\"risks\":[\"x\"]}"), "risks last")
+  // round trip
+  match triage_batch_output_from_str(text) {
+    Ok(back) => {
+      assert(back.group == "G" && back.items[0].title == "T" && back.item_updates[0].id == 5L, "roundtrip")
+      assert(json::stringify(triage_batch_output_to_json(back)) == text, "stable re-serialisation")
+    }
+    Err(e) => panic(e)
+  }
+  let g = DigestGroupSummary::{ ..digest_group_summary_default(), group: "Z", promises: ["a"] }
+  assert(
+    json::stringify(digest_group_summary_to_json(g)) == "{\"group\":\"Z\",\"urgent_p0\":[],\"pending_p1\":[],\"promises\":[\"a\"],\"risks\":[]}",
+    "group summary serialisation",
+  )
+  let f = digest_final_output_default()
+  assert(
+    json::stringify(digest_final_output_to_json(f)) ==
+    "{\"headline\":\"\",\"p0_actions\":[],\"p1_followup\":[],\"rd_product\":[],\"supply_chain\":[],\"clients_sales\":[],\"management_ops\":[],\"calendar_agenda\":[],\"calendar_conflicts\":[],\"health_notes\":[]}",
+    "final output serialisation",
+  )
+}
+
+test "ctx_types_parse_i64_matches_rust_parse" {
+  assert(ctx_parse_i64("0") == Some(0L), "0")
+  assert(ctx_parse_i64("007") == Some(7L), "leading zeros")
+  assert(ctx_parse_i64("-0") == Some(0L), "-0")
+  assert(ctx_parse_i64("+12") == Some(12L), "plus")
+  assert(ctx_parse_i64("9223372036854775807") == Some(9223372036854775807L), "i64 max")
+  assert(ctx_parse_i64("-9223372036854775808") == Some(-9223372036854775807L - 1L), "i64 min")
+  assert(ctx_parse_i64("9223372036854775808").is_none(), "max + 1 overflows")
+  assert(ctx_parse_i64("-9223372036854775809").is_none(), "min - 1 overflows")
+  assert(ctx_parse_i64("").is_none() && ctx_parse_i64("-").is_none() && ctx_parse_i64("+").is_none(), "empty / sign only")
+  assert(ctx_parse_i64("1 2").is_none() && ctx_parse_i64(" 1").is_none() && ctx_parse_i64("1.0").is_none() && ctx_parse_i64("0x1").is_none(), "non-digits")
+}

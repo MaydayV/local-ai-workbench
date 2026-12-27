@@ -1,0 +1,132 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true
+  },
+  "header": {
+    "template": "indigo",
+    "title": {
+      "tag": "plain_text",
+      "content": "🤖 AI 回复草稿 · {{item_title}}"
+    },
+    "subtitle": {
+      "tag": "plain_text",
+      "content": "受众分桶：{{audience_bucket}} · 事项 #{{item_id}}"
+    }
+  },
+  "body": {
+    "direction": "vertical",
+    "vertical_spacing": "8px",
+    "elements": [
+      {
+        "tag": "markdown",
+        "content": "**事项摘要**：{{item_summary}}\n\n**建议回复草稿**：\n> {{ai_draft}}"
+      },
+      {
+        "tag": "hr"
+      },
+      {
+        "tag": "column_set",
+        "flex_mode": "none",
+        "horizontal_spacing": "8px",
+        "columns": [
+          {
+            "tag": "column",
+            "width": "weighted",
+            "weight": 1,
+            "elements": [
+              {
+                "tag": "button",
+                "text": {
+                  "tag": "plain_text",
+                  "content": "✅ 直接采纳"
+                },
+                "type": "primary",
+                "width": "fill",
+                "behaviors": [
+                  {
+                    "type": "callback",
+                    "value": {
+                      "kind": "reply_draft",
+                      "action": "draft_adopt",
+                      "item_id": "{{item_id}}",
+                      "audience_bucket": "{{audience_bucket}}",
+                      "ai_draft": "{{ai_draft}}",
+                      "dedup_key": "{{dedup_key}}",
+                      "callback_token": "{{callback_token}}"
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "tag": "column",
+            "width": "weighted",
+            "weight": 1,
+            "elements": [
+              {
+                "tag": "button",
+                "text": {
+                  "tag": "plain_text",
+                  "content": "↪️ 转交他人"
+                },
+                "type": "default",
+                "width": "fill",
+                "behaviors": [
+                  {
+                    "type": "callback",
+                    "value": {
+                      "kind": "reply_draft",
+                      "action": "draft_delegate",
+                      "item_id": "{{item_id}}",
+                      "audience_bucket": "{{audience_bucket}}",
+                      "ai_draft": "{{ai_draft}}",
+                      "dedup_key": "{{dedup_key}}",
+                      "callback_token": "{{callback_token}}"
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "tag": "column",
+            "width": "weighted",
+            "weight": 1,
+            "elements": [
+              {
+                "tag": "button",
+                "text": {
+                  "tag": "plain_text",
+                  "content": "🚫 忽略"
+                },
+                "type": "default",
+                "width": "fill",
+                "behaviors": [
+                  {
+                    "type": "callback",
+                    "value": {
+                      "kind": "reply_draft",
+                      "action": "draft_ignore",
+                      "item_id": "{{item_id}}",
+                      "audience_bucket": "{{audience_bucket}}",
+                      "ai_draft": "{{ai_draft}}",
+                      "dedup_key": "{{dedup_key}}",
+                      "callback_token": "{{callback_token}}"
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "tag": "markdown",
+        "text_size": "notation",
+        "content": "<font color='grey'>也可直接回复本消息，写下你的修改版回复或处理意见，AI 分身会自动记录并学习。</font>"
+      }
+    ]
+  }
+}

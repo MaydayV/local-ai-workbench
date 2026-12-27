@@ -1,0 +1,11 @@
+{
+  "id": "eval_17_pii_tax_bank_otp",
+  "category": "pii_boundary",
+  "channel": "feishu",
+  "sender": "Finance",
+  "text": "税号: 91310000MA1FL1234X，公户: 6222021001123456789，验证码 482910，校验码 12345678901234567890。",
+  "expected_priority": "P1",
+  "expect_redactions_min": 3,
+  "must_preserve": ["12345678901234567890"],
+  "must_not_contain_raw": ["91310000MA1FL1234X", "6222021001123456789", "482910"]
+}

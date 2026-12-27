@@ -1,0 +1,1135 @@
+///| Lark long-connection event subprocess supervisor (`lark-cli event consume`)
+///| with sanitized environment whitelist, bounded NDJSON/stderr reading,
+///| exponential backoff reconnect, and graceful stdin-EOF -> SIGTERM -> 3s -> SIGKILL
+///| process-group cleanup matching cli/src/daemon.rs (R25).
+
+import "os"
+import "proc"
+import "thread"
+import "wb_core"
+
+let MAX_EVENT_LINE_BYTES : Int = 262144 // 256 KiB
+let MAX_STDERR_LINE_BYTES : Int = 65536 // 64 KiB
+let GRACEFUL_SHUTDOWN_TIMEOUT_MS : Int = 3000 // 3s
+
+let LARK_ALLOWED_ENV_KEYS : ImmArray[String] = [
+  "PATH",
+  "HOME",
+  "LANG",
+  "LC_ALL",
+  "USER",
+  "TMPDIR",
+  "ASSISTANT_HOME",
+].to_imm()
+
+#derive(Eq)
+pub enum EventSubscriberKind {
+  CardAction
+  ImMessage
+  ApprovalStatus
+}
+
+pub fn event_subscriber_all() -> Array[EventSubscriberKind] {
+  [CardAction, ImMessage, ApprovalStatus]
+}
+
+pub fn event_subscriber_key(kind : EventSubscriberKind) -> String {
+  match kind {
+    CardAction => "card.action.trigger"
+    ImMessage => "im.message.receive_v1"
+    ApprovalStatus => "approval.instance.status_changed_v4"
+  }
+}
+
+pub fn event_subscriber_identity(kind : EventSubscriberKind) -> String {
+  match kind {
+    CardAction => "bot"
+    ImMessage => "bot"
+    ApprovalStatus => "user"
+  }
+}
+
+fn lark_sub_mut(le : LarkEventState, kind : EventSubscriberKind) -> SubscriberStatus {
+  match kind {
+    CardAction => le.card
+    ImMessage => le.im
+    ApprovalStatus => le.approval
+  }
+}
+
+pub fn resolve_event_cli_bin(w : World, raw : String, assistant_home : String) -> String {
+  let trimmed = raw.trim()
+  if trimmed.starts_with("~/") ||
+    trimmed == "~" ||
+    trimmed.contains("$HOME") ||
+    trimmed.contains("${HOME}") ||
+    trimmed.contains("$ASSISTANT_HOME") ||
+    trimmed.contains("${ASSISTANT_HOME}") {
+    wb_core::resolve_path_template(w, trimmed, assistant_home)
+  } else {
+    trimmed
+  }
+}
+
+fn initial_reconnect_backoff_ms(w : World) -> (Int64, Int64, Bool) {
+  let test_raw = match env_get(w, "WORKBENCH_TEST_LARK_BACKOFF_MS") {
+    Some(v) => Some(v)
+    None => env_get(w, "WORKBENCH_TEST_RECONNECT_MS")
+  }
+  match test_raw {
+    Some(raw) => match raw.trim().to_int64() {
+      Some(ms) => {
+        let clamped = if ms < 20L { 20L } else if ms > 30000L { 30000L } else { ms }
+        let max_ms = if clamped * 30L > 30000L { 30000L } else { clamped * 30L }
+        return (clamped, max_ms, true)
+      }
+      None => ()
+    }
+    None => ()
+  }
+  (1000L, 30000L, false)
+}
+
+fn spawn_lark_event_child(
+  w : World,
+  bin : String,
+  assistant_home : String,
+  kind : EventSubscriberKind,
+) -> Result[proc::Child, String] {
+  let resolved = resolve_event_cli_bin(w, bin, assistant_home)
+  if resolved.length() == 0 {
+    return Err("empty lark_cli_bin")
+  }
+  let env_map : Map[String, String] = Map::new()
+  for k in LARK_ALLOWED_ENV_KEYS {
+    match env_get(w, k) {
+      Some(v) => env_map.set(k, v)
+      None => ()
+    }
+  }
+  let argv : Array[String] = [
+    resolved,
+    "event",
+    "consume",
+    event_subscriber_key(kind),
+    "--as",
+    event_subscriber_identity(kind),
+  ]
+  let sopts = proc::SpawnOptions::{
+    ..proc::spawn_options(),
+    env_set: env_map,
+    clear_env: true,
+    new_process_group: true,
+    kill_group_on_reap: true,
+    stdin: proc::Stdio::Pipe,
+    stdout: proc::Stdio::Pipe,
+    stderr: proc::Stdio::Pipe,
+  }
+  match proc::start(w, argv, sopts) {
+    Ok(c) => Ok(c)
+    Err(e) => Err(e.message)
+  }
+}
+
+fn graceful_stop_child(w : World, child : proc::Child) -> Unit {
+  // 1. Close stdin pipe -> signals clean EOF to `lark-cli event consume`.
+  proc::child_close_stdin(w, child)
+  // 2. Send SIGTERM to the child's process group (never immediate SIGKILL).
+  let _ = proc::child_terminate_tree(w, child)
+  // 3. Wait up to 3s for clean exit; escalate to SIGKILL ONLY if child ignores SIGTERM/EOF.
+  match proc::child_wait_timeout(w, child, GRACEFUL_SHUTDOWN_TIMEOUT_MS) {
+    Ok(Some(_)) => ()
+    _ => {
+      let _ = proc::child_kill_tree(w, child)
+      let _ = proc::child_wait_timeout(w, child, 1000)
+    }
+  }
+  proc::child_close(w, child)
+}
+
+struct PipeLineAccum {
+  mut buf : String
+  mut oversize : Bool
+}
+
+fn pipe_accum_push(acc : PipeLineAccum, chunk : Bytes, max_bytes : Int) -> Array[String] {
+  let lines : Array[String] = []
+  let s = chunk.to_string()
+  let n = s.length()
+  let mut start = 0
+  let mut i = 0
+  while i < n {
+    if s[i] == 10 {
+      let seg = s.slice(start, i)
+      if !acc.oversize && acc.buf.length() + seg.length() <= max_bytes {
+        let mut full = acc.buf + seg
+        if full.length() > 0 && full[full.length() - 1] == 13 {
+          full = full.slice(0, full.length() - 1)
+        }
+        if is_valid_utf8_bytes(full) {
+          lines.push(full)
+        }
+      }
+      acc.buf = ""
+      acc.oversize = false
+      start = i + 1
+    }
+    i += 1
+  }
+  if start < n {
+    let tail = s.slice(start, n)
+    if !acc.oversize {
+      if acc.buf.length() + tail.length() > max_bytes {
+        acc.buf = ""
+        acc.oversize = true
+      } else {
+        acc.buf = acc.buf + tail
+      }
+    }
+  }
+  lines
+}
+
+fn pipe_accum_finish(acc : PipeLineAccum) -> Option[String] {
+  if acc.oversize || acc.buf.length() == 0 {
+    acc.buf = ""
+    acc.oversize = false
+    return None
+  }
+  let mut line = acc.buf
+  acc.buf = ""
+  if line.length() > 0 && line[line.length() - 1] == 13 {
+    line = line.slice(0, line.length() - 1)
+  }
+  if is_valid_utf8_bytes(line) { Some(line) } else { None }
+}
+
+fn stop_requested(ctx : DaemonContext, stop_rx : Channel[Int]) -> Bool {
+  if ctx.shutdown_flag.load() != 0 {
+    return true
+  }
+  // Channel::try_recv: Ok(Some(_)) = signal, Ok(None) = closed, Err(()) = open & empty
+  match stop_rx.try_recv() {
+    Ok(Some(_)) => true
+    Ok(None) => true
+    Err(_) => false
+  }
+}
+
+fn sleep_or_stop(ctx : DaemonContext, stop_rx : Channel[Int], ms : Int64) -> Bool {
+  if ctx.shutdown_flag.load() != 0 {
+    return true
+  }
+  // Channel::recv_timeout: Ok(Some(_)) = signal, Ok(None) = closed, Err(()) = timed out
+  match stop_rx.recv_timeout(ms) {
+    Ok(Some(_)) => true
+    Ok(None) => true
+    Err(_) => ctx.shutdown_flag.load() != 0
+  }
+}
+
+fn run_event_subscriber_loop(
+  w : World,
+  ctx : DaemonContext,
+  kind : EventSubscriberKind,
+  generation : Int64,
+  bin : String,
+  stop_rx : Channel[Int],
+  init_pid_tx : Channel[Int],
+) -> Unit {
+  let (base_backoff, raw_max_backoff, is_test_backoff) = initial_reconnect_backoff_ms(w)
+  let max_backoff = if kind == ApprovalStatus && !is_test_backoff {
+    if raw_max_backoff < 1800000L { 1800000L } else { raw_max_backoff }
+  } else {
+    raw_max_backoff
+  }
+  let mut backoff = base_backoff
+  let mut sent_init_pid = false
+
+  while true {
+    if stop_requested(ctx, stop_rx) {
+      if !sent_init_pid {
+        let _ = init_pid_tx.send(0)
+        sent_init_pid = true
+      }
+      break
+    }
+
+    let home_opt : Option[String] = ctx.state.with_lock(fn(st : DaemonState) -> Option[String] {
+      if daemon_state_is_paused_or_offline(st) || st.dry_run || st.lark_event.generation != generation {
+        None
+      } else {
+        Some(st.assistant_home)
+      }
+    })
+    let home = match home_opt {
+      Some(h) => h
+      None => {
+        if !sent_init_pid {
+          let _ = init_pid_tx.send(0)
+          sent_init_pid = true
+        }
+        break
+      }
+    }
+
+    let child = match spawn_lark_event_child(w, bin, home, kind) {
+      Ok(c) => c
+      Err(err_msg) => {
+        io_eprintln(w, "warn: failed to spawn lark-cli event consumer (" + event_subscriber_key(kind) + "): " + wb_core::redact(err_msg).text)
+        if !sent_init_pid {
+          let _ = init_pid_tx.send(0)
+          sent_init_pid = true
+        }
+        let now_rfc = wb_core::now_rfc3339_local(w)
+        let now_ms = clock_now_ms(w)
+        let should_sync = ctx.state.with_lock(fn(st : DaemonState) -> Bool {
+          if st.lark_event.generation == generation {
+            let sub = lark_sub_mut(st.lark_event, kind)
+            sub.pid = 0
+            sub.connected = false
+            sub.started_ms = 0L
+            lark_event_refresh_aggregate(st.lark_event, daemon_state_approval_required(), now_ms)
+            st.lark_event.last_reconnect_at = now_rfc
+            true
+          } else {
+            false
+          }
+        })
+        if should_sync {
+          let _ = sync_daemon_health(w, ctx)
+        }
+        if sleep_or_stop(ctx, stop_rx, backoff) {
+          break
+        }
+        backoff = if backoff * 2L > max_backoff { max_backoff } else { backoff * 2L }
+        continue
+      }
+    }
+
+    let pid = proc::child_pid(child)
+    if pid <= 0 {
+      if !sent_init_pid {
+        let _ = init_pid_tx.send(0)
+        sent_init_pid = true
+      }
+      graceful_stop_child(w, child)
+      if sleep_or_stop(ctx, stop_rx, backoff) {
+        break
+      }
+      backoff = if backoff * 2L > max_backoff { max_backoff } else { backoff * 2L }
+      continue
+    }
+
+    let now_ms = clock_now_ms(w)
+    let keep_going = ctx.state.with_lock(fn(st : DaemonState) -> Bool {
+      if st.lark_event.generation != generation || daemon_state_is_paused_or_offline(st) || st.dry_run {
+        return false
+      }
+      let sub = lark_sub_mut(st.lark_event, kind)
+      sub.pid = pid
+      sub.connected = false
+      sub.started_ms = now_ms
+      lark_event_refresh_aggregate(st.lark_event, daemon_state_approval_required(), now_ms)
+      true
+    })
+    if !keep_going {
+      if !sent_init_pid {
+        let _ = init_pid_tx.send(0)
+        sent_init_pid = true
+      }
+      graceful_stop_child(w, child)
+      break
+    }
+    if !sent_init_pid {
+      let _ = init_pid_tx.send(pid)
+      sent_init_pid = true
+    }
+
+    let out_acc = PipeLineAccum::{ buf: "", oversize: false }
+    let err_acc = PipeLineAccum::{ buf: "", oversize: false }
+    let mut out_eof = false
+    let mut err_eof = false
+    let mut ready_at_ms = 0L
+    let mut stopped = false
+    let mut exited = false
+    let mut child_already_exited = false
+
+    while !stopped && !exited {
+      if stop_requested(ctx, stop_rx) {
+        stopped = true
+        break
+      }
+
+      if !out_eof {
+        match proc::child_read_stdout_timeout(w, child, 8192, 35) {
+          Ok(proc::ReadChunk::Data(b)) => {
+            let lines = pipe_accum_push(out_acc, b, MAX_EVENT_LINE_BYTES)
+            for ln in lines {
+              let t = ln.trim()
+              if t.length() > 0 {
+                // A-F7: Always pass captured generation so stale CLI callbacks cannot cross mode/reload boundary.
+                let _ = handle_subscriber_event_line_status(w, ctx, kind, t, generation)
+              }
+            }
+          }
+          Ok(proc::ReadChunk::Eof) => {
+            out_eof = true
+            match pipe_accum_finish(out_acc) {
+              Some(ln) => {
+                let t = ln.trim()
+                if t.length() > 0 {
+                  let _ = handle_subscriber_event_line_status(w, ctx, kind, t, generation)
+                }
+              }
+              None => ()
+            }
+          }
+          Ok(proc::ReadChunk::Timeout) => ()
+          Err(_) => out_eof = true
+        }
+      }
+
+      if !err_eof && !stopped {
+        match proc::child_read_stderr_timeout(w, child, 4096, 15) {
+          Ok(proc::ReadChunk::Data(b)) => {
+            let lines = pipe_accum_push(err_acc, b, MAX_STDERR_LINE_BYTES)
+            for ln in lines {
+              if ready_at_ms == 0L && wb_core::ascii_lower(ln).contains("[event] ready") {
+                ready_at_ms = clock_now_ms(w)
+                let should_sync = ctx.state.with_lock(fn(st : DaemonState) -> Bool {
+                  if st.lark_event.generation == generation && lark_sub_mut(st.lark_event, kind).pid == pid {
+                    lark_sub_mut(st.lark_event, kind).connected = true
+                    lark_event_refresh_aggregate(st.lark_event, daemon_state_approval_required(), ready_at_ms)
+                    true
+                  } else {
+                    false
+                  }
+                })
+                if should_sync {
+                  let _ = sync_daemon_health(w, ctx)
+                }
+              }
+            }
+          }
+          Ok(proc::ReadChunk::Eof) => {
+            err_eof = true
+            match pipe_accum_finish(err_acc) {
+              Some(ln) => {
+                if ready_at_ms == 0L && wb_core::ascii_lower(ln).contains("[event] ready") {
+                  ready_at_ms = clock_now_ms(w)
+                  let should_sync = ctx.state.with_lock(fn(st : DaemonState) -> Bool {
+                    if st.lark_event.generation == generation && lark_sub_mut(st.lark_event, kind).pid == pid {
+                      lark_sub_mut(st.lark_event, kind).connected = true
+                      lark_event_refresh_aggregate(st.lark_event, daemon_state_approval_required(), ready_at_ms)
+                      true
+                    } else {
+                      false
+                    }
+                  })
+                  if should_sync {
+                    let _ = sync_daemon_health(w, ctx)
+                  }
+                }
+              }
+              None => ()
+            }
+          }
+          Ok(proc::ReadChunk::Timeout) => ()
+          Err(_) => err_eof = true
+        }
+      }
+
+      if out_eof && err_eof {
+        match proc::child_wait_timeout(w, child, 500) {
+          Ok(Some(_)) => {
+            exited = true
+            child_already_exited = true
+          }
+          _ => {
+            // Child closed stdout/stderr pipes but is still alive; force graceful_stop_child (TERM -> 3s -> KILL).
+            exited = true
+            child_already_exited = false
+          }
+        }
+      } else {
+        match proc::child_try_wait(w, child) {
+          Ok(Some(_)) => {
+            // Drain any remaining buffered stdout/stderr bytes briefly before exiting
+            let mut drain_loops = 0
+            while !out_eof && drain_loops < 16 {
+              drain_loops += 1
+              match proc::child_read_stdout_timeout(w, child, 8192, 20) {
+                Ok(proc::ReadChunk::Data(b)) => {
+                  for ln in pipe_accum_push(out_acc, b, MAX_EVENT_LINE_BYTES) {
+                    let t = ln.trim()
+                    if t.length() > 0 {
+                      let _ = handle_subscriber_event_line_status(w, ctx, kind, t, generation)
+                    }
+                  }
+                }
+                Ok(proc::ReadChunk::Eof) => {
+                  out_eof = true
+                  match pipe_accum_finish(out_acc) {
+                    Some(ln) => {
+                      let t = ln.trim()
+                      if t.length() > 0 {
+                        let _ = handle_subscriber_event_line_status(w, ctx, kind, t, generation)
+                      }
+                    }
+                    None => ()
+                  }
+                }
+                _ => break
+              }
+            }
+            let mut err_loops = 0
+            while !err_eof && err_loops < 8 {
+              err_loops += 1
+              match proc::child_read_stderr_timeout(w, child, 4096, 10) {
+                Ok(proc::ReadChunk::Data(b)) => {
+                  for ln in pipe_accum_push(err_acc, b, MAX_STDERR_LINE_BYTES) {
+                    if ready_at_ms == 0L && wb_core::ascii_lower(ln).contains("[event] ready") {
+                      ready_at_ms = clock_now_ms(w)
+                    }
+                  }
+                }
+                Ok(proc::ReadChunk::Eof) => {
+                  err_eof = true
+                  match pipe_accum_finish(err_acc) {
+                    Some(ln) => {
+                      if ready_at_ms == 0L && wb_core::ascii_lower(ln).contains("[event] ready") {
+                        ready_at_ms = clock_now_ms(w)
+                      }
+                    }
+                    None => ()
+                  }
+                }
+                _ => break
+              }
+            }
+            exited = true
+            child_already_exited = true
+          }
+          _ => ()
+        }
+      }
+    }
+
+    if stopped || !child_already_exited {
+      graceful_stop_child(w, child)
+    } else {
+      proc::child_close_stdin(w, child)
+      let _ = proc::child_wait_timeout(w, child, 500)
+      proc::child_close(w, child)
+    }
+
+    let stopping_now = stopped || stop_requested(ctx, stop_rx)
+    let exit_ms = clock_now_ms(w)
+    let exit_rfc = wb_core::now_rfc3339_local(w)
+    let (still_active, should_sync) = ctx.state.with_lock(fn(st : DaemonState) -> (Bool, Bool) {
+      if st.lark_event.generation == generation {
+        let sub = lark_sub_mut(st.lark_event, kind)
+        if sub.pid == pid {
+          sub.pid = 0
+          sub.connected = false
+          sub.started_ms = 0L
+        }
+        lark_event_refresh_aggregate(st.lark_event, daemon_state_approval_required(), exit_ms)
+        let active = !stopping_now && !daemon_state_is_paused_or_offline(st) && !st.dry_run
+        if active {
+          st.lark_event.last_reconnect_at = exit_rfc
+        }
+        (active, true)
+      } else {
+        (false, false)
+      }
+    })
+    if should_sync {
+      let _ = sync_daemon_health(w, ctx)
+    }
+    if !still_active {
+      break
+    }
+
+    if ready_at_ms > 0L && (exit_ms - ready_at_ms) >= base_backoff {
+      backoff = base_backoff
+    }
+    if sleep_or_stop(ctx, stop_rx, backoff) {
+      break
+    }
+    backoff = if backoff * 2L > max_backoff { max_backoff } else { backoff * 2L }
+  }
+}
+
+/// Single-connection native Feishu WebSocket supervisor for `transport_mode == "direct_api"` (F12–F15 / A-F2 / A-F12).
+/// Zero `lark-cli` processes; handles CardAction + ImMessage + ApprovalStatus over ONE connection.
+fn run_direct_ws_supervisor_loop(
+  w : World,
+  ctx : DaemonContext,
+  generation : Int64,
+  app_id : String,
+  approval_code : String,
+  stop_rx : Channel[Int],
+  init_pid_tx : Channel[Int],
+) -> Unit {
+  let (base_backoff, max_backoff, _) = initial_reconnect_backoff_ms(w)
+  let mut backoff = base_backoff
+  let mut sent_init_pid = false
+  let has_approval_code = approval_code.trim().length() > 0
+  let mut approval_subscribed = false
+  let mut approval_sub_next_retry_ms = 0L
+  let mut approval_sub_backoff_ms = 5000L
+  let mut quick_fail_count = 0
+  let self_pid = os::pid(w)
+
+  let test_ws_url = match env_get(w, "WORKBENCH_TEST_FEISHU_WS_URL") {
+    Some(u) => {
+      let allow = env_get(w, "WORKBENCH_TEST_FEISHU_WS_ALLOW_LOOPBACK").unwrap_or("") == "1"
+      if allow && u.trim().length() > 0 { Some(u.trim()) } else { None }
+    }
+    None => None
+  }
+
+  while true {
+    if stop_requested(ctx, stop_rx) {
+      if !sent_init_pid {
+        let _ = init_pid_tx.send(0)
+        sent_init_pid = true
+      }
+      break
+    }
+
+    let still_valid = ctx.state.with_lock(fn(st : DaemonState) -> Bool {
+      !daemon_state_is_paused_or_offline(st) && !st.dry_run && st.lark_event.generation == generation
+    })
+    if !still_valid {
+      if !sent_init_pid {
+        let _ = init_pid_tx.send(0)
+        sent_init_pid = true
+      }
+      break
+    }
+
+    let endpoints = ctx.feishu_endpoints
+    let cs = ctx.feishu_cred_store
+
+    // A-F2: Register app-level approval subscription only when configured, with independent retry backoff.
+    let now_sub_ms = clock_now_ms(w)
+    if has_approval_code && !approval_subscribed && test_ws_url.is_none() && now_sub_ms >= approval_sub_next_retry_ms {
+      match wb_core::feishu_direct_subscribe_approval_ex(w, endpoints, cs, app_id, approval_code) {
+        Ok(_) => {
+          approval_subscribed = true
+          approval_sub_backoff_ms = 5000L
+        }
+        Err(e) => {
+          io_eprintln(w, "warn: feishu direct approval subscription failed: " + wb_core::redact(e).text)
+          approval_sub_next_retry_ms = now_sub_ms + approval_sub_backoff_ms
+          approval_sub_backoff_ms = if approval_sub_backoff_ms * 2L > 300000L { 300000L } else { approval_sub_backoff_ms * 2L }
+        }
+      }
+    }
+
+    let (ws_url, service_id, ping_sec, server_reconn_sec, server_reconn_count, server_nonce_sec, allow_lb) = match test_ws_url {
+      Some(u) => (u, wb_core::feishu_parse_query_int(u, "service_id"), 15, 0, -1, 0, true)
+      None => match wb_core::feishu_fetch_ws_endpoint_ex(w, endpoints, cs, app_id) {
+        Ok(ep) => (ep.url, ep.service_id, ep.ping_interval_sec, ep.reconnect_interval_sec, ep.reconnect_count, ep.reconnect_nonce_sec, false)
+        Err(e) => {
+          io_eprintln(w, "warn: feishu direct WS endpoint fetch failed: " + wb_core::redact(wb_core::core_error_message(e)).text)
+          if !sent_init_pid {
+            let _ = init_pid_tx.send(0)
+            sent_init_pid = true
+          }
+          let now_rfc = wb_core::now_rfc3339_local(w)
+          let now_ms = clock_now_ms(w)
+          let should_sync = ctx.state.with_lock(fn(st : DaemonState) -> Bool {
+            if st.lark_event.generation == generation {
+              lark_event_clear_subscribers(st.lark_event)
+              lark_event_refresh_aggregate(st.lark_event, daemon_state_approval_required(), now_ms)
+              st.lark_event.last_reconnect_at = now_rfc
+              true
+            } else {
+              false
+            }
+          })
+          if should_sync { let _ = sync_daemon_health(w, ctx) }
+          if sleep_or_stop(ctx, stop_rx, backoff) { break }
+          backoff = if backoff * 2L > max_backoff { max_backoff } else { backoff * 2L }
+          continue
+        }
+      }
+    }
+
+    if !sent_init_pid {
+      let _ = init_pid_tx.send(self_pid)
+      sent_init_pid = true
+    }
+
+    let ws_stop = AtomicInt::new(0)
+    let conn_done = AtomicInt::new(0)
+    let connected_at_ms : Mutex[Int64] = Mutex::new(0L)
+    let approval_sub_flag = AtomicInt::new(if approval_subscribed { 1 } else { 0 })
+    let init_sub_backoff = approval_sub_backoff_ms
+    let init_sub_next_try = approval_sub_next_retry_ms
+    let mut run_err = ""
+
+    scope(w, fn(sc : Scope) -> Unit {
+      // Stopper bridge: propagates stop_rx / shutdown_flag into ws_stop without touching TLS.
+      spawn(sc, fn() -> Unit {
+        while conn_done.load() == 0 {
+          if stop_requested(ctx, stop_rx) {
+            ws_stop.store(1)
+            break
+          }
+          if sleep_or_stop(ctx, stop_rx, 100L) {
+            ws_stop.store(1)
+            break
+          }
+        }
+      })
+
+      // R2-F2: Retry app-level approval subscription independently while WSS stays healthy.
+      if has_approval_code && approval_sub_flag.load() == 0 && test_ws_url.is_none() {
+        spawn(sc, fn() -> Unit {
+          let mut sub_backoff = init_sub_backoff
+          let mut next_try = init_sub_next_try
+          while conn_done.load() == 0 && approval_sub_flag.load() == 0 && !stop_requested(ctx, stop_rx) {
+            let now_m = clock_now_ms(w)
+            if now_m < next_try {
+              let rem = next_try - now_m
+              let sl = if rem > 500L { 500L } else { rem }
+              if sleep_or_stop(ctx, stop_rx, sl) { break }
+              continue
+            }
+            match wb_core::feishu_direct_subscribe_approval_ex(w, endpoints, cs, app_id, approval_code) {
+              Ok(_) => {
+                approval_sub_flag.store(1)
+                let ok_ms = clock_now_ms(w)
+                let should_sync = ctx.state.with_lock(fn(st : DaemonState) -> Bool {
+                  if st.lark_event.generation == generation && st.lark_event.card.connected {
+                    st.lark_event.approval.pid = self_pid
+                    st.lark_event.approval.connected = true
+                    st.lark_event.approval.started_ms = ok_ms
+                    lark_event_refresh_aggregate(st.lark_event, daemon_state_approval_required(), ok_ms)
+                    true
+                  } else {
+                    false
+                  }
+                })
+                if should_sync { let _ = sync_daemon_health(w, ctx) }
+                break
+              }
+              Err(e) => {
+                io_eprintln(w, "warn: feishu direct approval subscription retry failed: " + wb_core::redact(e).text)
+                next_try = clock_now_ms(w) + sub_backoff
+                sub_backoff = if sub_backoff * 2L > 300000L { 300000L } else { sub_backoff * 2L }
+              }
+            }
+          }
+        })
+      }
+
+      let conn_res = wb_core::feishu_ws_run_connection_ex(
+        w,
+        ws_url,
+        service_id,
+        ping_sec,
+        allow_lb,
+        ws_stop,
+        fn() -> Unit {
+          let now_ms = clock_now_ms(w)
+          connected_at_ms.replace(now_ms)
+          let approval_live_now = has_approval_code && (approval_sub_flag.load() != 0 || test_ws_url.is_some())
+          let should_sync = ctx.state.with_lock(fn(st : DaemonState) -> Bool {
+            if st.lark_event.generation == generation {
+              st.lark_event.card.pid = self_pid
+              st.lark_event.card.connected = true
+              st.lark_event.card.started_ms = now_ms
+              st.lark_event.im.pid = self_pid
+              st.lark_event.im.connected = true
+              st.lark_event.im.started_ms = now_ms
+              st.lark_event.approval.pid = if has_approval_code { self_pid } else { 0 }
+              st.lark_event.approval.connected = approval_live_now
+              st.lark_event.approval.started_ms = if approval_live_now { now_ms } else { 0L }
+              lark_event_refresh_aggregate(st.lark_event, daemon_state_approval_required(), now_ms)
+              true
+            } else {
+              false
+            }
+          })
+          if should_sync { let _ = sync_daemon_health(w, ctx) }
+        },
+        fn(ftype : String, payload_utf8 : String) -> Int {
+          handle_feishu_ws_raw_payload(w, ctx, generation, ftype, payload_utf8)
+        },
+      )
+      conn_done.store(1)
+      match conn_res {
+        Ok(_) => ()
+        Err(e) => run_err = e
+      }
+    })
+    if approval_sub_flag.load() != 0 {
+      approval_subscribed = true
+      approval_sub_backoff_ms = 5000L
+    }
+
+    if run_err.length() > 0 && !stop_requested(ctx, stop_rx) {
+      io_eprintln(w, "warn: feishu direct WS disconnected: " + wb_core::redact(run_err).text)
+    }
+
+    let stopping_now = stop_requested(ctx, stop_rx)
+    let exit_ms = clock_now_ms(w)
+    let exit_rfc = wb_core::now_rfc3339_local(w)
+    let (still_active, should_sync) = ctx.state.with_lock(fn(st : DaemonState) -> (Bool, Bool) {
+      if st.lark_event.generation == generation {
+        lark_event_clear_subscribers(st.lark_event)
+        lark_event_refresh_aggregate(st.lark_event, daemon_state_approval_required(), exit_ms)
+        let active = !stopping_now && !daemon_state_is_paused_or_offline(st) && !st.dry_run
+        if active {
+          st.lark_event.last_reconnect_at = exit_rfc
+        }
+        (active, true)
+      } else {
+        (false, false)
+      }
+    })
+    if should_sync { let _ = sync_daemon_health(w, ctx) }
+    if !still_active { break }
+
+    // A-F12: Only reset backoff after a sustained healthy session (>= stable_ms), and respect server ReconnectInterval/Nonce/Count.
+    let conn_ms = connected_at_ms.with_lock(fn(v : Int64) -> Int64 { v })
+    let server_floor_ms = if server_reconn_sec > 0 {
+      let clamped = if server_reconn_sec < 5 { 5 } else if server_reconn_sec > 600 { 600 } else { server_reconn_sec }
+      clamped.to_int64() * 1000L
+    } else {
+      base_backoff
+    }
+    let effective_base = if server_floor_ms > base_backoff { server_floor_ms } else { base_backoff }
+    let stable_ms = if allow_lb { base_backoff } else if effective_base > 10000L { effective_base } else { 10000L }
+    if conn_ms > 0L && (exit_ms - conn_ms) >= stable_ms {
+      backoff = effective_base
+      quick_fail_count = 0
+    } else {
+      quick_fail_count += 1
+      if backoff < effective_base {
+        backoff = effective_base
+      }
+    }
+    // R2-F12: Per official Feishu WS SDK, negative ReconnectCount = infinite; >= 0 = finite retry cap.
+    if server_reconn_count >= 0 && quick_fail_count > server_reconn_count {
+      io_eprintln(w, "error: feishu direct WS exhausted server ReconnectCount=" + server_reconn_count.to_string() + "; stopping reconnect loop")
+      break
+    }
+    let eff_max = if max_backoff > effective_base { max_backoff } else { effective_base }
+    let nonce_cap = if server_nonce_sec > 30 { 30 } else if server_nonce_sec < 0 { 0 } else { server_nonce_sec }
+    let jitter_ms = if nonce_cap > 0 { ((exit_ms % (nonce_cap.to_int64() + 1L)) * 1000L) } else { 0L }
+    let wait_ms = backoff + jitter_ms
+    if sleep_or_stop(ctx, stop_rx, wait_ms) { break }
+    backoff = if backoff * 2L > eff_max { eff_max } else { backoff * 2L }
+  }
+}
+
+fn stop_supervisors_locked(ctx : DaemonContext) -> Unit {
+  ctx.state.with_lock(fn(st : DaemonState) -> Unit {
+    // A-F7 / A-F8: Close admission immediately so in-flight reader callbacks receive 503 and cannot enter new config.
+    st.lark_event.admitting = false
+    st.lark_event.generation += 1L
+    st.lark_event.active_bin = ""
+    st.lark_event.active_mode = ""
+    st.lark_event.active_app_id = ""
+    st.lark_event.active_user_open_id = ""
+    st.lark_event.active_approval_code = ""
+    lark_event_clear_subscribers(st.lark_event)
+  })
+  let stops = ctx.supervisor_stops.replace([])
+  for ch in stops {
+    let _ = ch.send(1)
+    ch.close()
+  }
+  let threads = ctx.supervisor_threads.replace([])
+  for th in threads {
+    th.join()
+  }
+}
+
+fn spawn_supervisors_locked(w : World, ctx : DaemonContext) -> Option[Int] {
+  let start_info : Option[(Int64, String, String, String, String)] = ctx.state.with_lock(fn(st : DaemonState) -> Option[(Int64, String, String, String, String)] {
+    if daemon_state_is_paused_or_offline(st) || st.dry_run {
+      return None
+    }
+    st.lark_event.generation += 1L
+    st.lark_event.admitting = true
+    let gen = st.lark_event.generation
+    let bin = st.lark_cli_bin
+    let mode = st.feishu_transport_mode
+    let app_id = st.feishu_bot_app_id
+    let approval_code = st.invoice_approval_code
+    st.lark_event.active_bin = bin
+    st.lark_event.active_mode = mode
+    st.lark_event.active_app_id = app_id
+    st.lark_event.active_user_open_id = st.feishu_user_open_id
+    st.lark_event.active_approval_code = approval_code
+    lark_event_clear_subscribers(st.lark_event)
+    Some((gen, mode, bin, app_id, approval_code))
+  })
+  let (generation, mode, bin, app_id, approval_code) = match start_info {
+    Some(t) => t
+    None => return None
+  }
+
+  let new_threads : Array[thread::Thread] = []
+  let new_stops : Array[Channel[Int]] = []
+  let init_rxs : Array[Channel[Int]] = []
+
+  if mode == wb_core::FEISHU_MODE_DIRECT_API {
+    // F12: Exactly ONE native WebSocket connection handles all event types.
+    let stop_ch : Channel[Int] = Channel::new(2)
+    let init_ch : Channel[Int] = Channel::new(2)
+    match thread::start(fn() -> Unit {
+      run_direct_ws_supervisor_loop(w, ctx, generation, app_id, approval_code, stop_ch, init_ch)
+    }) {
+      Ok(th) => {
+        new_threads.push(th)
+        new_stops.push(stop_ch)
+        init_rxs.push(init_ch)
+      }
+      Err(_) => {
+        stop_ch.close()
+        init_ch.close()
+      }
+    }
+  } else {
+    for kind in event_subscriber_all() {
+      let stop_ch : Channel[Int] = Channel::new(2)
+      let init_ch : Channel[Int] = Channel::new(2)
+      match thread::start(fn() -> Unit {
+        run_event_subscriber_loop(w, ctx, kind, generation, bin, stop_ch, init_ch)
+      }) {
+        Ok(th) => {
+          new_threads.push(th)
+          new_stops.push(stop_ch)
+          init_rxs.push(init_ch)
+        }
+        Err(_) => {
+          stop_ch.close()
+          init_ch.close()
+        }
+      }
+    }
+  }
+
+  let stops_imm = new_stops.to_imm()
+  let threads_imm = new_threads.to_imm()
+  let still_valid = ctx.state.with_lock(fn(st : DaemonState) -> Bool {
+    !daemon_state_is_paused_or_offline(st) && !st.dry_run && st.lark_event.generation == generation
+  })
+  if !still_valid {
+    for ch in stops_imm {
+      let _ = ch.send(1)
+      ch.close()
+    }
+    for th in threads_imm {
+      th.join()
+    }
+    return None
+  }
+
+  ctx.supervisor_stops.with_lock(fn(dst : Array[Channel[Int]]) -> Unit {
+    dst.clear()
+    for ch in stops_imm {
+      dst.push(ch)
+    }
+  })
+  ctx.supervisor_threads.with_lock(fn(dst : Array[thread::Thread]) -> Unit {
+    dst.clear()
+    for th in threads_imm {
+      dst.push(th)
+    }
+  })
+
+  let mut first_pid : Option[Int] = None
+  for rx in init_rxs {
+    match rx.recv_timeout(3000L) {
+      Ok(Some(pid)) => {
+        if pid > 0 && first_pid.is_none() {
+          first_pid = Some(pid)
+        }
+      }
+      _ => ()
+    }
+  }
+  let _ = sync_daemon_health(w, ctx)
+  first_pid
+}
+
+pub enum RestartSupervisorResult {
+  Paused
+  Offline
+  DryRun
+  Started(Int)
+  FailedToSpawn
+}
+
+pub fn restart_lark_event_supervisor(w : World, ctx : DaemonContext) -> RestartSupervisorResult {
+  ctx.supervisor_lock.with_lock(fn(_ : Int) -> RestartSupervisorResult {
+    let now_rfc = wb_core::now_rfc3339_local(w)
+    let early : Option[RestartSupervisorResult] = ctx.state.with_lock(fn(st : DaemonState) -> Option[RestartSupervisorResult] {
+      if st.paused {
+        return Some(RestartSupervisorResult::Paused)
+      }
+      if !st.network_online {
+        return Some(RestartSupervisorResult::Offline)
+      }
+      st.lark_event.last_reconnect_at = now_rfc
+      None
+    })
+    match early {
+      Some(r) => return r
+      None => ()
+    }
+
+    stop_supervisors_locked(ctx)
+
+    let (is_paused, is_offline, is_dry) = ctx.state.with_lock(fn(st : DaemonState) -> (Bool, Bool, Bool) {
+      (st.paused, !st.network_online, st.dry_run)
+    })
+    if is_paused {
+      let _ = sync_daemon_health(w, ctx)
+      return RestartSupervisorResult::Paused
+    }
+    if is_offline {
+      let _ = sync_daemon_health(w, ctx)
+      return RestartSupervisorResult::Offline
+    }
+    if is_dry {
+      let _ = sync_daemon_health(w, ctx)
+      return RestartSupervisorResult::DryRun
+    }
+
+    match spawn_supervisors_locked(w, ctx) {
+      Some(pid) => RestartSupervisorResult::Started(pid)
+      None => {
+        let _ = sync_daemon_health(w, ctx)
+        RestartSupervisorResult::FailedToSpawn
+      }
+    }
+  })
+}
+
+pub fn stop_lark_event_supervisor(w : World, ctx : DaemonContext) -> Unit {
+  let _ = w
+  ctx.supervisor_lock.with_lock(fn(_ : Int) -> Unit {
+    stop_supervisors_locked(ctx)
+  })
+}
+
+pub fn reconcile_lark_event_supervisor(w : World, ctx : DaemonContext) -> Unit {
+  ctx.supervisor_lock.with_lock(fn(_ : Int) -> Unit {
+    let has_sups = ctx.supervisor_threads.with_lock(fn(ts : Array[thread::Thread]) -> Bool { ts.length() > 0 })
+    let (should_run, needs_start, mode_or_id_changed) = ctx.state.with_lock(fn(st : DaemonState) -> (Bool, Bool, Bool) {
+      let sr = !daemon_state_is_paused_or_offline(st) && !st.dry_run
+      let mode_changed = st.lark_event.active_mode != st.feishu_transport_mode
+      let id_changed = st.lark_event.active_app_id != st.feishu_bot_app_id ||
+        st.lark_event.active_user_open_id != st.feishu_user_open_id ||
+        st.lark_event.active_approval_code != st.invoice_approval_code
+      let bin_changed = st.feishu_transport_mode != wb_core::FEISHU_MODE_DIRECT_API && st.lark_event.active_bin != st.lark_cli_bin
+      let changed = mode_changed || id_changed || bin_changed
+      (sr, sr && (!has_sups || changed), has_sups && (mode_changed || id_changed))
+    })
+    if !should_run {
+      stop_supervisors_locked(ctx)
+    } else if needs_start {
+      stop_supervisors_locked(ctx)
+      if mode_or_id_changed {
+        // A-F8: Only clear dedup cache and start new mode if in-flight workers drained cleanly.
+        let drained = keyed_serial_executor_drain(w, ctx.event_executor, DAEMON_EVENT_EXECUTOR_DRAIN_MS)
+        if !drained {
+          io_eprintln(w, "warn: reconcile_lark_event_supervisor deferred: in-flight event worker did not drain")
+          return
+        }
+        ctx.state.with_lock(fn(st : DaemonState) -> Unit {
+          st.lark_event.dedup_cache.entries.clear()
+        })
+      }
+      let _ = spawn_supervisors_locked(w, ctx)
+    }
+  })
+}
+
+/// Atomically applies a new config snapshot with respect to active event supervisors (A-F7 / A-F8 / R2-F8):
+/// 1. Compares against BOTH active supervisors AND published config + `pending_mode_drain`, so retrying reload
+///    after a prior drain timeout NEVER bypasses drain even when `supervisor_threads` is already empty!
+/// 2. Closes admission & stops old supervisors BEFORE publishing the new config snapshot;
+/// 3. On mode/identity change (or `pending_mode_drain`), drains already-ACKed workers; on timeout preserves
+///    `pending_mode_drain=true`, preserves `dedup_cache`, does NOT publish `snap`, and returns `Err(...)`.
+pub fn apply_config_snap_and_reconcile(
+  w : World,
+  ctx : DaemonContext,
+  snap : DaemonConfigSnap,
+  override_paused : Option[Bool],
+) -> Result[(Bool, Bool), String] {
+  apply_config_snap_and_reconcile_timeout(w, ctx, snap, override_paused, DAEMON_EVENT_EXECUTOR_DRAIN_MS)
+}
+
+pub fn apply_config_snap_and_reconcile_timeout(
+  w : World,
+  ctx : DaemonContext,
+  snap : DaemonConfigSnap,
+  override_paused : Option[Bool],
+  drain_timeout_ms : Int64,
+) -> Result[(Bool, Bool), String] {
+  ctx.supervisor_lock.with_lock(fn(_ : Int) -> Result[(Bool, Bool), String] {
+    let has_sups = ctx.supervisor_threads.with_lock(fn(ts : Array[thread::Thread]) -> Bool { ts.length() > 0 })
+    let now_ms = clock_now_ms(w)
+    let target_paused = override_paused.unwrap_or(snap.paused)
+    let (target_should_run, needs_stop, mode_or_id_changed) = ctx.state.with_lock(fn(st : DaemonState) -> (Bool, Bool, Bool) {
+      let target_dry = st.cli_dry_run || snap.global_dry_run
+      let t_sr = !target_paused && st.network_online && !target_dry
+      let published_changed = st.feishu_transport_mode != snap.feishu_transport_mode ||
+        st.feishu_bot_app_id != snap.feishu_bot_app_id ||
+        st.feishu_user_open_id != snap.feishu_user_open_id ||
+        st.invoice_approval_code != snap.invoice_approval_code
+      let active_changed = has_sups && (
+        st.lark_event.active_mode != snap.feishu_transport_mode ||
+        st.lark_event.active_app_id != snap.feishu_bot_app_id ||
+        st.lark_event.active_user_open_id != snap.feishu_user_open_id ||
+        st.lark_event.active_approval_code != snap.invoice_approval_code
+      )
+      let bin_changed = has_sups && snap.feishu_transport_mode != wb_core::FEISHU_MODE_DIRECT_API && st.lark_event.active_bin != snap.lark_cli_bin
+      let needs_drain = st.lark_event.pending_mode_drain || published_changed || active_changed
+      let must_stop = has_sups && (!t_sr || needs_drain || bin_changed)
+      if needs_drain {
+        st.lark_event.pending_mode_drain = true
+        st.lark_event.admitting = false
+      }
+      (t_sr, must_stop, needs_drain)
+    })
+    if needs_stop {
+      stop_supervisors_locked(ctx)
+    }
+    if mode_or_id_changed {
+      let drained = keyed_serial_executor_drain(w, ctx.event_executor, drain_timeout_ms)
+      if !drained {
+        return Err("mode/identity switch aborted: in-flight event worker did not drain within timeout; dedup state preserved, retry reload")
+      }
+    }
+    let (paused, dry_run) = ctx.state.with_lock(fn(st : DaemonState) -> (Bool, Bool) {
+      daemon_state_apply_snap(st, snap)
+      match override_paused {
+        Some(p) => st.paused = p
+        None => ()
+      }
+      if mode_or_id_changed {
+        st.lark_event.dedup_cache.entries.clear()
+        st.lark_event.pending_mode_drain = false
+      }
+      lark_event_refresh_aggregate(st.lark_event, daemon_state_approval_required(), now_ms)
+      (st.paused, st.dry_run)
+    })
+    if target_should_run && (needs_stop || !has_sups) {
+      let _ = spawn_supervisors_locked(w, ctx)
+    }
+    Ok((paused, dry_run))
+  })
+}

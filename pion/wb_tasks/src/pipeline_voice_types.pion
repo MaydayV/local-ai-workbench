@@ -1,0 +1,1883 @@
+///| Voice pipeline data models, filtering gates, normalization, formatting,
+///| and pure parsing helpers mirroring tasks/src/pipeline_voice.rs.
+
+import "crypto"
+import "json"
+import "os"
+import "time"
+import "wb_core"
+
+pub let PV_DEFAULT_OFFLINE_SPEAKER : String = "责任人待确认"
+pub let PV_CHANNEL_A_CURSOR_KEY : String = "voice_channel_a"
+pub let PV_MAX_TRANSCRIPT_ARTIFACT_BYTES : Int64 = 16777216L // 16 MiB
+pub let PV_MAX_VOICE_JOB_ID_LEN : Int = 128
+
+let PV_AUDIO_EXTENSIONS : ImmArray[String] = ["m4a", "mp3", "wav", "ogg", "opus", "flac", "aac"].to_imm()
+
+pub let PV_VOICE_CONFIRM_CARD_TEMPLATE : String =
+#|{
+#|  "schema": "2.0",
+#|  "config": {
+#|    "update_multi": true
+#|  },
+#|  "header": {
+#|    "template": "turquoise",
+#|    "title": {
+#|      "tag": "plain_text",
+#|      "content": "录音纪要结构化提炼确认"
+#|    }
+#|  },
+#|  "body": {
+#|    "direction": "vertical",
+#|    "vertical_spacing": "8px",
+#|    "elements": [
+#|      {
+#|        "tag": "markdown",
+#|        "content": "**任务编号**：#{{voice_job_id}}\n**录制日期**：{{recorded_date}}\n**来源**：{{source_ref}}\n\n{{summary_markdown}}"
+#|      },
+#|      {
+#|        "tag": "hr"
+#|      },
+#|      {
+#|        "tag": "column_set",
+#|        "flex_mode": "none",
+#|        "horizontal_spacing": "8px",
+#|        "columns": [
+#|          {
+#|            "tag": "column",
+#|            "width": "weighted",
+#|            "weight": 1,
+#|            "elements": [
+#|              {
+#|                "tag": "button",
+#|                "text": {
+#|                  "tag": "plain_text",
+#|                  "content": "写入当前事项与板块"
+#|                },
+#|                "type": "primary_filled",
+#|                "width": "fill",
+#|                "behaviors": [
+#|                  {
+#|                    "type": "callback",
+#|                    "value": {
+#|                      "kind": "voice_confirm",
+#|                      "action": "voice_commit_items",
+#|                      "voice_job_id": "{{voice_job_id}}"
+#|                    }
+#|                  }
+#|                ]
+#|              }
+#|            ]
+#|          },
+#|          {
+#|            "tag": "column",
+#|            "width": "weighted",
+#|            "weight": 1,
+#|            "elements": [
+#|              {
+#|                "tag": "button",
+#|                "text": {
+#|                  "tag": "plain_text",
+#|                  "content": "仅存入今日日报素材"
+#|                },
+#|                "type": "default",
+#|                "width": "fill",
+#|                "behaviors": [
+#|                  {
+#|                    "type": "callback",
+#|                    "value": {
+#|                      "kind": "voice_confirm",
+#|                      "action": "voice_daily_only",
+#|                      "voice_job_id": "{{voice_job_id}}"
+#|                    }
+#|                  }
+#|                ]
+#|              }
+#|            ]
+#|          },
+#|          {
+#|            "tag": "column",
+#|            "width": "weighted",
+#|            "weight": 1,
+#|            "elements": [
+#|              {
+#|                "tag": "button",
+#|                "text": {
+#|                  "tag": "plain_text",
+#|                  "content": "丢弃"
+#|                },
+#|                "type": "danger",
+#|                "width": "fill",
+#|                "behaviors": [
+#|                  {
+#|                    "type": "callback",
+#|                    "value": {
+#|                      "kind": "voice_confirm",
+#|                      "action": "voice_discard",
+#|                      "voice_job_id": "{{voice_job_id}}"
+#|                    }
+#|                  }
+#|                ]
+#|              }
+#|            ]
+#|          }
+#|        ]
+#|      },
+#|      {
+#|        "tag": "markdown",
+#|        "text_size": "notation",
+#|        "content": "<font color='grey'>离线录音多人说话未标明说话人时默认标为“责任人待确认”，请确认后落盘。</font>"
+#|      }
+#|    ]
+#|  }
+#|}
+
+// ---------------------------------------------------------------------------
+// Public Data Models
+// ---------------------------------------------------------------------------
+
+#derive(Eq)
+pub struct VoiceFact {
+  pub mut topic : String
+  pub mut detail : String
+  pub mut source_ref : String
+}
+
+pub fn voice_fact_default() -> VoiceFact {
+  VoiceFact::{ topic: "", detail: "", source_ref: "" }
+}
+
+#derive(Eq)
+pub struct VoiceDecision {
+  pub mut decision : String
+  pub mut quote : String
+  pub mut speaker : String
+  pub mut timestamp : String
+}
+
+pub fn voice_decision_default() -> VoiceDecision {
+  VoiceDecision::{ decision: "", quote: "", speaker: "", timestamp: "" }
+}
+
+#derive(Eq)
+pub struct VoiceTodo {
+  pub mut text : String
+  pub mut owner : String
+  pub mut due : String
+  pub mut board : String
+}
+
+pub fn voice_todo_default() -> VoiceTodo {
+  VoiceTodo::{ text: "", owner: "", due: "", board: "" }
+}
+
+#derive(Eq)
+pub struct VoiceProcurementChange {
+  pub mut material : String
+  pub mut vendor : String
+  pub mut change_detail : String
+}
+
+pub fn voice_procurement_change_default() -> VoiceProcurementChange {
+  VoiceProcurementChange::{ material: "", vendor: "", change_detail: "" }
+}
+
+#derive(Eq)
+pub struct VoiceCustomerIssue {
+  pub mut customer : String
+  pub mut model : String
+  pub mut issue : String
+  pub mut next_step : String
+}
+
+pub fn voice_customer_issue_default() -> VoiceCustomerIssue {
+  VoiceCustomerIssue::{ customer: "", model: "", issue: "", next_step: "" }
+}
+
+#derive(Eq)
+pub struct VoiceOpinion {
+  pub mut date : String
+  pub mut view : String
+}
+
+pub fn voice_opinion_default() -> VoiceOpinion {
+  VoiceOpinion::{ date: "", view: "" }
+}
+
+#derive(Eq)
+pub struct VoiceStructuredSummary {
+  pub mut facts : Array[VoiceFact]
+  pub mut decisions_with_quote : Array[VoiceDecision]
+  pub mut todos : Array[VoiceTodo]
+  pub mut procurement_changes : Array[VoiceProcurementChange]
+  pub mut customer_issues : Array[VoiceCustomerIssue]
+  pub mut opinions_by_date : Array[VoiceOpinion]
+}
+
+pub fn voice_structured_summary_default() -> VoiceStructuredSummary {
+  VoiceStructuredSummary::{
+    facts: [],
+    decisions_with_quote: [],
+    todos: [],
+    procurement_changes: [],
+    customer_issues: [],
+    opinions_by_date: [],
+  }
+}
+
+pub struct VoiceInputItem {
+  pub source_key : String
+  pub item_id : String
+  pub channel : String
+  pub is_offline : Bool
+  pub duration_sec : Int64
+  pub raw_transcript : String
+  pub recorded_date : String
+  pub source_ref : String
+  pub audio_path : Option[String]
+  pub sha256 : Option[String]
+}
+
+#derive(Eq)
+pub enum VoiceProcessDisposition {
+  Quarantined
+  FragmentQueued
+  LongStructured
+  LongDegraded
+  ExcludedTopicSkipped
+}
+
+pub struct VoiceProcessResult {
+  pub disposition : VoiceProcessDisposition
+  pub voice_text_path : Option[String]
+  pub markdown_path : Option[String]
+  pub archived_audio_path : Option[String]
+  pub voice_job_id : Option[String]
+  pub pending_job_path : Option[String]
+  pub llm_calls : Int
+  pub est_tokens : Int
+  pub redacted_count : Int
+  pub llm_error : Option[String]
+}
+
+#derive(Eq)
+pub struct PendingVoiceItem {
+  pub channel : String
+  pub chat_id : String
+  pub priority : String
+  pub kind : String
+  pub relation : String
+  pub title : String
+  pub summary : String
+  pub source_ref : String
+  pub provenance : String
+  pub entity : String
+  pub action_needed : String
+  pub owner : String
+  pub due : String
+}
+
+pub fn pending_voice_item_default() -> PendingVoiceItem {
+  PendingVoiceItem::{
+    channel: "",
+    chat_id: "",
+    priority: "",
+    kind: "",
+    relation: "",
+    title: "",
+    summary: "",
+    source_ref: "",
+    provenance: "",
+    entity: "",
+    action_needed: "",
+    owner: "",
+    due: "",
+  }
+}
+
+#derive(Eq)
+pub struct PendingVoicePromise {
+  pub direction : String
+  pub status : String
+  pub text : String
+  pub counterpart : String
+  pub owner : String
+  pub due : String
+  pub source_ref : String
+}
+
+pub fn pending_voice_promise_default() -> PendingVoicePromise {
+  PendingVoicePromise::{
+    direction: "",
+    status: "",
+    text: "",
+    counterpart: "",
+    owner: "",
+    due: "",
+    source_ref: "",
+  }
+}
+
+#derive(Eq)
+pub struct PendingVoiceJob {
+  pub voice_job_id : String
+  pub source_ref : String
+  pub recorded_date : String
+  pub is_short : Bool
+  pub summary_markdown : String
+  pub extracted_items : Array[PendingVoiceItem]
+  pub extracted_promises : Array[PendingVoicePromise]
+  pub mut card_message_id : String
+  pub mut status : String
+}
+
+pub fn pending_voice_job_default() -> PendingVoiceJob {
+  PendingVoiceJob::{
+    voice_job_id: "",
+    source_ref: "",
+    recorded_date: "",
+    is_short: false,
+    summary_markdown: "",
+    extracted_items: [],
+    extracted_promises: [],
+    card_message_id: "",
+    status: "",
+  }
+}
+
+#derive(Eq)
+pub struct VoiceCallbackOutcome {
+  pub voice_job_id : String
+  pub action : String
+  pub new_status : String
+  pub dry_run : Bool
+  pub inserted_items : Int
+  pub inserted_promises : Int
+  pub written_markdown_path : Option[String]
+}
+
+// ---------------------------------------------------------------------------
+// Internal Structs
+// ---------------------------------------------------------------------------
+
+struct PvRawSpeakerTurn {
+  mut start_sec : Double
+  mut end_sec : Double
+  speaker_label : String
+}
+
+struct PvSerializedVoiceSegment {
+  start_sec : Double
+  end_sec : Double
+  speaker_label : String
+  speaker_name : String
+  display_name : String
+  text : String
+  channel : String
+  voiceprint_id : Option[Int64]
+  speaker_embedding : Option[Array[Double]]
+}
+
+struct PvVoiceRecordMeta {
+  audio_sha256 : String
+  filename : String
+  duration_sec_f64 : Double
+  channels : Int64
+  engine : String
+  language : String
+  segments : Array[PvSerializedVoiceSegment]
+  corrected_terms_json : String
+  hint_terms : Array[String]
+  pre_correction_transcript : Option[String]
+}
+
+struct PvSegmentSpec {
+  start_sec : Double
+  end_sec : Double
+  speaker_label : String
+  display_name : String
+  channel : String
+  wav_path : String
+  voiceprint_id : Option[Int64]
+  speaker_embedding : Option[Array[Double]]
+}
+
+struct PvResolvedSpeaker {
+  display_name : String
+  voiceprint_id : Option[Int64]
+  embedding : Option[Array[Double]]
+}
+
+struct PvAudioTranscribeOutput {
+  duration_sec : Int64
+  duration_sec_f64 : Double
+  channels : Int64
+  engine : String
+  raw_transcript : String
+  segments : Array[PvSerializedVoiceSegment]
+  corrected_terms_json : String
+  hint_terms : Array[String]
+  pre_correction_transcript : Option[String]
+}
+
+// ---------------------------------------------------------------------------
+// JSON Serialization / Deserialization
+// ---------------------------------------------------------------------------
+
+fn pv_json_str_strict(v : json::JsonValue, key : String) -> Result[String, String] {
+  match json::obj_get(v, key) {
+    None | Some(json::JNull) => Ok("")
+    Some(json::JStr(s)) => Ok(s)
+    Some(_) => Err("expected string for field '" + key + "'")
+  }
+}
+
+fn pv_json_str_req(v : json::JsonValue, key : String) -> Result[String, String] {
+  match json::obj_get(v, key) {
+    Some(json::JStr(s)) => Ok(s)
+    _ => Err("missing or invalid string field '" + key + "'")
+  }
+}
+
+fn pv_json_bool_req(v : json::JsonValue, key : String) -> Result[Bool, String] {
+  match json::obj_get(v, key) {
+    Some(json::JBool(b)) => Ok(b)
+    _ => Err("missing or invalid bool field '" + key + "'")
+  }
+}
+
+fn pv_json_opt_arr(v : json::JsonValue, key : String) -> Result[Array[json::JsonValue], String] {
+  match json::obj_get(v, key) {
+    None | Some(json::JNull) => Ok([])
+    Some(json::JArr(xs)) => Ok(xs)
+    Some(_) => Err("expected array for field '" + key + "'")
+  }
+}
+
+pub fn voice_structured_summary_from_json(v : json::JsonValue) -> Result[VoiceStructuredSummary, String] {
+  match v {
+    json::JObj(_) => ()
+    _ => return Err("VoiceStructuredSummary must be a JSON object")
+  }
+  let facts : Array[VoiceFact] = []
+  for it in pv_json_opt_arr(v, "facts")? {
+    match it {
+      json::JObj(_) => facts.push(VoiceFact::{
+        topic: pv_json_str_strict(it, "topic")?,
+        detail: pv_json_str_strict(it, "detail")?,
+        source_ref: pv_json_str_strict(it, "source_ref")?,
+      })
+      _ => return Err("facts element must be an object")
+    }
+  }
+  let decisions : Array[VoiceDecision] = []
+  for it in pv_json_opt_arr(v, "decisions_with_quote")? {
+    match it {
+      json::JObj(_) => decisions.push(VoiceDecision::{
+        decision: pv_json_str_strict(it, "decision")?,
+        quote: pv_json_str_strict(it, "quote")?,
+        speaker: pv_json_str_strict(it, "speaker")?,
+        timestamp: pv_json_str_strict(it, "timestamp")?,
+      })
+      _ => return Err("decisions_with_quote element must be an object")
+    }
+  }
+  let todos : Array[VoiceTodo] = []
+  for it in pv_json_opt_arr(v, "todos")? {
+    match it {
+      json::JObj(_) => todos.push(VoiceTodo::{
+        text: pv_json_str_strict(it, "text")?,
+        owner: pv_json_str_strict(it, "owner")?,
+        due: pv_json_str_strict(it, "due")?,
+        board: pv_json_str_strict(it, "board")?,
+      })
+      _ => return Err("todos element must be an object")
+    }
+  }
+  let proc_changes : Array[VoiceProcurementChange] = []
+  for it in pv_json_opt_arr(v, "procurement_changes")? {
+    match it {
+      json::JObj(_) => proc_changes.push(VoiceProcurementChange::{
+        material: pv_json_str_strict(it, "material")?,
+        vendor: pv_json_str_strict(it, "vendor")?,
+        change_detail: pv_json_str_strict(it, "change_detail")?,
+      })
+      _ => return Err("procurement_changes element must be an object")
+    }
+  }
+  let cust_issues : Array[VoiceCustomerIssue] = []
+  for it in pv_json_opt_arr(v, "customer_issues")? {
+    match it {
+      json::JObj(_) => cust_issues.push(VoiceCustomerIssue::{
+        customer: pv_json_str_strict(it, "customer")?,
+        model: pv_json_str_strict(it, "model")?,
+        issue: pv_json_str_strict(it, "issue")?,
+        next_step: pv_json_str_strict(it, "next_step")?,
+      })
+      _ => return Err("customer_issues element must be an object")
+    }
+  }
+  let opinions : Array[VoiceOpinion] = []
+  for it in pv_json_opt_arr(v, "opinions_by_date")? {
+    match it {
+      json::JObj(_) => opinions.push(VoiceOpinion::{
+        date: pv_json_str_strict(it, "date")?,
+        view: pv_json_str_strict(it, "view")?,
+      })
+      _ => return Err("opinions_by_date element must be an object")
+    }
+  }
+  Ok(VoiceStructuredSummary::{
+    facts: facts,
+    decisions_with_quote: decisions,
+    todos: todos,
+    procurement_changes: proc_changes,
+    customer_issues: cust_issues,
+    opinions_by_date: opinions,
+  })
+}
+
+pub fn voice_structured_summary_to_json(s : VoiceStructuredSummary) -> json::JsonValue {
+  let facts_j : Array[json::JsonValue] = []
+  for f in s.facts {
+    facts_j.push(json::JObj([
+      json::field("topic", json::JStr(f.topic)),
+      json::field("detail", json::JStr(f.detail)),
+      json::field("source_ref", json::JStr(f.source_ref)),
+    ]))
+  }
+  let decs_j : Array[json::JsonValue] = []
+  for d in s.decisions_with_quote {
+    decs_j.push(json::JObj([
+      json::field("decision", json::JStr(d.decision)),
+      json::field("quote", json::JStr(d.quote)),
+      json::field("speaker", json::JStr(d.speaker)),
+      json::field("timestamp", json::JStr(d.timestamp)),
+    ]))
+  }
+  let todos_j : Array[json::JsonValue] = []
+  for t in s.todos {
+    todos_j.push(json::JObj([
+      json::field("text", json::JStr(t.text)),
+      json::field("owner", json::JStr(t.owner)),
+      json::field("due", json::JStr(t.due)),
+      json::field("board", json::JStr(t.board)),
+    ]))
+  }
+  let procs_j : Array[json::JsonValue] = []
+  for p in s.procurement_changes {
+    procs_j.push(json::JObj([
+      json::field("material", json::JStr(p.material)),
+      json::field("vendor", json::JStr(p.vendor)),
+      json::field("change_detail", json::JStr(p.change_detail)),
+    ]))
+  }
+  let custs_j : Array[json::JsonValue] = []
+  for c in s.customer_issues {
+    custs_j.push(json::JObj([
+      json::field("customer", json::JStr(c.customer)),
+      json::field("model", json::JStr(c.model)),
+      json::field("issue", json::JStr(c.issue)),
+      json::field("next_step", json::JStr(c.next_step)),
+    ]))
+  }
+  let ops_j : Array[json::JsonValue] = []
+  for o in s.opinions_by_date {
+    ops_j.push(json::JObj([
+      json::field("date", json::JStr(o.date)),
+      json::field("view", json::JStr(o.view)),
+    ]))
+  }
+  json::JObj([
+    json::field("facts", json::JArr(facts_j)),
+    json::field("decisions_with_quote", json::JArr(decs_j)),
+    json::field("todos", json::JArr(todos_j)),
+    json::field("procurement_changes", json::JArr(procs_j)),
+    json::field("customer_issues", json::JArr(custs_j)),
+    json::field("opinions_by_date", json::JArr(ops_j)),
+  ])
+}
+
+pub fn pending_voice_item_to_json(it : PendingVoiceItem) -> json::JsonValue {
+  json::JObj([
+    json::field("channel", json::JStr(it.channel)),
+    json::field("chat_id", json::JStr(it.chat_id)),
+    json::field("priority", json::JStr(it.priority)),
+    json::field("kind", json::JStr(it.kind)),
+    json::field("relation", json::JStr(it.relation)),
+    json::field("title", json::JStr(it.title)),
+    json::field("summary", json::JStr(it.summary)),
+    json::field("source_ref", json::JStr(it.source_ref)),
+    json::field("provenance", json::JStr(it.provenance)),
+    json::field("entity", json::JStr(it.entity)),
+    json::field("action_needed", json::JStr(it.action_needed)),
+    json::field("owner", json::JStr(it.owner)),
+    json::field("due", json::JStr(it.due)),
+  ])
+}
+
+pub fn pending_voice_item_from_json(v : json::JsonValue) -> Result[PendingVoiceItem, String] {
+  match v {
+    json::JObj(_) => ()
+    _ => return Err("PendingVoiceItem must be a JSON object")
+  }
+  Ok(PendingVoiceItem::{
+    channel: pv_json_str_strict(v, "channel")?,
+    chat_id: pv_json_str_strict(v, "chat_id")?,
+    priority: pv_json_str_strict(v, "priority")?,
+    kind: pv_json_str_strict(v, "kind")?,
+    relation: pv_json_str_strict(v, "relation")?,
+    title: pv_json_str_strict(v, "title")?,
+    summary: pv_json_str_strict(v, "summary")?,
+    source_ref: pv_json_str_strict(v, "source_ref")?,
+    provenance: pv_json_str_strict(v, "provenance")?,
+    entity: pv_json_str_strict(v, "entity")?,
+    action_needed: pv_json_str_strict(v, "action_needed")?,
+    owner: pv_json_str_strict(v, "owner")?,
+    due: pv_json_str_strict(v, "due")?,
+  })
+}
+
+pub fn pending_voice_promise_to_json(p : PendingVoicePromise) -> json::JsonValue {
+  json::JObj([
+    json::field("direction", json::JStr(p.direction)),
+    json::field("status", json::JStr(p.status)),
+    json::field("text", json::JStr(p.text)),
+    json::field("counterpart", json::JStr(p.counterpart)),
+    json::field("owner", json::JStr(p.owner)),
+    json::field("due", json::JStr(p.due)),
+    json::field("source_ref", json::JStr(p.source_ref)),
+  ])
+}
+
+pub fn pending_voice_promise_from_json(v : json::JsonValue) -> Result[PendingVoicePromise, String] {
+  match v {
+    json::JObj(_) => ()
+    _ => return Err("PendingVoicePromise must be a JSON object")
+  }
+  Ok(PendingVoicePromise::{
+    direction: pv_json_str_strict(v, "direction")?,
+    status: pv_json_str_strict(v, "status")?,
+    text: pv_json_str_strict(v, "text")?,
+    counterpart: pv_json_str_strict(v, "counterpart")?,
+    owner: pv_json_str_strict(v, "owner")?,
+    due: pv_json_str_strict(v, "due")?,
+    source_ref: pv_json_str_strict(v, "source_ref")?,
+  })
+}
+
+pub fn pending_voice_job_to_json(job : PendingVoiceJob) -> json::JsonValue {
+  let items_j : Array[json::JsonValue] = []
+  for it in job.extracted_items {
+    items_j.push(pending_voice_item_to_json(it))
+  }
+  let promises_j : Array[json::JsonValue] = []
+  for pr in job.extracted_promises {
+    promises_j.push(pending_voice_promise_to_json(pr))
+  }
+  json::JObj([
+    json::field("voice_job_id", json::JStr(job.voice_job_id)),
+    json::field("source_ref", json::JStr(job.source_ref)),
+    json::field("recorded_date", json::JStr(job.recorded_date)),
+    json::field("is_short", json::JBool(job.is_short)),
+    json::field("summary_markdown", json::JStr(job.summary_markdown)),
+    json::field("extracted_items", json::JArr(items_j)),
+    json::field("extracted_promises", json::JArr(promises_j)),
+    json::field("card_message_id", json::JStr(job.card_message_id)),
+    json::field("status", json::JStr(job.status)),
+  ])
+}
+
+pub fn pending_voice_job_from_json(v : json::JsonValue) -> Result[PendingVoiceJob, String] {
+  match v {
+    json::JObj(_) => ()
+    _ => return Err("PendingVoiceJob must be a JSON object")
+  }
+  let items : Array[PendingVoiceItem] = []
+  for it in pv_json_opt_arr(v, "extracted_items")? {
+    items.push(pending_voice_item_from_json(it)?)
+  }
+  let promises : Array[PendingVoicePromise] = []
+  for pr in pv_json_opt_arr(v, "extracted_promises")? {
+    promises.push(pending_voice_promise_from_json(pr)?)
+  }
+  Ok(PendingVoiceJob::{
+    voice_job_id: pv_json_str_req(v, "voice_job_id")?,
+    source_ref: pv_json_str_req(v, "source_ref")?,
+    recorded_date: pv_json_str_req(v, "recorded_date")?,
+    is_short: pv_json_bool_req(v, "is_short")?,
+    summary_markdown: pv_json_str_req(v, "summary_markdown")?,
+    extracted_items: items,
+    extracted_promises: promises,
+    card_message_id: pv_json_str_strict(v, "card_message_id")?,
+    status: pv_json_str_req(v, "status")?,
+  })
+}
+
+pub fn voice_callback_outcome_to_json(o : VoiceCallbackOutcome) -> json::JsonValue {
+  let path_v = match o.written_markdown_path {
+    Some(p) => json::JStr(p)
+    None => json::JNull
+  }
+  json::JObj([
+    json::field("voice_job_id", json::JStr(o.voice_job_id)),
+    json::field("action", json::JStr(o.action)),
+    json::field("new_status", json::JStr(o.new_status)),
+    json::field("dry_run", json::JBool(o.dry_run)),
+    json::field("inserted_items", json::JInt(o.inserted_items.to_int64())),
+    json::field("inserted_promises", json::JInt(o.inserted_promises.to_int64())),
+    json::field("written_markdown_path", path_v),
+  ])
+}
+
+fn pv_segment_to_json(seg : PvSerializedVoiceSegment) -> json::JsonValue {
+  let fields : Array[json::JsonField] = [
+    json::field("start_sec", json::JFloat(seg.start_sec)),
+    json::field("end_sec", json::JFloat(seg.end_sec)),
+    json::field("speaker_label", json::JStr(seg.speaker_label)),
+    json::field("speaker_name", json::JStr(seg.speaker_name)),
+    json::field("display_name", json::JStr(seg.display_name)),
+    json::field("text", json::JStr(seg.text)),
+    json::field("channel", json::JStr(seg.channel)),
+  ]
+  match seg.voiceprint_id {
+    Some(vid) => fields.push(json::field("voiceprint_id", json::JInt(vid)))
+    None => ()
+  }
+  match seg.speaker_embedding {
+    Some(emb) => {
+      let arr : Array[json::JsonValue] = []
+      for x in emb {
+        arr.push(json::JFloat(x))
+      }
+      fields.push(json::field("speaker_embedding", json::JArr(arr)))
+    }
+    None => ()
+  }
+  json::JObj(fields)
+}
+
+fn pv_segments_to_json_string(segs : Array[PvSerializedVoiceSegment]) -> String {
+  let arr : Array[json::JsonValue] = []
+  for s in segs {
+    arr.push(pv_segment_to_json(s))
+  }
+  json::stringify(json::JArr(arr))
+}
+
+// ---------------------------------------------------------------------------
+// UTF-8 & Parsing Utilities
+// ---------------------------------------------------------------------------
+
+fn pv_decode_utf8_at(s : String, i : Int) -> (Int, Int) {
+  let n = s.length()
+  let b0 = s[i]
+  if b0 < 0x80 {
+    return (b0, 1)
+  }
+  if (b0 & 0xE0) == 0xC0 && i + 1 < n {
+    let cp = ((b0 & 0x1F) << 6) | (s[i + 1] & 0x3F)
+    return (cp, 2)
+  }
+  if (b0 & 0xF0) == 0xE0 && i + 2 < n {
+    let cp = ((b0 & 0x0F) << 12) | ((s[i + 1] & 0x3F) << 6) | (s[i + 2] & 0x3F)
+    return (cp, 3)
+  }
+  if (b0 & 0xF8) == 0xF0 && i + 3 < n {
+    let cp = ((b0 & 0x07) << 18) | ((s[i + 1] & 0x3F) << 12) | ((s[i + 2] & 0x3F) << 6) | (s[i + 3] & 0x3F)
+    return (cp, 4)
+  }
+  (b0, 1)
+}
+
+fn pv_utf8_char_count(s : String) -> Int {
+  let n = s.length()
+  let mut i = 0
+  let mut count = 0
+  while i < n {
+    let (_, step) = pv_decode_utf8_at(s, i)
+    i += step
+    count += 1
+  }
+  count
+}
+
+fn pv_take_chars(s : String, max_chars : Int) -> String {
+  if max_chars <= 0 {
+    return ""
+  }
+  let n = s.length()
+  let mut i = 0
+  let mut count = 0
+  while i < n && count < max_chars {
+    let (_, step) = pv_decode_utf8_at(s, i)
+    i += step
+    count += 1
+  }
+  s.slice(0, i)
+}
+
+fn pv_is_ascii_digit(b : Int) -> Bool {
+  b >= 48 && b <= 57
+}
+
+fn pv_is_ascii_alpha(b : Int) -> Bool {
+  (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+fn pv_is_ascii_alnum(b : Int) -> Bool {
+  pv_is_ascii_digit(b) || pv_is_ascii_alpha(b)
+}
+
+fn pv_is_ascii_ws(b : Int) -> Bool {
+  b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12
+}
+
+fn pv_is_unicode_ws(cp : Int) -> Bool {
+  pv_is_ascii_ws(cp) || cp == 0xA0 || cp == 0x3000 || cp == 0x2002 || cp == 0x2003 || cp == 0x2009
+}
+
+fn pv_is_ascii_punct(cp : Int) -> Bool {
+  (cp >= 33 && cp <= 47) || (cp >= 58 && cp <= 64) || (cp >= 91 && cp <= 96) || (cp >= 123 && cp <= 126)
+}
+
+fn pv_is_cjk_punct(cp : Int) -> Bool {
+  cp == 0xFF0C || cp == 0x3002 || cp == 0xFF01 || cp == 0xFF1F || cp == 0xFF1B ||
+    cp == 0xFF1A || cp == 0x3001 || cp == 0x201C || cp == 0x201D || cp == 0x2018 ||
+    cp == 0x2019 || cp == 0xFF08 || cp == 0xFF09 || cp == 0x2014 || cp == 0x2026
+}
+
+fn pv_parse_nonneg_u64(s : String) -> Option[Int64] {
+  if s.length() == 0 {
+    return None
+  }
+  let mut acc = 0L
+  for i in 0..s.length() {
+    let b = s[i]
+    if !pv_is_ascii_digit(b) {
+      return None
+    }
+    let d = (b - 48).to_int64()
+    if acc > (9223372036854775807L - d) / 10L {
+      return Some(9223372036854775807L)
+    }
+    acc = acc * 10L + d
+  }
+  Some(acc)
+}
+
+fn pv_parse_nonneg_f64(s : String) -> Option[Double] {
+  let n = s.length()
+  if n == 0 {
+    return None
+  }
+  let mut i = 0
+  let mut int_digits = 0
+  let mut acc = 0.0
+  while i < n && pv_is_ascii_digit(s[i]) {
+    acc = acc * 10.0 + (s[i] - 48).to_double()
+    int_digits += 1
+    i += 1
+  }
+  if int_digits == 0 {
+    return None
+  }
+  if i < n {
+    if s[i] != 46 {
+      return None
+    }
+    i += 1
+    let mut frac_digits = 0
+    let mut scale = 0.1
+    while i < n && pv_is_ascii_digit(s[i]) {
+      acc += (s[i] - 48).to_double() * scale
+      scale *= 0.1
+      frac_digits += 1
+      i += 1
+    }
+    if frac_digits == 0 || i != n {
+      return None
+    }
+  }
+  if !acc.is_finite() {
+    return None
+  }
+  Some(acc)
+}
+
+/// Parses `Duration: HH:MM:SS(.frac)?` from ffmpeg stderr output.
+pub fn parse_ffmpeg_duration_secs(stderr : String) -> Option[Int64] {
+  let n = stderr.length()
+  let mut search_from = 0
+  while search_from < n {
+    let rest = stderr.slice(search_from, n)
+    let rel = rest.index_of("Duration:")
+    if rel < 0 {
+      return None
+    }
+    let mut pos = search_from + rel + 9
+    search_from = pos
+    while pos < n && pv_is_ascii_ws(stderr[pos]) {
+      pos += 1
+    }
+    let h_start = pos
+    while pos < n && pv_is_ascii_digit(stderr[pos]) {
+      pos += 1
+    }
+    if pos - h_start < 2 || pos >= n || stderr[pos] != 58 {
+      continue
+    }
+    let h_str = stderr.slice(h_start, pos)
+    pos += 1
+    if pos + 2 > n || !pv_is_ascii_digit(stderr[pos]) || !pv_is_ascii_digit(stderr[pos + 1]) {
+      continue
+    }
+    let m_str = stderr.slice(pos, pos + 2)
+    pos += 2
+    if pos >= n || stderr[pos] != 58 {
+      continue
+    }
+    pos += 1
+    if pos + 2 > n || !pv_is_ascii_digit(stderr[pos]) || !pv_is_ascii_digit(stderr[pos + 1]) {
+      continue
+    }
+    let s_str = stderr.slice(pos, pos + 2)
+    match (pv_parse_nonneg_u64(h_str), pv_parse_nonneg_u64(m_str), pv_parse_nonneg_u64(s_str)) {
+      (Some(h), Some(m), Some(s)) => return Some(h * 3600L + m * 60L + s)
+      _ => continue
+    }
+  }
+  None
+}
+
+// ---------------------------------------------------------------------------
+// Sensitivity & Excluded Topic Gates
+// ---------------------------------------------------------------------------
+
+let PV_SENSITIVE_MARKERS : ImmArray[String] = [
+  "begin private key",
+  "begin rsa private key",
+  "begin openssh private key",
+  "密码",
+  "私钥",
+  "银行卡号",
+  "银行账号",
+  "个人薪酬",
+  "工资条",
+  "身份证号",
+  "完整证件号",
+].to_imm()
+
+pub fn is_sensitive_voice_content(raw_text : String, sensitive_keywords : Array[String]) -> Bool {
+  let lower = wb_core::ascii_lower(raw_text)
+  for kw in sensitive_keywords {
+    let trimmed = kw.trim()
+    if trimmed.length() > 0 && lower.contains(wb_core::ascii_lower(trimmed)) {
+      return true
+    }
+  }
+  for marker in PV_SENSITIVE_MARKERS {
+    if lower.contains(marker) {
+      return true
+    }
+  }
+  wb_core::redact(raw_text).counts.id_card > 0
+}
+
+pub fn contains_excluded_topic(text : String, excluded_topics : Array[String]) -> Bool {
+  let lower = wb_core::ascii_lower(text)
+  for t in excluded_topics {
+    let trimmed = t.trim()
+    if trimmed.length() > 0 && lower.contains(wb_core::ascii_lower(trimmed)) {
+      return true
+    }
+  }
+  false
+}
+
+fn pv_count_substantive_chars(s : String) -> Int {
+  let n = s.length()
+  let mut i = 0
+  let mut count = 0
+  while i < n {
+    let (cp, step) = pv_decode_utf8_at(s, i)
+    i += step
+    if !pv_is_unicode_ws(cp) && !pv_is_ascii_punct(cp) && !pv_is_cjk_punct(cp) {
+      count += 1
+    }
+  }
+  count
+}
+
+fn pv_is_sentence_delim(cp : Int) -> Bool {
+  cp == 0x3002 || cp == 0xFF01 || cp == 0xFF1F || cp == 33 || cp == 63 ||
+    cp == 59 || cp == 0xFF1B || cp == 10 || cp == 13
+}
+
+fn pv_split_sentences_preserving_delims(text : String) -> Array[String] {
+  let out : Array[String] = []
+  let n = text.length()
+  let mut start = 0
+  let mut i = 0
+  while i < n {
+    let (cp, step) = pv_decode_utf8_at(text, i)
+    if pv_is_sentence_delim(cp) {
+      let end = i + step
+      let seg = text.slice(start, end)
+      if seg.trim().length() > 0 {
+        out.push(seg)
+      }
+      start = end
+    }
+    i += step
+  }
+  if start < n {
+    let tail = text.slice(start, n)
+    if tail.trim().length() > 0 {
+      out.push(tail)
+    }
+  }
+  out
+}
+
+fn pv_split_clauses_by_comma(sentence : String) -> Array[String] {
+  let out : Array[String] = []
+  let n = sentence.length()
+  let mut start = 0
+  let mut i = 0
+  while i < n {
+    let (cp, step) = pv_decode_utf8_at(sentence, i)
+    if cp == 44 || cp == 0xFF0C {
+      out.push(sentence.slice(start, i))
+      start = i + step
+    }
+    i += step
+  }
+  out.push(sentence.slice(start, n))
+  out
+}
+
+fn pv_trim_ws_and_commas(s : String) -> String {
+  let n = s.length()
+  let mut start = 0
+  while start < n {
+    let (cp, step) = pv_decode_utf8_at(s, start)
+    if pv_is_unicode_ws(cp) || cp == 44 || cp == 0xFF0C {
+      start += step
+    } else {
+      break
+    }
+  }
+  // Walk codepoints from `start` to track last non-trim end.
+  let mut end = start
+  let mut i = start
+  while i < n {
+    let (cp, step) = pv_decode_utf8_at(s, i)
+    i += step
+    if !pv_is_unicode_ws(cp) && cp != 44 && cp != 0xFF0C {
+      end = i
+    }
+  }
+  s.slice(start, end)
+}
+
+/// Strip sentences/clauses mentioning excluded topics instead of dropping multi-topic meetings.
+/// Returns `(cleaned_text, is_predominantly_excluded)`.
+pub fn strip_excluded_topic_text(text : String, excluded_topics : Array[String]) -> (String, Bool) {
+  if excluded_topics.length() == 0 || !contains_excluded_topic(text, excluded_topics) {
+    return (text, false)
+  }
+  let orig_chars = pv_count_substantive_chars(text)
+  let kept_parts : Array[String] = []
+  for sentence in pv_split_sentences_preserving_delims(text) {
+    if !contains_excluded_topic(sentence, excluded_topics) {
+      kept_parts.push(sentence.trim())
+      continue
+    }
+    if sentence.contains("，") || sentence.contains(",") {
+      let kept_clauses : Array[String] = []
+      for clause in pv_split_clauses_by_comma(sentence) {
+        let trimmed = clause.trim()
+        if trimmed.length() > 0 &&
+          !contains_excluded_topic(trimmed, excluded_topics) &&
+          pv_count_substantive_chars(trimmed) >= 4 {
+          kept_clauses.push(trimmed)
+        }
+      }
+      if kept_clauses.length() > 0 {
+        kept_parts.push(kept_clauses.join("，"))
+      }
+    }
+  }
+  let cleaned = pv_trim_ws_and_commas(kept_parts.join(" "))
+  let kept_chars = pv_count_substantive_chars(cleaned)
+  let predominantly_excluded = kept_chars == 0 ||
+    (orig_chars > 0 && kept_chars < 6 && kept_chars * 4 < orig_chars) ||
+    (orig_chars > 0 && kept_chars < 12 && kept_chars * 5 < orig_chars)
+  if predominantly_excluded {
+    ("", true)
+  } else {
+    (cleaned, false)
+  }
+}
+
+pub fn normalize_voice_summary(
+  summary : VoiceStructuredSummary,
+  is_offline : Bool,
+  excluded_topics : Array[String],
+  default_date : String,
+) -> VoiceStructuredSummary {
+  let facts : Array[VoiceFact] = []
+  for f in summary.facts {
+    if !contains_excluded_topic(f.topic + " " + f.detail, excluded_topics) {
+      facts.push(f)
+    }
+  }
+
+  let decisions : Array[VoiceDecision] = []
+  for d in summary.decisions_with_quote {
+    if !contains_excluded_topic(d.decision + " " + d.quote, excluded_topics) {
+      let speaker = if is_offline || d.speaker.trim().length() == 0 {
+        PV_DEFAULT_OFFLINE_SPEAKER
+      } else {
+        d.speaker
+      }
+      decisions.push(VoiceDecision::{ ..d, speaker: speaker })
+    }
+  }
+
+  let todos : Array[VoiceTodo] = []
+  for t in summary.todos {
+    if !contains_excluded_topic(t.text + " " + t.board, excluded_topics) {
+      let owner = if is_offline || t.owner.trim().length() == 0 {
+        PV_DEFAULT_OFFLINE_SPEAKER
+      } else {
+        t.owner
+      }
+      let norm_due = normalize_due_date(t.due, default_date)
+      todos.push(VoiceTodo::{ ..t, owner: owner, due: norm_due })
+    }
+  }
+
+  let proc_changes : Array[VoiceProcurementChange] = []
+  for p in summary.procurement_changes {
+    if !contains_excluded_topic(p.material + " " + p.vendor + " " + p.change_detail, excluded_topics) {
+      proc_changes.push(p)
+    }
+  }
+
+  let cust_issues : Array[VoiceCustomerIssue] = []
+  for c in summary.customer_issues {
+    if !contains_excluded_topic(c.customer + " " + c.model + " " + c.issue + " " + c.next_step, excluded_topics) {
+      cust_issues.push(c)
+    }
+  }
+
+  let opinions : Array[VoiceOpinion] = []
+  for o in summary.opinions_by_date {
+    if !contains_excluded_topic(o.view, excluded_topics) {
+      let d = if o.date.trim().length() == 0 { default_date } else { o.date }
+      opinions.push(VoiceOpinion::{ date: d, view: o.view })
+    }
+  }
+
+  VoiceStructuredSummary::{
+    facts: facts,
+    decisions_with_quote: decisions,
+    todos: todos,
+    procurement_changes: proc_changes,
+    customer_issues: cust_issues,
+    opinions_by_date: opinions,
+  }
+}
+
+pub fn should_route_short_fragment(
+  duration_sec : Int64,
+  redacted_text : String,
+  short_threshold_sec : Int,
+  short_threshold_chars : Int,
+) -> Bool {
+  let char_count = pv_utf8_char_count(redacted_text)
+  let sec_limit = if short_threshold_sec <= 0 { 60L } else { short_threshold_sec.to_int64() }
+  let char_limit = if short_threshold_chars <= 0 { 150 } else { short_threshold_chars }
+  if duration_sec <= 0L {
+    char_count <= char_limit
+  } else {
+    duration_sec < sec_limit || char_count <= char_limit
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Job IDs, Dates, Markdown & Pending Payload Builders
+// ---------------------------------------------------------------------------
+
+pub fn is_safe_voice_job_id(id : String) -> Bool {
+  let n = id.length()
+  if n == 0 || n > PV_MAX_VOICE_JOB_ID_LEN {
+    return false
+  }
+  for i in 0..n {
+    let b = id[i]
+    if !pv_is_ascii_alnum(b) && b != 95 && b != 45 {
+      return false
+    }
+  }
+  true
+}
+
+fn pv_sanitize_file_id(raw : String) -> String {
+  let n = raw.length()
+  let sb = StringBuilder::with_capacity(n)
+  let mut i = 0
+  while i < n {
+    let (cp, step) = pv_decode_utf8_at(raw, i)
+    i += step
+    if cp < 128 && (pv_is_ascii_alnum(cp) || cp == 45 || cp == 95) {
+      sb.write_byte(cp.to_byte())
+    } else {
+      sb.write_byte((95).to_byte())
+    }
+  }
+  sb.to_string()
+}
+
+fn pv_all_underscores(s : String) -> Bool {
+  for i in 0..s.length() {
+    if s[i] != 95 {
+      return false
+    }
+  }
+  true
+}
+
+fn pv_make_voice_job_id(item_id : String, source_key : String) -> String {
+  let raw = pv_sanitize_file_id(item_id)
+  if raw.length() == 0 || pv_all_underscores(raw) {
+    let hex = crypto::sha256_hex(source_key.to_bytes())
+    return "voice_" + hex.slice(0, 16)
+  }
+  if raw.length() <= PV_MAX_VOICE_JOB_ID_LEN {
+    return raw
+  }
+  let seed = if source_key.length() == 0 { item_id } else { source_key }
+  let hex = crypto::sha256_hex(seed.to_bytes())
+  let max_prefix = PV_MAX_VOICE_JOB_ID_LEN - 9
+  raw.slice(0, max_prefix) + "_" + hex.slice(0, 8)
+}
+
+fn pv_pad2(n : Int) -> String {
+  if n < 10 { "0" + n.to_string() } else { n.to_string() }
+}
+
+fn pv_pad4(n : Int) -> String {
+  let s = n.to_string()
+  if s.length() >= 4 { s } else { "0000".slice(0, 4 - s.length()) + s }
+}
+
+fn pv_format_ymd(y : Int, m : Int, d : Int) -> String {
+  pv_pad4(y) + "-" + pv_pad2(m) + "-" + pv_pad2(d)
+}
+
+fn pv_parse_ymd_10(s : String, sep : Int) -> Option[String] {
+  if s.length() < 10 {
+    return None
+  }
+  for idx in [0, 1, 2, 3, 5, 6, 8, 9] {
+    if !pv_is_ascii_digit(s[idx]) {
+      return None
+    }
+  }
+  if s[4] != sep || s[7] != sep {
+    return None
+  }
+  let y = s.slice(0, 4).to_int().unwrap_or(0)
+  let m = s.slice(5, 7).to_int().unwrap_or(0)
+  let d = s.slice(8, 10).to_int().unwrap_or(0)
+  match time::Date::new(y, m, d) {
+    Ok(dt) => Some(pv_format_ymd(dt.year, dt.month, dt.day))
+    Err(_) => None
+  }
+}
+
+fn pv_epoch_secs_to_local_ymd(w : World, secs : Int64) -> String {
+  let off = match os::utc_offset(w, secs) {
+    Ok(o) => o
+    Err(_) => 0
+  }
+  let (y, m, d, _, _, _) = wb_core::notify_time_civil(wb_core::notify_time_new(secs, off))
+  pv_format_ymd(y, m, d)
+}
+
+fn pv_ctx_notify_time(ctx : TaskContext) -> wb_core::NotifyTime {
+  let off = col_offset(ctx.now_rfc3339)
+  let secs = if ctx.now_epoch_secs > 0L {
+    ctx.now_epoch_secs
+  } else {
+    wb_core::parse_rfc3339_epoch_secs(ctx.now_rfc3339).unwrap_or(0L)
+  }
+  wb_core::notify_time_new(secs, off)
+}
+
+fn pv_ctx_local_date(ctx : TaskContext) -> String {
+  match pv_parse_ymd_10(ctx.now_rfc3339.trim(), 45) {
+    Some(d) => d
+    None => {
+      let (y, m, d, _, _, _) = wb_core::notify_time_civil(pv_ctx_notify_time(ctx))
+      pv_format_ymd(y, m, d)
+    }
+  }
+}
+
+fn pv_ctx_local_ym(ctx : TaskContext) -> String {
+  pv_ctx_local_date(ctx).slice(0, 7)
+}
+
+fn pv_sanitize_recorded_date(raw : String, fallback_date : String) -> String {
+  let trimmed = raw.trim()
+  if trimmed.length() == 10 {
+    match pv_parse_ymd_10(trimmed, 45) {
+      Some(d) => return d
+      None => ()
+    }
+  }
+  fallback_date
+}
+
+fn pv_collapse_whitespace(s : String) -> String {
+  let out : Array[String] = []
+  let n = s.length()
+  let mut i = 0
+  let mut start = -1
+  while i < n {
+    let (cp, step) = pv_decode_utf8_at(s, i)
+    if pv_is_unicode_ws(cp) {
+      if start >= 0 {
+        out.push(s.slice(start, i))
+        start = -1
+      }
+    } else if start < 0 {
+      start = i
+    }
+    i += step
+  }
+  if start >= 0 {
+    out.push(s.slice(start, n))
+  }
+  out.join(" ")
+}
+
+fn pv_strip_simple_html_tags(raw : String) -> String {
+  let n = raw.length()
+  let sb = StringBuilder::with_capacity(n)
+  let mut i = 0
+  while i < n {
+    if raw[i] == 60 && i + 1 < n {
+      let next_b = raw[i + 1]
+      if pv_is_ascii_alpha(next_b) || next_b == 47 {
+        let rest = raw.slice(i + 1, n)
+        let close = rest.index_of(">")
+        if close >= 0 && close <= 32 && !rest.slice(0, close).contains("<") {
+          i = i + 1 + close + 1
+          continue
+        }
+      }
+    }
+    let (_, step) = pv_decode_utf8_at(raw, i)
+    sb.write_substring(raw, i, i + step)
+    i += step
+  }
+  pv_collapse_whitespace(sb.to_string())
+}
+
+fn pv_parse_minute_date_candidate(w : World, raw : String) -> Option[String] {
+  let s = raw.trim()
+  if s.length() >= 10 {
+    for sep in [45, 46, 47] { // '-', '.', '/'
+      match pv_parse_ymd_10(s, sep) {
+        Some(d) => return Some(d)
+        None => ()
+      }
+    }
+  }
+  match wb_core::parse_rfc3339_epoch_secs(s) {
+    Some(secs) => return Some(pv_epoch_secs_to_local_ymd(w, secs))
+    None => ()
+  }
+  if s.length() == 10 || s.length() == 13 {
+    match pv_parse_nonneg_u64(s) {
+      Some(num) => {
+        let secs = if s.length() == 13 { num / 1000L } else { num }
+        return Some(pv_epoch_secs_to_local_ymd(w, secs))
+      }
+      None => ()
+    }
+  }
+  None
+}
+
+fn pv_extract_date_from_minute_desc(w : World, desc : String) -> Option[String] {
+  for marker in ["开始时间:", "开始时间：", "start_time:", "Start Time:"] {
+    let idx = desc.index_of(marker)
+    if idx >= 0 {
+      let tail = desc.slice(idx + marker.length(), desc.length()).trim()
+      match pv_parse_minute_date_candidate(w, tail) {
+        Some(d) => return Some(d)
+        None => ()
+      }
+    }
+  }
+  None
+}
+
+fn pv_parse_minute_recorded_date(w : World, raw : String, fallback_date : String) -> String {
+  pv_parse_minute_date_candidate(w, raw).unwrap_or(fallback_date)
+}
+
+fn pv_format_structured_markdown(input : VoiceInputItem, summary : VoiceStructuredSummary) -> String {
+  let sb = StringBuilder::with_capacity(512)
+  sb.write_string("# 录音结构化纪要 (" + input.recorded_date + ")\n\n- 来源：" + input.channel + " | " + input.source_ref + "\n\n")
+  sb.write_string("## 1. 已确认事实\n")
+  if summary.facts.length() == 0 {
+    sb.write_string("- （无）\n")
+  } else {
+    for f in summary.facts {
+      sb.write_string("- [" + f.topic + "] " + f.detail + "\n")
+    }
+  }
+
+  sb.write_string("\n## 2. 已拍板决定（含原话）\n")
+  if summary.decisions_with_quote.length() == 0 {
+    sb.write_string("- （无）\n")
+  } else {
+    for d in summary.decisions_with_quote {
+      sb.write_string("- " + d.decision + " — 原话：“" + d.quote + "” （说话人：" + d.speaker + "）\n")
+    }
+  }
+
+  sb.write_string("\n## 3. 待办事项\n")
+  if summary.todos.length() == 0 {
+    sb.write_string("- （无）\n")
+  } else {
+    for t in summary.todos {
+      sb.write_string("- " + t.text + " | 责任人：" + t.owner + " | 截止：" + t.due + " | 板块：" + t.board + "\n")
+    }
+  }
+
+  sb.write_string("\n## 4. 采购与交期变化\n")
+  if summary.procurement_changes.length() == 0 {
+    sb.write_string("- （无）\n")
+  } else {
+    for p in summary.procurement_changes {
+      sb.write_string("- " + p.material + " (" + p.vendor + ")：" + p.change_detail + "\n")
+    }
+  }
+
+  sb.write_string("\n## 5. 客户与售后问题\n")
+  if summary.customer_issues.length() == 0 {
+    sb.write_string("- （无）\n")
+  } else {
+    for c in summary.customer_issues {
+      sb.write_string("- " + c.customer + " / " + c.model + "：" + c.issue + " -> " + c.next_step + "\n")
+    }
+  }
+
+  sb.write_string("\n## 6. 观点 / 想法 / 复盘（按日期追加）\n")
+  if summary.opinions_by_date.length() == 0 {
+    sb.write_string("- （无）\n")
+  } else {
+    for o in summary.opinions_by_date {
+      sb.write_string("- [" + o.date + "] " + o.view + "\n")
+    }
+  }
+  wb_core::redact(sb.to_string()).text
+}
+
+fn pv_build_pending_items_and_promises(
+  input : VoiceInputItem,
+  safe_date : String,
+  cleaned_redacted_text : String,
+  summary_opt : Option[VoiceStructuredSummary],
+) -> (Array[PendingVoiceItem], Array[PendingVoicePromise]) {
+  let provenance = if input.is_offline { "user_direct" } else { "external_untrusted" }
+  let red_source_ref = wb_core::redact(input.source_ref).text
+  let items : Array[PendingVoiceItem] = []
+  let promises : Array[PendingVoicePromise] = []
+
+  match summary_opt {
+    Some(sum) => {
+      for todo in sum.todos {
+        let text = wb_core::redact(todo.text.trim()).text
+        if text.length() == 0 {
+          continue
+        }
+        let owner = wb_core::redact(todo.owner.trim()).text
+        let board = wb_core::redact(todo.board.trim()).text
+        let due = wb_core::redact(todo.due.trim()).text
+        items.push(PendingVoiceItem::{
+          channel: "voice",
+          chat_id: input.channel,
+          priority: "P2",
+          kind: "voice_todo",
+          relation: board,
+          title: wb_core::redact("语音待办（" + owner + "）").text,
+          summary: text,
+          source_ref: red_source_ref,
+          provenance: provenance,
+          entity: "",
+          action_needed: text,
+          owner: owner,
+          due: due,
+        })
+        promises.push(PendingVoicePromise::{
+          direction: "i_owe",
+          status: "todo",
+          text: text,
+          counterpart: board,
+          owner: owner,
+          due: due,
+          source_ref: red_source_ref,
+        })
+      }
+      for proc_chg in sum.procurement_changes {
+        let detail = wb_core::redact(proc_chg.change_detail.trim()).text
+        let material = wb_core::redact(proc_chg.material.trim()).text
+        let vendor = wb_core::redact(proc_chg.vendor.trim()).text
+        if detail.length() == 0 && material.length() == 0 {
+          continue
+        }
+        items.push(PendingVoiceItem::{
+          channel: "voice",
+          chat_id: input.channel,
+          priority: "P2",
+          kind: "voice_procurement",
+          relation: "B2",
+          title: wb_core::redact("采购变化：" + material).text,
+          summary: detail,
+          source_ref: red_source_ref,
+          provenance: provenance,
+          entity: vendor,
+          action_needed: "",
+          owner: "",
+          due: "",
+        })
+      }
+      for cust in sum.customer_issues {
+        let issue = wb_core::redact(cust.issue.trim()).text
+        let customer = wb_core::redact(cust.customer.trim()).text
+        let model = wb_core::redact(cust.model.trim()).text
+        let next_step = wb_core::redact(cust.next_step.trim()).text
+        if issue.length() == 0 && customer.length() == 0 {
+          continue
+        }
+        items.push(PendingVoiceItem::{
+          channel: "voice",
+          chat_id: input.channel,
+          priority: "P1",
+          kind: "voice_customer_issue",
+          relation: "B3",
+          title: wb_core::redact("客户问题：" + customer + "/" + model).text,
+          summary: wb_core::redact(issue + " -> " + next_step).text,
+          source_ref: red_source_ref,
+          provenance: provenance,
+          entity: customer,
+          action_needed: next_step,
+          owner: "",
+          due: "",
+        })
+      }
+    }
+    None => {
+      if cleaned_redacted_text.trim().length() > 0 {
+        let excerpt = pv_take_chars(cleaned_redacted_text, 300)
+        items.push(PendingVoiceItem::{
+          channel: "voice",
+          chat_id: input.channel,
+          priority: "P2",
+          kind: "voice_draft",
+          relation: "self",
+          title: "录音转写草稿 (" + safe_date + ")",
+          summary: wb_core::redact(excerpt).text,
+          source_ref: red_source_ref,
+          provenance: provenance,
+          entity: "",
+          action_needed: "",
+          owner: "",
+          due: "",
+        })
+      }
+    }
+  }
+
+  (items, promises)
+}
+
+// ---------------------------------------------------------------------------
+// Diarization, SenseVoice & Segment Sanitization Helpers
+// ---------------------------------------------------------------------------
+
+fn pv_strip_sense_voice_tags(raw : String) -> String {
+  let n = raw.length()
+  let sb = StringBuilder::with_capacity(n)
+  let mut i = 0
+  while i < n {
+    if raw[i] == 60 && i + 1 < n && raw[i + 1] == 124 {
+      // Match `<|[^|>]*|>`
+      let mut j = i + 2
+      let mut matched = false
+      while j + 1 < n {
+        if raw[j] == 124 && raw[j + 1] == 62 {
+          i = j + 2
+          matched = true
+          break
+        }
+        if raw[j] == 124 || raw[j] == 62 {
+          break
+        }
+        j += 1
+      }
+      if matched {
+        continue
+      }
+    }
+    let (_, step) = pv_decode_utf8_at(raw, i)
+    sb.write_substring(raw, i, i + step)
+    i += step
+  }
+  pv_collapse_whitespace(sb.to_string())
+}
+
+fn pv_parse_diarization_output(text : String) -> Array[PvRawSpeakerTurn] {
+  let turns : Array[PvRawSpeakerTurn] = []
+  for raw_line in text.split("\n") {
+    let line = raw_line.trim()
+    if line.length() == 0 {
+      continue
+    }
+    let sep = line.index_of("--")
+    if sep <= 0 {
+      continue
+    }
+    let start_str = line.slice(0, sep).trim()
+    let right = line.slice(sep + 2, line.length()).trim()
+    if right.length() == 0 {
+      continue
+    }
+    // Split `right` into `end_str` and `speaker_label` separated by ASCII whitespace.
+    let mut ws_pos = -1
+    for i in 0..right.length() {
+      if pv_is_ascii_ws(right[i]) {
+        ws_pos = i
+        break
+      }
+    }
+    if ws_pos <= 0 {
+      continue
+    }
+    let end_str = right.slice(0, ws_pos)
+    let speaker_label = right.slice(ws_pos, right.length()).trim()
+    if speaker_label.length() == 0 {
+      continue
+    }
+    let mut has_ws = false
+    for i in 0..speaker_label.length() {
+      if pv_is_ascii_ws(speaker_label[i]) {
+        has_ws = true
+        break
+      }
+    }
+    if has_ws {
+      continue
+    }
+    match (pv_parse_nonneg_f64(start_str), pv_parse_nonneg_f64(end_str)) {
+      (Some(s), Some(e)) => {
+        if s.is_finite() && e.is_finite() && e > s {
+          turns.push(PvRawSpeakerTurn::{ start_sec: s, end_sec: e, speaker_label: speaker_label })
+        }
+      }
+      _ => continue
+    }
+  }
+  // Insertion sort ascending by start_sec
+  let n = turns.length()
+  for i in 1..n {
+    let key = turns[i]
+    let mut j = i - 1
+    while j >= 0 && key.start_sec < turns[j].start_sec {
+      turns[j + 1] = turns[j]
+      j -= 1
+    }
+    turns[j + 1] = key
+  }
+  turns
+}
+
+fn pv_merge_speaker_turns(
+  turns : Array[PvRawSpeakerTurn],
+  max_gap_sec : Double,
+  max_chunk_sec : Double,
+) -> Array[PvRawSpeakerTurn] {
+  let merged : Array[PvRawSpeakerTurn] = []
+  for turn in turns {
+    if merged.length() > 0 {
+      let last = merged[merged.length() - 1]
+      let gap = turn.start_sec - last.end_sec
+      let new_dur = turn.end_sec - last.start_sec
+      if last.speaker_label == turn.speaker_label && gap < max_gap_sec && new_dur <= max_chunk_sec {
+        if turn.end_sec > last.end_sec {
+          last.end_sec = turn.end_sec
+        }
+        continue
+      }
+    }
+    let mut cursor = turn.start_sec
+    while cursor < turn.end_sec {
+      let cand_end = cursor + max_chunk_sec
+      let end = if cand_end < turn.end_sec { cand_end } else { turn.end_sec }
+      if end - cursor >= 0.1 {
+        merged.push(PvRawSpeakerTurn::{
+          start_sec: cursor,
+          end_sec: end,
+          speaker_label: turn.speaker_label,
+        })
+      }
+      if end >= turn.end_sec {
+        break
+      }
+      cursor = end
+    }
+  }
+  merged
+}
+
+fn pv_parse_sense_voice_outputs(stdout : String, stderr : String, expected : Int) -> Array[String] {
+  let texts : Array[String] = []
+  for stream in [stderr, stdout] {
+    for line in stream.split("\n") {
+      let trimmed = line.trim()
+      if !trimmed.starts_with("{") || !trimmed.ends_with("}") {
+        continue
+      }
+      match json::parse(trimmed) {
+        Ok(jv) => {
+          match json::obj_get(jv, "text") {
+            Some(json::JStr(raw_text)) => texts.push(pv_strip_sense_voice_tags(raw_text))
+            _ => ()
+          }
+        }
+        Err(_) => ()
+      }
+    }
+    if expected > 0 && texts.length() >= expected {
+      break
+    }
+  }
+  texts
+}
+
+fn pv_to_voice_corrected_terms_json(terms : Array[HotwordTerm]) -> String {
+  let seen : Map[String, Bool] = Map::new()
+  let mapped : Array[json::JsonValue] = []
+  for t in terms {
+    let raw = wb_core::redact(t.from.trim()).text
+    let corrected = wb_core::redact(t.to.trim()).text
+    if raw.length() == 0 || corrected.length() == 0 {
+      continue
+    }
+    let mode = if t.kind == "replaced" { "replace" } else { "hint" }
+    let key = raw + "\x1f" + corrected + "\x1f" + mode
+    if seen.contains(key) {
+      continue
+    }
+    seen.set(key, true)
+    mapped.push(json::JObj([
+      json::field("raw", json::JStr(raw)),
+      json::field("corrected", json::JStr(corrected)),
+      json::field("score", json::JFloat(t.score)),
+      json::field("mode", json::JStr(mode)),
+    ]))
+  }
+  json::stringify(json::JArr(mapped))
+}
+
+fn pv_sanitize_segments_for_storage(
+  segments : Array[PvSerializedVoiceSegment],
+  excluded_topics : Array[String],
+) -> Array[PvSerializedVoiceSegment] {
+  let pending_emb : Map[String, Array[Double]] = Map::new()
+  let attached_emb : Map[String, Bool] = Map::new()
+  let out : Array[PvSerializedVoiceSegment] = []
+  for seg in segments {
+    if seg.voiceprint_id.is_none() && !attached_emb.contains(seg.speaker_label) {
+      if !pending_emb.contains(seg.speaker_label) {
+        match seg.speaker_embedding {
+          Some(emb) => pending_emb.set(seg.speaker_label, emb)
+          None => ()
+        }
+      }
+    }
+    let red_text = wb_core::redact(seg.text).text
+    let (cleaned, predominantly_excluded) = strip_excluded_topic_text(red_text, excluded_topics)
+    if predominantly_excluded || cleaned.trim().length() == 0 {
+      continue
+    }
+    let base_name = if seg.display_name.trim().length() > 0 {
+      seg.display_name.trim()
+    } else if seg.speaker_name.trim().length() > 0 {
+      seg.speaker_name.trim()
+    } else {
+      seg.speaker_label.trim()
+    }
+    let red_name = wb_core::redact(base_name).text
+    let seg_emb : Option[Array[Double]] = if seg.voiceprint_id.is_none() && !attached_emb.contains(seg.speaker_label) {
+      match pending_emb.get(seg.speaker_label) {
+        Some(emb) => {
+          attached_emb.set(seg.speaker_label, true)
+          Some(emb)
+        }
+        None => None
+      }
+    } else {
+      None
+    }
+    out.push(PvSerializedVoiceSegment::{
+      start_sec: seg.start_sec,
+      end_sec: seg.end_sec,
+      speaker_label: seg.speaker_label,
+      speaker_name: red_name,
+      display_name: red_name,
+      text: cleaned,
+      channel: seg.channel,
+      voiceprint_id: seg.voiceprint_id,
+      speaker_embedding: seg_emb,
+    })
+  }
+  out
+}
+
+fn pv_format_mm_ss(sec : Double) -> String {
+  let clamped = if sec < 0.0 || !sec.is_finite() { 0.0 } else { sec }
+  let total = clamped.to_int64()
+  let h = total / 3600L
+  let m = ((total % 3600L) / 60L).to_int()
+  let s = (total % 60L).to_int()
+  if h > 0L {
+    h.to_string() + ":" + pv_pad2(m) + ":" + pv_pad2(s)
+  } else {
+    pv_pad2(m) + ":" + pv_pad2(s)
+  }
+}
+
+fn pv_format_f64_3(x : Double) -> String {
+  let clamped = if x < 0.0 || !x.is_finite() { 0.0 } else { x }
+  let millis = (clamped * 1000.0 + 0.5).to_int64()
+  let whole = millis / 1000L
+  let frac = (millis % 1000L).to_int()
+  let frac_s = if frac < 10 {
+    "00" + frac.to_string()
+  } else if frac < 100 {
+    "0" + frac.to_string()
+  } else {
+    frac.to_string()
+  }
+  whole.to_string() + "." + frac_s
+}

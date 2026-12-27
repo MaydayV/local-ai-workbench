@@ -1,0 +1,189 @@
+import "json"
+import "wb_core"
+import "fetch"
+import "url"
+
+let INV_MCP_VERSION : String = "2025-11-25"
+
+struct InvMcp {
+  endpoint : String
+  mut session : String
+  mut next_id : Int64
+  mut account : String
+  mut instance : String
+  mut generation : String
+  conversation : String
+  download : Bool
+}
+
+fn inv_mcp_endpoint(raw : String) -> Result[String,wb_core::CoreError] {
+  let u = match url::Url::parse(raw) {
+    Ok(v) => v
+    Err(_) => return Err(wb_core::SsrfBlocked("invalid wechat mcp_url"))
+  }
+  if !["http","https"].contains(u.scheme()) || !wb_core::is_loopback_host(u.host_str().unwrap_or("")) ||
+     !u.username().is_empty() || u.password().is_some() {
+    return Err(wb_core::SsrfBlocked("wechat mcp_url must be a loopback HTTP(S) URL without credentials"))
+  }
+  // Pass the validated, canonical authority to the HTTP parser, never the original input.
+  Ok(u.scheme()+"://"+u.host_and_port()+u.path()+u.search())
+}
+
+fn inv_mcp_rpc(text : String, content_type : String) -> Result[json::JsonValue,wb_core::CoreError] {
+  let mut rpc = json::JNull
+  if content_type.contains("text/event-stream") || text.trim().starts_with("event:") || text.trim().starts_with("data:") {
+    for line in text.split("\n") {
+      let s = line.trim()
+      if !s.starts_with("data:") { continue }
+      let msg = col_json(s.slice(5,s.length()).trim())
+      if !(col_get(msg,"result") is json::JNull) || !(col_get(msg,"error") is json::JNull) { rpc = msg }
+    }
+  } else { rpc = col_json(text) }
+  let error = col_get(rpc,"error")
+  if !(error is json::JNull) {
+    return Err(wb_core::Proc("wechat MCP RPC error: "+wb_core::redact(json::stringify(error)).text))
+  }
+  let result = col_get(rpc,"result")
+  if result is json::JNull { return Err(wb_core::Proc("wechat MCP missing JSON-RPC result")) }
+  Ok(result)
+}
+
+fn inv_mcp_post(w : World, mcp : InvMcp, method : String, params : json::JsonValue) -> Result[json::JsonValue,wb_core::CoreError] {
+  let notify = method == "notifications/initialized"
+  let fields = [json::field("jsonrpc",json::JStr("2.0")),json::field("method",json::JStr(method))]
+  if !notify {
+    fields.push(json::field("id",json::JInt(mcp.next_id)))
+    mcp.next_id += 1L
+    fields.push(json::field("params",params))
+  }
+  let req = fetch::request("POST",mcp.endpoint)
+  fetch::allow_http(req)
+  fetch::no_proxy(req)
+  fetch::no_redirects(req)
+  req.timeout_ms = 30000
+  req.connect_timeout_ms = 30000
+  req.read_timeout_ms = 30000
+  req.max_body_bytes = 8388608L
+  let headers = [("Accept","application/json, text/event-stream"),("Content-Type","application/json"),("Mcp-Protocol-Version",INV_MCP_VERSION)]
+  if !mcp.session.is_empty() { headers.push(("Mcp-Session-Id",mcp.session)) }
+  for h in headers {
+    if fetch::set_header(req,h.0,h.1).is_err() { return Err(wb_core::Proc("invalid wechat MCP header")) }
+  }
+  fetch::set_body_string(req,json::stringify(json::JObj(fields)))
+  let resp = match fetch::send(w,req) {
+    Ok(r) => r
+    Err(e) => return Err(wb_core::Proc("wechat MCP "+method+" failed: "+fetch::kind_name(e.kind)))
+  }
+  if resp.status < 200 || resp.status >= 300 {
+    return Err(wb_core::Proc("wechat MCP "+method+" returned status "+resp.status.to_string()))
+  }
+  if notify { return Ok(json::JNull) }
+  let sid = fetch::header(resp,"mcp-session-id").unwrap_or("").trim()
+  if !sid.is_empty() { mcp.session = sid }
+  inv_mcp_rpc(fetch::text(resp),fetch::header(resp,"content-type").unwrap_or(""))
+}
+
+fn inv_mcp_blob(v : json::JsonValue) -> Option[String] {
+  if col_get(col_get(v,"resource"),"blob") is json::JStr(b) { return Some(b) }
+  for name in ["content_base64","data","blob"] {
+    if col_get(v,name) is json::JStr(b) { return Some(b) }
+  }
+  None
+}
+
+fn inv_mcp_set(v : json::JsonValue, field : String, value : json::JsonValue) -> Unit {
+  if v is json::JObj(fields) {
+    for i in 0..fields.length() {
+      if fields[i].key == field { fields[i] = json::field(field,value); return }
+    }
+    fields.push(json::field(field,value))
+  }
+}
+
+fn inv_mcp_result(result : json::JsonValue) -> Result[json::JsonValue,wb_core::CoreError] {
+  let content = col_arr(col_get(result,"content"))
+  if col_bool(result,"isError") {
+    for item in content {
+      if col_get(item,"text") is json::JStr(msg) { return Err(wb_core::Proc("wechat MCP tool error: "+wb_core::redact(msg).text)) }
+    }
+    return Err(wb_core::Proc("wechat MCP tool returned isError=true"))
+  }
+  let mut extracted = col_get(result,"structuredContent")
+  let mut image = json::JNull
+  let mut resource = json::JNull
+  for item in content {
+    if extracted is json::JNull { extracted = col_json(col_str(item,"text")) }
+    if resource is json::JNull { resource = col_get(item,"resource") }
+    if (image is json::JNull) && col_str(item,"type") == "image" && col_get(item,"data") is json::JStr(_) {
+      image = item
+    }
+  }
+  if extracted is json::JNull { extracted = result }
+  if inv_mcp_blob(extracted).is_none() && !(resource is json::JNull) { inv_mcp_set(extracted,"resource",resource) }
+  if inv_mcp_blob(extracted).is_none() && !(image is json::JNull) {
+    inv_mcp_set(extracted,"data",col_get(image,"data"))
+    if col_get(extracted,"mimeType") is json::JNull { inv_mcp_set(extracted,"mimeType",col_get(image,"mimeType")) }
+  }
+  Ok(extracted)
+}
+
+fn inv_mcp_call(w : World, mcp : InvMcp, tool : String, args : Array[json::JsonField]) -> Result[json::JsonValue,wb_core::CoreError] {
+  if !["accounts.list","messages.query","messages.read_file","messages.read_media"].contains(tool) {
+    return Err(wb_core::InvalidInput("wechat MCP tool blocked by invoice read-only policy"))
+  }
+  if tool != "accounts.list" {
+    args.push(json::field("account_id",json::JStr(mcp.account)))
+    args.push(json::field("conversation_id",json::JStr(mcp.conversation)))
+    if !mcp.instance.is_empty() { args.push(json::field("instance_id",json::JStr(mcp.instance))) }
+    if !mcp.generation.is_empty() {
+      let gen = match mcp.generation.to_int64() {
+        Some(n) if n >= 0L => json::JInt(n)
+        _ => json::JStr(mcp.generation)
+      }
+      args.push(json::field("login_generation",gen))
+    }
+  }
+  let params = json::JObj([json::field("name",json::JStr(tool)),json::field("arguments",json::JObj(args))])
+  inv_mcp_result(inv_mcp_post(w,mcp,"tools/call",params)?)
+}
+
+fn inv_mcp_start(w : World, endpoint : String, chat : String, download : Bool) -> Result[InvMcp,wb_core::CoreError] {
+  let mcp = InvMcp::{endpoint:inv_mcp_endpoint(endpoint)?,session:"",next_id:1L,
+    account:"",instance:"",generation:"",conversation:chat,download}
+  let params = json::JObj([json::field("protocolVersion",json::JStr(INV_MCP_VERSION)),
+    json::field("capabilities",json::JObj([])),json::field("clientInfo",json::JObj([
+      json::field("name",json::JStr("local-ai-workbench")),json::field("version",json::JStr("0.1.0"))]))])
+  let _ = inv_mcp_post(w,mcp,"initialize",params)?
+  let _ = inv_mcp_post(w,mcp,"notifications/initialized",json::JNull)?
+  let mut account = inv_mcp_call(w,mcp,"accounts.list",[])?
+  let accounts = col_arr(col_get(account,"accounts"))
+  if col_str(account,"account_id").trim().is_empty() && !accounts.is_empty() { account = accounts[0] }
+  mcp.account = col_str(account,"account_id").trim()
+  mcp.instance = col_str(account,"instance_id").trim()
+  mcp.generation = col_scalar(col_get(account,"login_generation")).trim()
+  if mcp.account.is_empty() { return Err(wb_core::Proc("wechat accounts.list returned no active account_id")) }
+  Ok(mcp)
+}
+
+fn inv_mcp_messages(w : World, mcp : InvMcp) -> Result[Array[json::JsonValue],wb_core::CoreError] {
+  let rows : Array[json::JsonValue] = []
+  let cursors : Array[String] = []
+  let mut cursor = ""
+  for _ in 0..5 {
+    let args = [json::field("order",json::JStr("desc")),json::field("page_size",json::JInt(30L))]
+    if cursor.is_empty() { args.push(json::field("recent_count",json::JInt(30L))) }
+    else { args.push(json::field("cursor",json::JStr(cursor))) }
+    let page = inv_mcp_call(w,mcp,"messages.query",args)?
+    if !(page is json::JObj(_)) { return Err(wb_core::Proc("invalid wechat messages.query response")) }
+    match col_alias(page,["messages","items"]) {
+      json::JArr(messages) => rows.extend(messages)
+      json::JNull => ()
+      _ => return Err(wb_core::Proc("invalid wechat messages.query list"))
+    }
+    cursor = col_scalar(col_get(page,"next_cursor")).trim()
+    if cursor.is_empty() || col_get(page,"has_more") is json::JBool(false) { break }
+    if cursors.contains(cursor) { return Err(wb_core::Proc("wechat messages.query repeating cursor detected")) }
+    cursors.push(cursor)
+  }
+  Ok(rows)
+}

@@ -1,0 +1,93 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true
+  },
+  "header": {
+    "template": "purple",
+    "title": {
+      "tag": "plain_text",
+      "content": "🧠 候选偏好规则确认 · #{{rule_id}}"
+    },
+    "subtitle": {
+      "tag": "plain_text",
+      "content": "分桶：{{audience_bucket}} · 类型：{{category}} · 证据数：{{evidence_count}}"
+    }
+  },
+  "body": {
+    "direction": "vertical",
+    "vertical_spacing": "8px",
+    "elements": [
+      {
+        "tag": "markdown",
+        "content": "**规则内容**：{{rule_text}}\n\n**来源说明**：{{source_note}}"
+      },
+      {
+        "tag": "hr"
+      },
+      {
+        "tag": "column_set",
+        "flex_mode": "none",
+        "horizontal_spacing": "8px",
+        "columns": [
+          {
+            "tag": "column",
+            "width": "weighted",
+            "weight": 1,
+            "elements": [
+              {
+                "tag": "button",
+                "text": {
+                  "tag": "plain_text",
+                  "content": "✅ 确认生效"
+                },
+                "type": "primary",
+                "width": "fill",
+                "behaviors": [
+                  {
+                    "type": "callback",
+                    "value": {
+                      "kind": "persona_rule_confirm",
+                      "action": "rule_confirm",
+                      "rule_id": "{{rule_id}}",
+                      "dedup_key": "{{dedup_key}}",
+                      "callback_token": "{{callback_token}}"
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "tag": "column",
+            "width": "weighted",
+            "weight": 1,
+            "elements": [
+              {
+                "tag": "button",
+                "text": {
+                  "tag": "plain_text",
+                  "content": "❌ 拒绝（不再推荐）"
+                },
+                "type": "danger",
+                "width": "fill",
+                "behaviors": [
+                  {
+                    "type": "callback",
+                    "value": {
+                      "kind": "persona_rule_confirm",
+                      "action": "rule_reject",
+                      "rule_id": "{{rule_id}}",
+                      "dedup_key": "{{dedup_key}}",
+                      "callback_token": "{{callback_token}}"
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

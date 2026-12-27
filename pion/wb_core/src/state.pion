@@ -1,0 +1,683 @@
+///| Health state, quarantine, lock resolution, and atomic JSON helpers matching core/src/state.rs (R7, R18).
+
+import "fs"
+import "json"
+import "os"
+import "time"
+
+let HEALTH_HEARTBEAT_FLUSH_SECS : Int64 = 3600L
+let HEALTH_RSS_WARN_MB : Double = 512.0
+let HEALTH_FD_WARN_COUNT : Int = 512
+
+pub struct SourceHealth {
+  pub mut status : String
+  pub mut latest_event_at : String
+  pub mut source_updated_at : String
+  pub mut last_ok_fetched_at : String
+  pub mut last_err : String
+  pub mut consecutive_fails : Int
+  pub mut last_sample : String
+}
+
+pub fn source_health_default() -> SourceHealth {
+  SourceHealth::{
+    status: "",
+    latest_event_at: "",
+    source_updated_at: "",
+    last_ok_fetched_at: "",
+    last_err: "",
+    consecutive_fails: 0,
+    last_sample: "",
+  }
+}
+
+pub fn source_health_clone(s : SourceHealth) -> SourceHealth {
+  SourceHealth::{
+    status: s.status,
+    latest_event_at: s.latest_event_at,
+    source_updated_at: s.source_updated_at,
+    last_ok_fetched_at: s.last_ok_fetched_at,
+    last_err: s.last_err,
+    consecutive_fails: s.consecutive_fails,
+    last_sample: s.last_sample,
+  }
+}
+
+pub fn source_health_semantically_eq(a : SourceHealth, b : SourceHealth) -> Bool {
+  a.status == b.status &&
+  a.latest_event_at == b.latest_event_at &&
+  a.source_updated_at == b.source_updated_at &&
+  a.last_err == b.last_err &&
+  a.consecutive_fails == b.consecutive_fails &&
+  a.last_sample == b.last_sample
+}
+
+pub fn source_health_to_json(s : SourceHealth) -> json::JsonValue {
+  json::JObj([
+    json::field("status", json::JStr(s.status)),
+    json::field("latest_event_at", json::JStr(s.latest_event_at)),
+    json::field("source_updated_at", json::JStr(s.source_updated_at)),
+    json::field("last_ok_fetched_at", json::JStr(s.last_ok_fetched_at)),
+    json::field("last_err", json::JStr(s.last_err)),
+    json::field("consecutive_fails", json::JInt(s.consecutive_fails.to_int64())),
+    json::field("last_sample", json::JStr(s.last_sample)),
+  ])
+}
+
+pub fn source_health_from_json(v : json::JsonValue) -> SourceHealth {
+  SourceHealth::{
+    status: json_opt_str(v, "status", ""),
+    latest_event_at: json_opt_str(v, "latest_event_at", ""),
+    source_updated_at: json_opt_str(v, "source_updated_at", ""),
+    last_ok_fetched_at: json_opt_str(v, "last_ok_fetched_at", ""),
+    last_err: json_opt_str(v, "last_err", ""),
+    consecutive_fails: json_opt_int(v, "consecutive_fails", 0),
+    last_sample: json_opt_str(v, "last_sample", ""),
+  }
+}
+
+pub struct DaemonHealth {
+  pub mut pid : Int
+  pub mut started_at : String
+  pub mut lark_event_pid : Int
+  pub mut lark_event_connected : Bool
+  pub lark_event_subscribers : Map[String, Bool]
+  pub mut lark_event_uptime_sec : Int64
+  pub mut last_reconnect_at : String
+  pub mut last_heartbeat_at : String
+  pub mut rss_mb : Double
+  pub mut fd_count : Int
+}
+
+pub fn daemon_health_default() -> DaemonHealth {
+  DaemonHealth::{
+    pid: 0,
+    started_at: "",
+    lark_event_pid: 0,
+    lark_event_connected: false,
+    lark_event_subscribers: Map::new(),
+    lark_event_uptime_sec: 0L,
+    last_reconnect_at: "",
+    last_heartbeat_at: "",
+    rss_mb: 0.0,
+    fd_count: 0,
+  }
+}
+
+pub fn daemon_health_clone(d : DaemonHealth) -> DaemonHealth {
+  let subs : Map[String, Bool] = Map::new()
+  for k in d.lark_event_subscribers.keys() {
+    match d.lark_event_subscribers.get(k) {
+      Some(v) => subs.set(k, v)
+      None => ()
+    }
+  }
+  DaemonHealth::{
+    pid: d.pid,
+    started_at: d.started_at,
+    lark_event_pid: d.lark_event_pid,
+    lark_event_connected: d.lark_event_connected,
+    lark_event_subscribers: subs,
+    lark_event_uptime_sec: d.lark_event_uptime_sec,
+    last_reconnect_at: d.last_reconnect_at,
+    last_heartbeat_at: d.last_heartbeat_at,
+    rss_mb: d.rss_mb,
+    fd_count: d.fd_count,
+  }
+}
+
+fn bool_map_eq(a : Map[String, Bool], b : Map[String, Bool]) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  for k in a.keys() {
+    match (a.get(k), b.get(k)) {
+      (Some(v), Some(ov)) => if ov != v { return false }
+      _ => return false
+    }
+  }
+  true
+}
+
+pub fn daemon_health_semantically_eq(a : DaemonHealth, b : DaemonHealth) -> Bool {
+  a.pid == b.pid &&
+  a.started_at == b.started_at &&
+  a.lark_event_pid == b.lark_event_pid &&
+  a.lark_event_connected == b.lark_event_connected &&
+  bool_map_eq(a.lark_event_subscribers, b.lark_event_subscribers) &&
+  a.last_reconnect_at == b.last_reconnect_at &&
+  (a.rss_mb > 0.0) == (b.rss_mb > 0.0) &&
+  (a.rss_mb > HEALTH_RSS_WARN_MB) == (b.rss_mb > HEALTH_RSS_WARN_MB) &&
+  (a.fd_count > 0) == (b.fd_count > 0) &&
+  (a.fd_count > HEALTH_FD_WARN_COUNT) == (b.fd_count > HEALTH_FD_WARN_COUNT)
+}
+
+pub fn daemon_health_to_json(d : DaemonHealth) -> json::JsonValue {
+  let fields : Array[json::JsonField] = [
+    json::field("pid", json::JInt(d.pid.to_int64())),
+    json::field("started_at", json::JStr(d.started_at)),
+    json::field("lark_event_pid", json::JInt(d.lark_event_pid.to_int64())),
+    json::field("lark_event_connected", json::JBool(d.lark_event_connected)),
+  ]
+  if d.lark_event_subscribers.length() > 0 {
+    let sub_fields : Array[json::JsonField] = []
+    for k in d.lark_event_subscribers.keys() {
+      match d.lark_event_subscribers.get(k) {
+        Some(v) => sub_fields.push(json::field(k, json::JBool(v)))
+        None => ()
+      }
+    }
+    fields.push(json::field("lark_event_subscribers", json::JObj(sub_fields)))
+  }
+  fields.push(json::field("lark_event_uptime_sec", json::JInt(d.lark_event_uptime_sec)))
+  fields.push(json::field("last_reconnect_at", json::JStr(d.last_reconnect_at)))
+  fields.push(json::field("last_heartbeat_at", json::JStr(d.last_heartbeat_at)))
+  fields.push(json::field("rss_mb", json::JFloat(d.rss_mb)))
+  fields.push(json::field("fd_count", json::JInt(d.fd_count.to_int64())))
+  json::JObj(fields)
+}
+
+pub fn daemon_health_from_json(v : json::JsonValue) -> DaemonHealth {
+  let subs : Map[String, Bool] = Map::new()
+  match json::obj_get(v, "lark_event_subscribers") {
+    Some(json::JObj(entries)) => {
+      for e in entries {
+        match e.value {
+          json::JBool(bv) => subs.set(e.key, bv)
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  DaemonHealth::{
+    pid: json_opt_int(v, "pid", 0),
+    started_at: json_opt_str(v, "started_at", ""),
+    lark_event_pid: json_opt_int(v, "lark_event_pid", 0),
+    lark_event_connected: json_opt_bool(v, "lark_event_connected", false),
+    lark_event_subscribers: subs,
+    lark_event_uptime_sec: json_opt_int64(v, "lark_event_uptime_sec", 0L),
+    last_reconnect_at: json_opt_str(v, "last_reconnect_at", ""),
+    last_heartbeat_at: json_opt_str(v, "last_heartbeat_at", ""),
+    rss_mb: json_opt_double(v, "rss_mb", 0.0),
+    fd_count: json_opt_int(v, "fd_count", 0),
+  }
+}
+
+pub struct ResourceHealth {
+  pub mut rss_mb : Double
+  pub mut open_fds : Int
+}
+
+pub fn resource_health_default() -> ResourceHealth {
+  ResourceHealth::{ rss_mb: 0.0, open_fds: 0 }
+}
+
+pub fn resource_health_semantically_eq(a : ResourceHealth, b : ResourceHealth) -> Bool {
+  (a.rss_mb > 0.0) == (b.rss_mb > 0.0) &&
+  (a.rss_mb > HEALTH_RSS_WARN_MB) == (b.rss_mb > HEALTH_RSS_WARN_MB) &&
+  (a.open_fds > 0) == (b.open_fds > 0) &&
+  (a.open_fds > HEALTH_FD_WARN_COUNT) == (b.open_fds > HEALTH_FD_WARN_COUNT)
+}
+
+pub struct HealthChecks {
+  pub mut tcc_whatsapp_ok : Bool
+  pub mut wechat_mcp_ok : Bool
+  pub mut lark_cli_ok : Bool
+  pub mut gh_ok : Bool
+  pub mut whisper_model_ok : Bool
+  pub mut scys_last_used_at : String
+  pub mut disk_free_gb : Double
+  pub mut db_integrity_ok : Bool
+  pub mut feishu_transport_mode : String
+  pub mut feishu_bot_ok : Bool
+  pub mut feishu_user_oauth_status : String
+  pub mut feishu_user_oauth_expires_at : String
+  pub mut feishu_user_oauth_error : String
+}
+
+pub fn health_checks_default() -> HealthChecks {
+  HealthChecks::{
+    tcc_whatsapp_ok: false,
+    wechat_mcp_ok: false,
+    lark_cli_ok: false,
+    gh_ok: false,
+    whisper_model_ok: false,
+    scys_last_used_at: "",
+    disk_free_gb: 0.0,
+    db_integrity_ok: true,
+    feishu_transport_mode: "",
+    feishu_bot_ok: false,
+    feishu_user_oauth_status: "",
+    feishu_user_oauth_expires_at: "",
+    feishu_user_oauth_error: "",
+  }
+}
+
+pub fn health_checks_eq(a : HealthChecks, b : HealthChecks) -> Bool {
+  a.tcc_whatsapp_ok == b.tcc_whatsapp_ok &&
+  a.wechat_mcp_ok == b.wechat_mcp_ok &&
+  a.lark_cli_ok == b.lark_cli_ok &&
+  a.gh_ok == b.gh_ok &&
+  a.whisper_model_ok == b.whisper_model_ok &&
+  a.scys_last_used_at == b.scys_last_used_at &&
+  a.disk_free_gb == b.disk_free_gb &&
+  a.db_integrity_ok == b.db_integrity_ok &&
+  a.feishu_transport_mode == b.feishu_transport_mode &&
+  a.feishu_bot_ok == b.feishu_bot_ok &&
+  a.feishu_user_oauth_status == b.feishu_user_oauth_status &&
+  a.feishu_user_oauth_expires_at == b.feishu_user_oauth_expires_at &&
+  a.feishu_user_oauth_error == b.feishu_user_oauth_error
+}
+
+pub struct HealthState {
+  pub mut schema_version : Int
+  pub mut updated_at : String
+  pub mut global_paused : Bool
+  pub mut network_online : Bool
+  pub mut offline_since : String
+  pub sources : Map[String, SourceHealth]
+  pub mut daemon : DaemonHealth
+  pub mut checks : HealthChecks
+  pub mut resources : ResourceHealth
+}
+
+pub fn health_state_default() -> HealthState {
+  HealthState::{
+    schema_version: 1,
+    updated_at: "",
+    global_paused: false,
+    network_online: true,
+    offline_since: "",
+    sources: Map::new(),
+    daemon: daemon_health_default(),
+    checks: health_checks_default(),
+    resources: resource_health_default(),
+  }
+}
+
+pub fn health_state_clone(h : HealthState) -> HealthState {
+  let srcs : Map[String, SourceHealth] = Map::new()
+  for k in h.sources.keys() {
+    match h.sources.get(k) {
+      Some(v) => srcs.set(k, source_health_clone(v))
+      None => ()
+    }
+  }
+  HealthState::{
+    schema_version: h.schema_version,
+    updated_at: h.updated_at,
+    global_paused: h.global_paused,
+    network_online: h.network_online,
+    offline_since: h.offline_since,
+    sources: srcs,
+    daemon: daemon_health_clone(h.daemon),
+    checks: HealthChecks::{
+      tcc_whatsapp_ok: h.checks.tcc_whatsapp_ok,
+      wechat_mcp_ok: h.checks.wechat_mcp_ok,
+      lark_cli_ok: h.checks.lark_cli_ok,
+      gh_ok: h.checks.gh_ok,
+      whisper_model_ok: h.checks.whisper_model_ok,
+      scys_last_used_at: h.checks.scys_last_used_at,
+      disk_free_gb: h.checks.disk_free_gb,
+      db_integrity_ok: h.checks.db_integrity_ok,
+      feishu_transport_mode: h.checks.feishu_transport_mode,
+      feishu_bot_ok: h.checks.feishu_bot_ok,
+      feishu_user_oauth_status: h.checks.feishu_user_oauth_status,
+      feishu_user_oauth_expires_at: h.checks.feishu_user_oauth_expires_at,
+      feishu_user_oauth_error: h.checks.feishu_user_oauth_error,
+    },
+    resources: ResourceHealth::{ rss_mb: h.resources.rss_mb, open_fds: h.resources.open_fds },
+  }
+}
+
+pub fn health_state_semantically_eq(a : HealthState, b : HealthState) -> Bool {
+  if a.schema_version != b.schema_version ||
+    a.global_paused != b.global_paused ||
+    a.network_online != b.network_online ||
+    a.offline_since != b.offline_since ||
+    !daemon_health_semantically_eq(a.daemon, b.daemon) ||
+    !health_checks_eq(a.checks, b.checks) ||
+    !resource_health_semantically_eq(a.resources, b.resources) ||
+    a.sources.length() != b.sources.length() {
+    return false
+  }
+  for k in a.sources.keys() {
+    match (a.sources.get(k), b.sources.get(k)) {
+      (Some(v), Some(ov)) => if !source_health_semantically_eq(v, ov) { return false }
+      _ => return false
+    }
+  }
+  true
+}
+
+pub fn health_state_to_json(h : HealthState) -> json::JsonValue {
+  let src_fields : Array[json::JsonField] = []
+  for k in h.sources.keys() {
+    match h.sources.get(k) {
+      Some(v) => src_fields.push(json::field(k, source_health_to_json(v)))
+      None => ()
+    }
+  }
+  let checks_j = json::JObj([
+    json::field("tcc_whatsapp_ok", json::JBool(h.checks.tcc_whatsapp_ok)),
+    json::field("wechat_mcp_ok", json::JBool(h.checks.wechat_mcp_ok)),
+    json::field("lark_cli_ok", json::JBool(h.checks.lark_cli_ok)),
+    json::field("gh_ok", json::JBool(h.checks.gh_ok)),
+    json::field("whisper_model_ok", json::JBool(h.checks.whisper_model_ok)),
+    json::field("scys_last_used_at", json::JStr(h.checks.scys_last_used_at)),
+    json::field("disk_free_gb", json::JFloat(h.checks.disk_free_gb)),
+    json::field("db_integrity_ok", json::JBool(h.checks.db_integrity_ok)),
+    json::field("feishu_transport_mode", json::JStr(h.checks.feishu_transport_mode)),
+    json::field("feishu_bot_ok", json::JBool(h.checks.feishu_bot_ok)),
+    json::field("feishu_user_oauth_status", json::JStr(h.checks.feishu_user_oauth_status)),
+    json::field("feishu_user_oauth_expires_at", json::JStr(h.checks.feishu_user_oauth_expires_at)),
+    json::field("feishu_user_oauth_error", json::JStr(h.checks.feishu_user_oauth_error)),
+  ])
+  let res_j = json::JObj([
+    json::field("rss_mb", json::JFloat(h.resources.rss_mb)),
+    json::field("open_fds", json::JInt(h.resources.open_fds.to_int64())),
+  ])
+  json::JObj([
+    json::field("schema_version", json::JInt(h.schema_version.to_int64())),
+    json::field("updated_at", json::JStr(h.updated_at)),
+    json::field("global_paused", json::JBool(h.global_paused)),
+    json::field("network_online", json::JBool(h.network_online)),
+    json::field("offline_since", json::JStr(h.offline_since)),
+    json::field("sources", json::JObj(src_fields)),
+    json::field("daemon", daemon_health_to_json(h.daemon)),
+    json::field("checks", checks_j),
+    json::field("resources", res_j),
+  ])
+}
+
+pub fn health_state_from_json(v : json::JsonValue) -> Result[HealthState, CoreError] {
+  match v {
+    json::JObj(_) => ()
+    _ => return Err(Json("health state root must be JSON object"))
+  }
+  let srcs : Map[String, SourceHealth] = Map::new()
+  match json::obj_get(v, "sources") {
+    Some(json::JObj(entries)) => {
+      for e in entries {
+        srcs.set(e.key, source_health_from_json(e.value))
+      }
+    }
+    _ => ()
+  }
+  let daemon = match json::obj_get(v, "daemon") {
+    Some(dv) => daemon_health_from_json(dv)
+    None => daemon_health_default()
+  }
+  let checks = match json::obj_get(v, "checks") {
+    Some(cv) => HealthChecks::{
+      tcc_whatsapp_ok: json_opt_bool(cv, "tcc_whatsapp_ok", false),
+      wechat_mcp_ok: json_opt_bool(cv, "wechat_mcp_ok", false),
+      lark_cli_ok: json_opt_bool(cv, "lark_cli_ok", false),
+      gh_ok: json_opt_bool(cv, "gh_ok", false),
+      whisper_model_ok: json_opt_bool(cv, "whisper_model_ok", false),
+      scys_last_used_at: json_opt_str(cv, "scys_last_used_at", ""),
+      disk_free_gb: json_opt_double(cv, "disk_free_gb", 0.0),
+      db_integrity_ok: json_opt_bool(cv, "db_integrity_ok", true),
+      feishu_transport_mode: json_opt_str(cv, "feishu_transport_mode", ""),
+      feishu_bot_ok: json_opt_bool(cv, "feishu_bot_ok", false),
+      feishu_user_oauth_status: json_opt_str(cv, "feishu_user_oauth_status", ""),
+      feishu_user_oauth_expires_at: json_opt_str(cv, "feishu_user_oauth_expires_at", ""),
+      feishu_user_oauth_error: json_opt_str(cv, "feishu_user_oauth_error", ""),
+    }
+    None => health_checks_default()
+  }
+  let resources = match json::obj_get(v, "resources") {
+    Some(rv) => ResourceHealth::{
+      rss_mb: json_opt_double(rv, "rss_mb", 0.0),
+      open_fds: json_opt_int(rv, "open_fds", 0),
+    }
+    None => resource_health_default()
+  }
+  Ok(HealthState::{
+    schema_version: json_opt_int(v, "schema_version", 1),
+    updated_at: json_opt_str(v, "updated_at", ""),
+    global_paused: json_opt_bool(v, "global_paused", false),
+    network_online: json_opt_bool(v, "network_online", true),
+    offline_since: json_opt_str(v, "offline_since", ""),
+    sources: srcs,
+    daemon: daemon,
+    checks: checks,
+    resources: resources,
+  })
+}
+
+pub fn resolve_lock_path(w : World, assistant_home : String, name : String) -> String {
+  let locks_dir = path_join(assistant_home, "locks")
+  let _ = ensure_private_dir(w, locks_dir)
+  let sb = StringBuilder::with_capacity(name.length())
+  for i in 0..name.length() {
+    let c = name[i]
+    if c == 47 || c == 92 {
+      sb.write_byte((95).to_byte()) // '_'
+    } else {
+      sb.write_byte(c.to_byte())
+    }
+  }
+  let sanitized = sb.to_string()
+  let file_name = if sanitized.length() == 0 || sanitized == "." || sanitized == ".." {
+    "state.lock"
+  } else {
+    sanitized
+  }
+  path_join(locks_dir, file_name)
+}
+
+pub fn read_json_value_or_quarantine(w : World, path : String) -> Result[json::JsonValue, CoreError] {
+  if !fs_exists(w, path) {
+    return Err(NotFound("missing state file: " + path))
+  }
+  let raw = match fs::read_to_string(w, path) {
+    Ok(s) => s
+    Err(e) => return Err(Io("read(" + path + "): " + e.message))
+  }
+  match json::parse(raw) {
+    Ok(v) => Ok(v)
+    Err(err) => {
+      let now_ms = clock_now_ms(w)
+      let secs = now_ms / 1000L
+      let mut qpath = path + ".corrupt." + secs.to_string()
+      if fs_exists(w, qpath) {
+        qpath = path + ".corrupt." + secs.to_string() + "." + (now_ms % 1000L).to_string()
+      }
+      let _ = fs::rename(w, path, qpath)
+      Err(CorruptState("quarantined " + path + " to " + qpath + ": " + err))
+    }
+  }
+}
+
+pub fn read_health_or_quarantine(w : World, path : String) -> Result[HealthState, CoreError] {
+  let v = read_json_value_or_quarantine(w, path)?
+  match health_state_from_json(v) {
+    Ok(h) => Ok(h)
+    Err(err) => {
+      let now_ms = clock_now_ms(w)
+      let secs = now_ms / 1000L
+      let mut qpath = path + ".corrupt." + secs.to_string()
+      if fs_exists(w, qpath) {
+        qpath = path + ".corrupt." + secs.to_string() + "." + (now_ms % 1000L).to_string()
+      }
+      let _ = fs::rename(w, path, qpath)
+      Err(CorruptState("quarantined " + path + " to " + qpath + ": " + core_error_message(err)))
+    }
+  }
+}
+
+fn rfc3339_stale_by_interval(prev_ts : String, next_ts : String, min_secs : Int64) -> Bool {
+  let nt = next_ts.trim()
+  if nt.length() == 0 {
+    return false
+  }
+  let next_epoch = match parse_rfc3339_epoch_secs(nt) {
+    Some(s) => s
+    None => return false
+  }
+  let pt = prev_ts.trim()
+  if pt.length() == 0 {
+    return true
+  }
+  match parse_rfc3339_epoch_secs(pt) {
+    Some(prev_epoch) => (next_epoch - prev_epoch) >= min_secs
+    None => true
+  }
+}
+
+fn needs_heartbeat_flush(prev : HealthState, next : HealthState) -> Bool {
+  if rfc3339_stale_by_interval(prev.updated_at, next.updated_at, HEALTH_HEARTBEAT_FLUSH_SECS) {
+    return true
+  }
+  let prev_hb = prev.daemon.last_heartbeat_at.trim()
+  let next_hb = next.daemon.last_heartbeat_at.trim()
+  if prev_hb.length() > 0 && next_hb.length() > 0 &&
+    rfc3339_stale_by_interval(prev_hb, next_hb, HEALTH_HEARTBEAT_FLUSH_SECS) {
+    return true
+  }
+  if prev.daemon.pid > 0 && prev_hb.length() == 0 && parse_rfc3339_epoch_secs(next_hb) is Some(_) {
+    return true
+  }
+  false
+}
+
+pub fn update_health_locked(
+  w : World,
+  assistant_home : String,
+  mutate : (HealthState) -> Unit,
+) -> Result[(Bool, Bool), CoreError] {
+  let lock_path = resolve_lock_path(w, assistant_home, "health.lock")
+  let lk = flock_acquire(w, lock_path, false)?
+  let health_path = path_join(assistant_home, "health.json")
+  let mut was_corrupt = false
+  let state = match read_health_or_quarantine(w, health_path) {
+    Ok(h) => h
+    Err(NotFound(_)) => health_state_default()
+    Err(CorruptState(_)) => {
+      was_corrupt = true
+      health_state_default()
+    }
+    Err(e) => {
+      flock_release(lk)
+      return Err(e)
+    }
+  }
+  let prev = health_state_clone(state)
+  mutate(state)
+  if health_state_semantically_eq(prev, state) &&
+    !needs_heartbeat_flush(prev, state) &&
+    !was_corrupt &&
+    fs_exists(w, health_path) {
+    flock_release(lk)
+    return Ok((false, was_corrupt))
+  }
+  let encoded = json::stringify(health_state_to_json(state)) + "\n"
+  let wr = atomic_write_private_str(w, health_path, encoded, 384)
+  flock_release(lk)
+  match wr {
+    Ok(_) => Ok((true, was_corrupt))
+    Err(e) => Err(e)
+  }
+}
+
+/// RFC3339 timestamp parser returning Unix epoch seconds.
+pub fn parse_rfc3339_epoch_secs(s : String) -> Option[Int64] {
+  match time::Timestamp::parse_rfc3339(s) {
+    Ok(ts) => Some(ts.secs)
+    Err(_) => None
+  }
+}
+
+pub fn now_rfc3339_local(w : World) -> String {
+  let secs = clock_now_ms(w) / 1000L
+  let off_sec = match os::utc_offset(w, secs) {
+    Ok(o) => o
+    Err(_) => 0
+  }
+  match (time::Timestamp::from_second(secs), time::Offset::from_seconds(off_sec)) {
+    (Ok(ts), Ok(off)) => ts.to_rfc3339_with_offset(off)
+    _ => "1970-01-01T00:00:00Z"
+  }
+}
+
+pub fn now_rfc3339_utc(w : World) -> String {
+  let secs = clock_now_ms(w) / 1000L
+  match time::Timestamp::from_second(secs) {
+    Ok(ts) => ts.to_rfc3339()
+    Err(_) => "1970-01-01T00:00:00Z"
+  }
+}
+
+pub fn json_opt_str(v : json::JsonValue, key : String, def : String) -> String {
+  match json::obj_get(v, key) {
+    Some(json::JStr(s)) => s
+    _ => def
+  }
+}
+
+pub fn json_opt_bool(v : json::JsonValue, key : String, def : Bool) -> Bool {
+  match json::obj_get(v, key) {
+    Some(json::JBool(b)) => b
+    _ => def
+  }
+}
+
+pub fn json_opt_int(v : json::JsonValue, key : String, def : Int) -> Int {
+  match json::obj_get(v, key) {
+    Some(json::JInt(n)) => n.to_int()
+    Some(json::JFloat(f)) => f.to_int()
+    _ => def
+  }
+}
+
+pub fn json_opt_int64(v : json::JsonValue, key : String, def : Int64) -> Int64 {
+  match json::obj_get(v, key) {
+    Some(json::JInt(n)) => n
+    Some(json::JFloat(f)) => f.to_int64()
+    _ => def
+  }
+}
+
+pub fn json_opt_double(v : json::JsonValue, key : String, def : Double) -> Double {
+  match json::obj_get(v, key) {
+    Some(json::JFloat(f)) => f
+    Some(json::JInt(n)) => n.to_double()
+    _ => def
+  }
+}
+
+test "health_state_quarantine_and_heartbeat_roundtrip" (w : World) {
+  let dir = "/tmp/wb-pion-health-" + os::pid(w).to_string() + "-" + clock_now_ms(w).to_string()
+  let _ = ensure_private_dir(w, dir)
+  let hp = path_join(dir, "health.json")
+  let _ = atomic_write_private_str(w, hp, "{broken json", 384)
+  let (wrote, was_corrupt) = match update_health_locked(w, dir, fn(h : HealthState) -> Unit {
+    h.updated_at = now_rfc3339_local(w)
+    h.network_online = true
+  }) {
+    Ok(r) => r
+    Err(e) => {
+      let _ = fs::remove_all(w, dir)
+      panic(core_error_message(e))
+    }
+  }
+  if !wrote || !was_corrupt {
+    let _ = fs::remove_all(w, dir)
+    panic("expected wrote=true and was_corrupt=true")
+  }
+  let (wrote2, was_corrupt2) = match update_health_locked(w, dir, fn(h : HealthState) -> Unit {
+    h.network_online = true
+  }) {
+    Ok(r) => r
+    Err(e) => {
+      let _ = fs::remove_all(w, dir)
+      panic(core_error_message(e))
+    }
+  }
+  let _ = fs::remove_all(w, dir)
+  if wrote2 || was_corrupt2 {
+    panic("expected no-op second write")
+  }
+}

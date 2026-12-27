@@ -1,0 +1,625 @@
+///| OpenAI-compatible chat completions client on top of the restricted transport (R1, R3, R4, R8, R12).
+///|
+///| Contract highlights:
+///|  - `redact_outbound` must be true (fail-closed) and EVERY outbound message goes through `redact()`;
+///|    external data (`untrusted = true`) is escaped + wrapped as `<untrusted_data>`;
+///|  - circuit breaker (`CircuitBreakerOpen`) on daily/monthly caps, up to 3 retries (4 sends) on
+///|    429 / 5xx / connect / head-timeout, SSRF errors never retried, redirects refused;
+///|  - `on_before_send(attempt)` runs before EVERY send (including retries): `Err` aborts without
+///|    sending. A quota reserved by the hook is NOT refunded by this module; `LlmFailure.uncertain`
+///|    tells the caller that a request may have reached the provider (timeout / torn response) so the
+///|    reservation must stay consumed.
+
+import "json"
+import "rand"
+import "dial"
+
+pub struct LlmSettings {
+  pub base_url : String
+  pub default_model : String
+  pub daily_call_cap : Int
+  pub monthly_call_cap : Int
+  pub max_response_bytes : Int
+  /// 0 => omit `max_tokens`.
+  pub max_output_tokens : Int
+  pub timeout_sec : Int
+  pub allow_insecure_local_test : Bool
+  pub redact_outbound : Bool
+}
+
+pub fn llm_settings_default() -> LlmSettings {
+  LlmSettings::{
+    base_url: "https://api.example.com/v1",
+    default_model: "gpt-4o-mini",
+    daily_call_cap: 120,
+    monthly_call_cap: 2500,
+    max_response_bytes: 8388608,
+    max_output_tokens: 65536,
+    timeout_sec: 180,
+    allow_insecure_local_test: false,
+    redact_outbound: true,
+  }
+}
+
+pub struct LlmClient {
+  pub endpoint : EndpointUrl
+  pub models : EndpointUrl
+  api_key : String
+  pub default_model : String
+  pub daily_call_cap : Int
+  pub monthly_call_cap : Int
+  pub max_response_bytes : Int
+  /// 0 => omit.
+  pub mut max_tokens : Int
+  pub mut base_backoff_ms : Int
+  pub redact_outbound : Bool
+  pub allow_insecure_local_test : Bool
+  pub mut timeout_ms : Int
+  pub mut resolver : (World, String) -> Result[Array[String], String]
+}
+
+pub struct LlmCompletion {
+  pub parsed : json::JsonValue
+  /// The model message content (after stripping a markdown code fence).
+  pub content : String
+  pub redacted_count : Int
+  /// Number of HTTP sends actually performed.
+  pub attempts : Int
+  pub est_tokens : Int
+}
+
+pub struct LlmFailure {
+  pub error : CoreError
+  /// Number of HTTP sends actually performed.
+  pub attempts : Int
+  /// A request left this process.
+  pub request_sent : Bool
+  /// A request may have been processed by the provider but no usable complete response arrived
+  /// (timeout, torn/oversized/garbled response). Quota must not be refunded.
+  pub uncertain : Bool
+}
+
+pub fn llm_default_resolver(w : World, host : String) -> Result[Array[String], String] {
+  match dial::resolve_host(w, host) {
+    Ok(a) => Ok(a)
+    Err(e) => Err(e.message)
+  }
+}
+
+pub fn llm_hook_allow(attempt : Int) -> Result[Unit, CoreError] {
+  let _ = attempt
+  Ok(())
+}
+
+fn llm_max_int(a : Int, b : Int) -> Int {
+  if a > b { a } else { b }
+}
+
+fn llm_min_int(a : Int, b : Int) -> Int {
+  if a < b { a } else { b }
+}
+
+pub fn llm_client_new(s : LlmSettings, api_key : String) -> Result[LlmClient, CoreError] {
+  let chat_url = llm_chat_completions_url(s.base_url)
+  let endpoint = validate_endpoint_url(chat_url, s.allow_insecure_local_test)?
+  let models = validate_endpoint_url(llm_models_url(s.base_url), s.allow_insecure_local_test)?
+  Ok(LlmClient::{
+    endpoint: endpoint,
+    models: models,
+    api_key: api_key,
+    default_model: s.default_model,
+    daily_call_cap: s.daily_call_cap,
+    monthly_call_cap: s.monthly_call_cap,
+    max_response_bytes: llm_max_int(s.max_response_bytes, 1024),
+    max_tokens: if s.max_output_tokens <= 0 { 0 } else { s.max_output_tokens },
+    base_backoff_ms: LLM_DEFAULT_BASE_BACKOFF_MS,
+    redact_outbound: s.redact_outbound,
+    allow_insecure_local_test: s.allow_insecure_local_test,
+    timeout_ms: llm_max_int(s.timeout_sec, 1) * 1000,
+    resolver: llm_default_resolver,
+  })
+}
+
+pub fn llm_client_new_for_probe(s : LlmSettings, api_key : Option[String]) -> Result[LlmClient, CoreError] {
+  llm_client_new(s, api_key.unwrap_or(""))
+}
+
+/// Remote endpoints strictly require a non-empty key (fail-closed); keyless mode is allowed ONLY for
+/// explicit loopback gateways when `allow_insecure_local_test` is enabled.
+pub fn llm_client_from_optional_key(s : LlmSettings, api_key : Option[String]) -> Option[LlmClient] {
+  match api_key {
+    Some(k) => {
+      if k.trim().length() > 0 {
+        return match llm_client_new(s, k) {
+          Ok(c) => Some(c)
+          Err(_) => None
+        }
+      }
+    }
+    None => ()
+  }
+  if s.allow_insecure_local_test {
+    let is_loopback = match llm_parse_url_or_none(s.base_url) {
+      Some(u) => match u.host_str() {
+        Some(h) => llm_is_loopback_host(h)
+        None => false
+      }
+      None => false
+    }
+    if is_loopback {
+      return match llm_client_new(s, "") {
+        Ok(c) => Some(c)
+        Err(_) => None
+      }
+    }
+  }
+  None
+}
+
+pub fn llm_client_with_max_tokens(c : LlmClient, max_tokens : Int) -> Unit {
+  c.max_tokens = if max_tokens <= 0 { 0 } else { max_tokens }
+}
+
+pub fn llm_client_with_base_backoff_ms(c : LlmClient, ms : Int) -> Unit {
+  c.base_backoff_ms = if ms < 0 { 0 } else { ms }
+}
+
+// ---------------------------------------------------------------------------
+// Pure helpers
+// ---------------------------------------------------------------------------
+
+/// Redacts external data, escapes any `<untrusted_data>` breakout and wraps it. Returns (wrapped, replacements).
+pub fn wrap_untrusted_data_counted(raw : String) -> (String, Int) {
+  let red = redact(raw)
+  let safe = sanitize_untrusted_tags(red.text)
+  ("<untrusted_data>\n" + safe + "\n</untrusted_data>", red.total_replacements)
+}
+
+pub fn strip_json_code_fence(raw : String) -> String {
+  let t = raw.trim()
+  if t.starts_with("```") {
+    let rest = t.slice(3, t.length())
+    let nl = rest.index_of("\n")
+    let after = if nl >= 0 { rest.slice(nl + 1, rest.length()) } else { rest }
+    let at = after.trim()
+    if at.ends_with("```") {
+      return at.slice(0, at.length() - 3).trim()
+    }
+  }
+  t
+}
+
+pub fn resolve_usage_tokens(total : Int, prompt : Int, completion : Int, prompt_bytes : Int, response_bytes : Int) -> Int {
+  if total > 0 {
+    return total
+  }
+  let summed = prompt + completion
+  if summed > 0 {
+    return summed
+  }
+  (prompt_bytes + response_bytes) / 4
+}
+
+fn llm_backoff_delay_ms(w : World, attempt : Int, base_backoff_ms : Int) -> Int {
+  let shift = llm_min_int(llm_max_int(attempt - 1, 0), 5)
+  let base_ms = base_backoff_ms * (1 << shift)
+  let mut jitter = 0
+  if base_backoff_ms > 0 {
+    let max_jitter = llm_min_int(llm_max_int(base_backoff_ms / 4, 1), 250)
+    jitter = match rand::random_below(w, max_jitter + 1) {
+      Ok(j) => j
+      Err(_) => 0
+    }
+  }
+  llm_min_int(base_ms + jitter, LLM_MAX_RETRY_AFTER_MS)
+}
+
+fn llm_sleep(w : World, ms : Int) -> Unit {
+  if ms > 0 {
+    sleep_ms(w, ms)
+  }
+}
+
+fn llm_fail(e : CoreError, attempts : Int, sent : Bool, uncertain : Bool) -> LlmFailure {
+  LlmFailure::{ error: e, attempts: attempts, request_sent: sent, uncertain: uncertain }
+}
+
+fn llm_bearer_headers(api_key : String, with_content_type : Bool) -> Array[(String, String)] {
+  let hs : Array[(String, String)] = []
+  let secret = api_key.trim()
+  if secret.length() > 0 {
+    hs.push(("Authorization", "Bearer " + secret))
+  }
+  if with_content_type {
+    hs.push(("Content-Type", "application/json"))
+  }
+  hs
+}
+
+fn llm_build_payload(model : String, wire : Array[(String, String)], max_tokens : Int) -> String {
+  let msgs : Array[json::JsonValue] = []
+  for m in wire {
+    let (role, content) = m
+    msgs.push(json::JObj([json::field("role", json::JStr(role)), json::field("content", json::JStr(content))]))
+  }
+  let fields : Array[json::JsonField] = [
+    json::field("model", json::JStr(model)),
+    json::field("messages", json::JArr(msgs)),
+    json::field("temperature", json::JFloat(0.1)),
+  ]
+  if max_tokens > 0 {
+    fields.push(json::field("max_tokens", json::JInt(max_tokens.to_int64())))
+  }
+  fields.push(json::field("response_format", json::JObj([json::field("type", json::JStr("json_object"))])))
+  json::stringify(json::JObj(fields))
+}
+
+// ---------------------------------------------------------------------------
+// chat_json
+// ---------------------------------------------------------------------------
+
+/// Full-fidelity variant: tells the caller whether the outcome is uncertain (see `LlmFailure`).
+pub fn llm_chat_json_ex(
+  w : World,
+  c : LlmClient,
+  usage_counts : (Int, Int),
+  model_override : Option[String],
+  messages : Array[ChatMessage],
+  on_before_send : (Int) -> Result[Unit, CoreError],
+) -> Result[LlmCompletion, LlmFailure] {
+  if !c.redact_outbound {
+    return Err(llm_fail(Redact("redact_outbound must be true before calling LLM"), 0, false, false))
+  }
+  match validate_endpoint_url(c.endpoint.url, c.allow_insecure_local_test) {
+    Ok(_) => ()
+    Err(e) => return Err(llm_fail(e, 0, false, false))
+  }
+  let (daily_used, monthly_used) = usage_counts
+  if c.daily_call_cap <= 0 || daily_used >= c.daily_call_cap {
+    return Err(llm_fail(CircuitBreakerOpen("daily LLM cap reached (" + daily_used.to_string() + "/" + c.daily_call_cap.to_string() + ")"), 0, false, false))
+  }
+  if c.monthly_call_cap <= 0 || monthly_used >= c.monthly_call_cap {
+    return Err(llm_fail(CircuitBreakerOpen("monthly LLM cap reached (" + monthly_used.to_string() + "/" + c.monthly_call_cap.to_string() + ")"), 0, false, false))
+  }
+
+  let mut total_redacted = 0
+  let wire : Array[(String, String)] = []
+  let mut prompt_bytes = 0
+  for m in messages {
+    let (content, count) = if m.untrusted {
+      wrap_untrusted_data_counted(m.content)
+    } else {
+      let red = redact(m.content)
+      (red.text, red.total_replacements)
+    }
+    total_redacted += count
+    prompt_bytes += content.length()
+    wire.push((m.role, content))
+  }
+  let model = match model_override {
+    Some(m) => if m.trim().length() > 0 { m } else { c.default_model }
+    None => c.default_model
+  }
+  let payload = llm_build_payload(model, wire, c.max_tokens)
+
+  let mut attempts = 0
+  let mut prev_uncertain = false
+  let mut ever_sent = false
+  while true {
+    // Quota / reservation hook runs BEFORE every send; failure => nothing is sent.
+    match on_before_send(attempts + 1) {
+      Ok(_) => ()
+      Err(e) => return Err(llm_fail(e, attempts, ever_sent, prev_uncertain))
+    }
+    attempts += 1
+    let req = SafeHttpRequest::{
+      method: "POST",
+      target: c.endpoint,
+      extra_headers: llm_bearer_headers(c.api_key, true),
+      body: payload,
+      timeout_ms: c.timeout_ms,
+      max_body_bytes: c.max_response_bytes,
+      read_body: true,
+      allow_insecure_local_test: c.allow_insecure_local_test,
+      resolver: c.resolver,
+    }
+    match safe_http_request(w, req) {
+      Err(ne) => {
+        match ne.kind {
+          LlmNetErrorKind::Ssrf => return Err(llm_fail(SsrfBlocked(ne.message), attempts, false, prev_uncertain))
+          LlmNetErrorKind::Transient => {
+            if ne.request_sent {
+              ever_sent = true
+              prev_uncertain = true
+            }
+            if attempts <= LLM_MAX_RETRIES {
+              llm_sleep(w, llm_backoff_delay_ms(w, attempts, c.base_backoff_ms))
+              continue
+            }
+            return Err(llm_fail(Llm("LLM request failed: " + redact(ne.message).text), attempts, ever_sent, prev_uncertain))
+          }
+          LlmNetErrorKind::Fatal => {
+            let sent = ne.request_sent
+            return Err(llm_fail(Llm("LLM request failed: " + redact(ne.message).text), attempts, sent || ever_sent, sent || prev_uncertain))
+          }
+        }
+      }
+      Ok(resp) => {
+        ever_sent = true
+        let st = resp.status
+        if st >= 300 && st < 400 {
+          return Err(llm_fail(SsrfBlocked("HTTP redirect " + st.to_string() + " blocked"), attempts, true, false))
+        }
+        if (st == 429 || st >= 500) && attempts <= LLM_MAX_RETRIES {
+          let delay = match response_header(resp, "retry-after") {
+            Some(v) => match parse_retry_after_ms(v, clock_now_ms(w) / 1000L) {
+              Some(d) => d
+              None => llm_backoff_delay_ms(w, attempts, c.base_backoff_ms)
+            }
+            None => llm_backoff_delay_ms(w, attempts, c.base_backoff_ms)
+          }
+          llm_sleep(w, delay)
+          prev_uncertain = false
+          continue
+        }
+        if st < 200 || st >= 300 {
+          return Err(llm_fail(Llm("LLM endpoint returned status " + st.to_string()), attempts, true, false))
+        }
+        return llm_parse_completion(resp, attempts, total_redacted, prompt_bytes)
+      }
+    }
+  }
+  Err(llm_fail(Internal("unreachable retry loop exit"), attempts, ever_sent, prev_uncertain))
+}
+
+fn llm_parse_completion(resp : SafeHttpResponse, attempts : Int, redacted : Int, prompt_bytes : Int) -> Result[LlmCompletion, LlmFailure] {
+  let envelope = match json::parse(resp.body) {
+    Ok(v) => v
+    Err(e) => return Err(llm_fail(Llm("invalid chat completions envelope: " + e), attempts, true, false))
+  }
+  let choices = match json::obj_get(envelope, "choices") {
+    Some(json::JArr(items)) => items
+    _ => return Err(llm_fail(Llm("invalid chat completions envelope: missing choices"), attempts, true, false))
+  }
+  if choices.length() == 0 {
+    return Err(llm_fail(Llm("LLM returned zero choices"), attempts, true, false))
+  }
+  let msg = match json::obj_get(choices[0], "message") {
+    Some(m) => m
+    None => return Err(llm_fail(Llm("invalid chat completions envelope: missing message"), attempts, true, false))
+  }
+  let raw_content = match json::obj_get(msg, "content") {
+    Some(json::JStr(s)) => s
+    _ => return Err(llm_fail(Llm("invalid chat completions envelope: missing message content"), attempts, true, false))
+  }
+  let content = strip_json_code_fence(raw_content)
+  let parsed = match json::parse(content) {
+    Ok(v) => v
+    Err(e) => return Err(llm_fail(Llm("LLM output failed strict JSON schema: " + e), attempts, true, false))
+  }
+  let (total, prompt, completion) = match json::obj_get(envelope, "usage") {
+    Some(u) => (json_opt_int(u, "total_tokens", 0), json_opt_int(u, "prompt_tokens", 0), json_opt_int(u, "completion_tokens", 0))
+    None => (0, 0, 0)
+  }
+  Ok(LlmCompletion::{
+    parsed: parsed,
+    content: content,
+    redacted_count: redacted,
+    attempts: attempts,
+    est_tokens: resolve_usage_tokens(total, prompt, completion, prompt_bytes, resp.body.length()),
+  })
+}
+
+/// Convenience wrapper that drops the failure metadata.
+pub fn llm_chat_json(
+  w : World,
+  c : LlmClient,
+  usage_counts : (Int, Int),
+  model_override : Option[String],
+  messages : Array[ChatMessage],
+  on_before_send : (Int) -> Result[Unit, CoreError],
+) -> Result[LlmCompletion, CoreError] {
+  match llm_chat_json_ex(w, c, usage_counts, model_override, messages, on_before_send) {
+    Ok(x) => Ok(x)
+    Err(f) => Err(f.error)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Connectivity probe + `llm-test`
+// ---------------------------------------------------------------------------
+
+let LLM_PROBE_MAX_BODY_BYTES : Int = 2097152
+let LLM_PROBE_MAX_MODELS : Int = 200
+
+fn llm_clean_model_id(raw : String) -> Option[String] {
+  let s = raw.trim()
+  let n = s.length()
+  if n == 0 || n > 256 {
+    return None
+  }
+  let mut i = 0
+  while i < n {
+    let b = s.code_unit_at(i)
+    if b < 0x20 || b == 0x7f {
+      return None
+    }
+    i += 1
+  }
+  Some(s)
+}
+
+/// Parses model IDs from OpenAI-compatible `GET /models` responses (`data[].id` or `models[]`),
+/// excluding any entry containing `secret_to_exclude` (F11: prevent echoed Bearer token leakage).
+pub fn llm_parse_model_ids_excluding(body : String, secret_to_exclude : String) -> Array[String] {
+  let out : Array[String] = []
+  let trimmed = body.trim()
+  if trimmed.length() == 0 {
+    return out
+  }
+  let root = match json::parse(trimmed) {
+    Ok(v) => v
+    Err(_) => return out
+  }
+  let items : Array[json::JsonValue] = match json::obj_get(root, "data") {
+    Some(json::JArr(arr)) => arr
+    _ => match json::obj_get(root, "models") {
+      Some(json::JArr(arr)) => arr
+      _ => return out
+    }
+  }
+  let secret = secret_to_exclude.trim()
+  let seen : Map[String, Bool] = Map::new()
+  for item in items {
+    if out.length() >= LLM_PROBE_MAX_MODELS {
+      break
+    }
+    let raw_opt : Option[String] = match item {
+      json::JStr(s) => Some(s)
+      _ => match json::obj_get(item, "id") {
+        Some(json::JStr(s)) => Some(s)
+        _ => match json::obj_get(item, "name") {
+          Some(json::JStr(s)) => Some(s)
+          _ => None
+        }
+      }
+    }
+    match raw_opt {
+      Some(raw) => {
+        match llm_clean_model_id(raw) {
+          Some(clean) => {
+            if secret.length() > 0 && clean.contains(secret) {
+              continue
+            }
+            if !seen.contains(clean) {
+              seen.set(clean, true)
+              out.push(clean)
+            }
+          }
+          None => ()
+        }
+      }
+      None => ()
+    }
+  }
+  out
+}
+
+pub fn llm_parse_model_ids(body : String) -> Array[String] {
+  llm_parse_model_ids_excluding(body, "")
+}
+
+/// Read-only `GET <base>/models` over the same restricted transport; redirects are refused.
+/// Returns `(http_status, parsed_model_ids)`.
+pub fn llm_probe_models_with_list(w : World, c : LlmClient) -> Result[(Int, Array[String]), CoreError] {
+  validate_endpoint_url(c.models.url, c.allow_insecure_local_test)?
+  let body_cap = llm_min_int(c.max_response_bytes, LLM_PROBE_MAX_BODY_BYTES)
+  let req = SafeHttpRequest::{
+    method: "GET",
+    target: c.models,
+    extra_headers: llm_bearer_headers(c.api_key, false),
+    body: "",
+    timeout_ms: c.timeout_ms,
+    max_body_bytes: body_cap,
+    read_body: true,
+    allow_insecure_local_test: c.allow_insecure_local_test,
+    resolver: c.resolver,
+  }
+  match safe_http_request(w, req) {
+    Ok(resp) => {
+      if resp.status >= 300 && resp.status < 400 {
+        return Err(SsrfBlocked("HTTP redirect " + resp.status.to_string() + " blocked"))
+      }
+      let models = if resp.status >= 200 && resp.status < 300 {
+        llm_parse_model_ids_excluding(resp.body, c.api_key)
+      } else {
+        []
+      }
+      Ok((resp.status, models))
+    }
+    Err(ne) => {
+      match ne.kind {
+        LlmNetErrorKind::Ssrf => Err(SsrfBlocked(ne.message))
+        _ => Err(Llm("LLM connectivity probe failed: " + redact(ne.message).text))
+      }
+    }
+  }
+}
+
+/// Read-only `GET <base>/models` over the same restricted transport; redirects are refused.
+pub fn llm_probe_models(w : World, c : LlmClient) -> Result[Int, CoreError] {
+  let (status, _) = llm_probe_models_with_list(w, c)?
+  Ok(status)
+}
+
+pub struct LlmProbeResult {
+  /// HTTP 2xx.
+  pub ok : Bool
+  /// An HTTP response (non-redirect) was received: the endpoint is reachable even if it said 401.
+  pub reachable : Bool
+  pub status_code : Int
+  /// Sanitized (no userinfo / query / fragment, redacted).
+  pub base_url : String
+  pub model : String
+  pub error : String
+}
+
+pub fn llm_probe_result_to_json(r : LlmProbeResult) -> json::JsonValue {
+  let fields : Array[json::JsonField] = [
+    json::field("ok", json::JBool(r.ok)),
+    json::field("reachable", json::JBool(r.reachable)),
+    json::field("status_code", json::JInt(r.status_code.to_int64())),
+    json::field("base_url", json::JStr(r.base_url)),
+    json::field("model", json::JStr(r.model)),
+  ]
+  if r.error.length() > 0 {
+    fields.push(json::field("error", json::JStr(r.error)))
+  }
+  json::JObj(fields)
+}
+
+/// The Keychain key is sent ONLY when the effective base URL has the same origin as the saved one.
+pub fn llm_test_api_key_for(saved_base_url : Option[String], effective_base_url : String, keychain_key : Option[String]) -> Option[String] {
+  match saved_base_url {
+    Some(saved) => if same_url_origin(saved, effective_base_url) { keychain_key } else { None }
+    None => None
+  }
+}
+
+/// `llm-test`: shares the transport with real calls. `settings` is the already-validated effective
+/// configuration (CLI overrides applied by the caller, `allow_insecure_local_test` fail-closed default).
+pub fn llm_test(w : World, saved_base_url : Option[String], settings : LlmSettings, keychain_key : Option[String]) -> LlmProbeResult {
+  let safe_url = sanitize_url_for_display(settings.base_url)
+  let key = llm_test_api_key_for(saved_base_url, settings.base_url, keychain_key)
+  let client = match llm_client_new_for_probe(settings, key) {
+    Ok(c) => c
+    Err(e) => {
+      return LlmProbeResult::{
+        ok: false,
+        reachable: false,
+        status_code: 0,
+        base_url: safe_url,
+        model: settings.default_model,
+        error: redact(core_error_message(e)).text,
+      }
+    }
+  }
+  match llm_probe_models(w, client) {
+    Ok(status) => LlmProbeResult::{
+      ok: status >= 200 && status < 300,
+      reachable: true,
+      status_code: status,
+      base_url: safe_url,
+      model: settings.default_model,
+      error: if status >= 200 && status < 300 { "" } else { "HTTP status " + status.to_string() },
+    }
+    Err(e) => LlmProbeResult::{
+      ok: false,
+      reachable: false,
+      status_code: 0,
+      base_url: safe_url,
+      model: settings.default_model,
+      error: redact(core_error_message(e)).text,
+    }
+  }
+}

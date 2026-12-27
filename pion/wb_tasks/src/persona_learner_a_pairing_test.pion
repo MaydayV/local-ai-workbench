@@ -1,0 +1,423 @@
+///| Tests for `run_passive_episode_pairing` (persona_learner.rs lines 1437-2010): burst coalescing,
+///| prior-context pairing, anti-ambiguity auto-close, privacy exclusion, redaction, dedup and no-op modes.
+
+import "fs"
+import "wb_core"
+
+fn pla_p_must[T](r : Result[T, wb_core::CoreError]) -> T {
+  match r {
+    Ok(x) => x
+    Err(e) => panic(wb_core::core_error_message(e))
+  }
+}
+
+let PLA_P_CHAT : String = "50000000005@chatroom"
+let PLA_P_REF : String = "wechat:50000000005@chatroom:采购群"
+let PLA_P_SINCE : String = "2026-12-22T00:00:00Z"
+let PLA_P_NOW : String = "2026-12-22T12:00:00Z"
+
+fn pla_p_event(msg_id : String, sender : String, at : String, body : String, is_self : Bool) -> wb_core::NewEvent {
+  wb_core::NewEvent::{
+    channel: "wechat",
+    chat_id: PLA_P_CHAT,
+    msg_id: msg_id,
+    sender: sender,
+    occurred_at: at,
+    source_updated_at: at,
+    fetched_at: at,
+    provenance: if is_self { "user_direct" } else { "external_untrusted" },
+    body: body,
+    source_ref: PLA_P_REF,
+    group_id: "",
+    is_self: is_self,
+  }
+}
+
+fn pla_p_setup(w : World, tag : String, persona_json : String) -> (String, wb_core::Config, wb_core::Store) {
+  let dir = match fs::create_temp_dir(w, "/tmp", "wb-pla-" + tag + "-*") {
+    Ok(p) => p
+    Err(e) => panic(e.message)
+  }
+  let cfg = pla_t_config(w, dir, persona_json)
+  let store = pla_p_must(wb_core::store_open(w, wb_core::path_join(dir, "assistant.db")))
+  (dir, cfg, store)
+}
+
+fn pla_p_item(store : wb_core::Store, title : String, summary : String) -> Int64 {
+  pla_p_must(wb_core::insert_item_full(
+    store,
+    None,
+    "wechat",
+    PLA_P_CHAT,
+    "P1",
+    "action",
+    "",
+    title,
+    summary,
+    PLA_P_REF,
+    "external_untrusted",
+    "2026-12-22T08:50:00Z",
+    "",
+    "reply",
+    "",
+    "",
+  ))
+}
+
+test "pla_pairing_noop_when_disabled_or_dry_run_or_no_self_events" (w : World) {
+  let (dir, cfg, store) = pla_p_setup(w, "noop", "{\"enabled\":true}")
+  pla_p_must(wb_core::insert_events_with_cursor(
+    store,
+    [
+      pla_p_event("in1", "Vendor", "2026-12-22T09:00:00Z", "打样报价什么时候发", false),
+      pla_p_event("me1", "我", "2026-12-22T09:05:00Z", "打样报价已经发你了", true),
+    ],
+    None,
+  ))
+  let r1 = pla_p_must(run_passive_episode_pairing(store, cfg, None, PLA_P_SINCE, PLA_P_NOW, true))
+  assert(r1.self_events_scanned == 0 && r1.episodes_inserted == 0 && r1.items_auto_closed == 0, "dry_run")
+  let off = pla_t_config(w, dir, "{\"enabled\":false}")
+  let r2 = pla_p_must(run_passive_episode_pairing(store, off, None, PLA_P_SINCE, PLA_P_NOW, false))
+  assert(r2.episodes_inserted == 0 && r2.self_events_scanned == 0, "disabled")
+  assert(pla_p_must(wb_core::list_behavior_episodes(store, None, 10)).length() == 0)
+  // since after every self event: nothing to pair.
+  let r3 = pla_p_must(run_passive_episode_pairing(store, cfg, None, "2026-12-23T00:00:00Z", PLA_P_NOW, false))
+  assert(r3.episodes_inserted == 0 && r3.self_events_scanned == 0)
+  let _ = fs::remove_all(w, dir)
+}
+
+test "pla_pairing_inserts_episode_redacts_context_and_auto_closes_unambiguous_item" (w : World) {
+  let (dir, cfg, store) = pla_p_setup(w, "pair", "{\"enabled\":true}")
+  let item_id = pla_p_item(store, "跟进打样报价", "供应商待回复")
+  let other_id = pla_p_item(store, "无关事项", "年会安排")
+  pla_p_must(wb_core::insert_events_with_cursor(
+    store,
+    [
+      pla_p_event("in1", "Vendor", "2026-12-22T09:00:00Z", "我的电话13800138000，打样报价什么时候发", false),
+      pla_p_event("in2", "Peer", "2026-12-22T09:02:00Z", "[图片]", false),
+      pla_p_event("me1", "我", "2026-12-22T09:05:00Z", "打样报价已发你", true),
+    ],
+    None,
+  ))
+  let r = pla_p_must(run_passive_episode_pairing(store, cfg, None, PLA_P_SINCE, PLA_P_NOW, false))
+  assert(r.self_events_scanned == 1, "scanned=" + r.self_events_scanned.to_string())
+  assert(r.episodes_inserted == 1, "inserted=" + r.episodes_inserted.to_string())
+  assert(r.items_auto_closed == 1, "closed=" + r.items_auto_closed.to_string())
+  let eps = pla_p_must(wb_core::list_behavior_episodes(store, None, 10))
+  assert(eps.length() == 1)
+  let ep = eps[0]
+  assert(ep.audience_bucket == "supplier", ep.audience_bucket)
+  assert(ep.user_action == "reply" && ep.outcome == "resolved" && ep.provenance == "user_direct")
+  assert(ep.user_reply == "打样报价已发你")
+  assert(ep.ai_draft == "" && ep.topic_bucket == "" && ep.delegate_to == "")
+  assert(ep.dedup_key == "passive:wechat:" + PLA_P_CHAT + ":me1", ep.dedup_key)
+  assert(ep.item_id == Some(item_id), "item link")
+  assert(ep.created_at == "2026-12-22T09:05:00Z" && ep.updated_at == PLA_P_NOW)
+  assert(ep.source_ref == PLA_P_REF)
+  assert(ep.context_summary.contains("Vendor: "), ep.context_summary)
+  assert(!ep.context_summary.contains("13800138000"), "PII must be redacted: " + ep.context_summary)
+  assert(!ep.context_summary.contains("[图片]"), ep.context_summary)
+  assert(!ep.context_summary.contains("Peer"), "non-substantive context dropped: " + ep.context_summary)
+  let closed = match pla_p_must(wb_core::get_item_by_id(store, item_id)) {
+    Some(it) => it
+    None => panic("item missing")
+  }
+  assert(closed.status == "done" && closed.resolution_note == "已在原会话直接回复（自动闭环）", closed.status)
+  let untouched = match pla_p_must(wb_core::get_item_by_id(store, other_id)) {
+    Some(it) => it
+    None => panic("item missing")
+  }
+  assert(untouched.status == "open")
+  // Idempotent: the dedup key suppresses the second insert and no further closing happens.
+  let again = pla_p_must(run_passive_episode_pairing(store, cfg, None, PLA_P_SINCE, PLA_P_NOW, false))
+  assert(again.episodes_inserted == 0 && again.items_auto_closed == 0)
+  assert(pla_p_must(wb_core::list_behavior_episodes(store, None, 10)).length() == 1)
+  let _ = fs::remove_all(w, dir)
+}
+
+test "pla_pairing_merges_bursts_within_180s_and_splits_beyond" (w : World) {
+  let (dir, cfg, store) = pla_p_setup(w, "burst", "{\"enabled\":true}")
+  pla_p_must(wb_core::insert_events_with_cursor(
+    store,
+    [
+      pla_p_event("in1", "Vendor", "2026-12-22T09:00:00Z", "色板什么时候寄过来", false),
+      pla_p_event("me1", "我", "2026-12-22T09:05:00Z", "色板下午寄出", true),
+      pla_p_event("me2", "我", "2026-12-22T09:06:00Z", "单号稍后发你", true),
+      pla_p_event("in2", "Vendor", "2026-12-22T09:20:00Z", "好的，样品也一起寄吗", false),
+      pla_p_event("me3", "我", "2026-12-22T09:22:00Z", "另外样品也一起寄", true),
+    ],
+    None,
+  ))
+  let r = pla_p_must(run_passive_episode_pairing(store, cfg, None, PLA_P_SINCE, PLA_P_NOW, false))
+  assert(r.self_events_scanned == 3, "scanned=" + r.self_events_scanned.to_string())
+  assert(r.episodes_inserted == 2, "inserted=" + r.episodes_inserted.to_string())
+  let eps = pla_p_must(wb_core::list_behavior_episodes(store, None, 10))
+  assert(eps.length() == 2)
+  let mut merged = false
+  let mut single = false
+  for ep in eps {
+    if ep.user_reply == "色板下午寄出\n单号稍后发你" {
+      merged = true
+      assert(ep.dedup_key.ends_with(":me1"))
+    }
+    if ep.user_reply == "另外样品也一起寄" {
+      single = true
+      assert(ep.dedup_key.ends_with(":me3"))
+      assert(!ep.context_summary.contains("色板什么时候寄过来"), "prior consumed turn must not leak: " + ep.context_summary)
+      assert(ep.context_summary.contains("样品也一起寄吗"), ep.context_summary)
+    }
+  }
+  assert(merged && single)
+  let _ = fs::remove_all(w, dir)
+}
+
+test "pla_pairing_skips_private_low_signal_and_contextless_replies" (w : World) {
+  let (dir, cfg, store) = pla_p_setup(w, "skip", "{\"enabled\":true}")
+  pla_p_must(wb_core::insert_events_with_cursor(
+    store,
+    [
+      pla_p_event("in1", "Vendor", "2026-12-22T09:00:00Z", "请问下周能到货吗", false),
+      pla_p_event("me1", "我", "2026-12-22T09:05:00Z", "好的", true),
+      pla_p_event("me0", "我", "2026-12-22T08:00:00Z", "我先开会了稍后回复", true),
+    ],
+    None,
+  ))
+  // Low-signal reply ("好的") and a reply with no earlier incoming context produce no episodes.
+  let r = pla_p_must(run_passive_episode_pairing(store, cfg, None, PLA_P_SINCE, PLA_P_NOW, false))
+  assert(r.episodes_inserted == 0, "inserted=" + r.episodes_inserted.to_string())
+  assert(pla_p_must(wb_core::list_behavior_episodes(store, None, 10)).length() == 0)
+  // Privacy exclusion from entities.json (tag private) skips the whole chat, even with good content.
+  pla_p_must(wb_core::insert_events_with_cursor(
+    store,
+    [pla_p_event("me2", "我", "2026-12-22T09:30:00Z", "下周三到货，我这边已经确认", true)],
+    None,
+  ))
+  let ents = pla_t_json("{\"groups\":[{\"chat_id\":\"" + PLA_P_CHAT + "\",\"name\":\"x\",\"tags\":[\"private\"]}]}")
+  let r2 = pla_p_must(run_passive_episode_pairing(store, cfg, Some(ents), PLA_P_SINCE, PLA_P_NOW, false))
+  assert(r2.episodes_inserted == 0, "private chat must be excluded")
+  // Without the exclusion the same data pairs.
+  let r3 = pla_p_must(run_passive_episode_pairing(store, cfg, None, PLA_P_SINCE, PLA_P_NOW, false))
+  assert(r3.episodes_inserted == 1, "inserted=" + r3.episodes_inserted.to_string())
+  let _ = fs::remove_all(w, dir)
+}
+
+test "pla_pairing_never_auto_closes_ambiguous_or_non_closing_replies" (w : World) {
+  let (dir, cfg, store) = pla_p_setup(w, "ambig", "{\"enabled\":true}")
+  let a = pla_p_item(store, "跟进打样报价", "甲")
+  let b = pla_p_item(store, "跟进打样报价", "乙")
+  pla_p_must(wb_core::insert_events_with_cursor(
+    store,
+    [
+      pla_p_event("in1", "Vendor", "2026-12-22T09:00:00Z", "打样报价什么时候发", false),
+      pla_p_event("me1", "我", "2026-12-22T09:05:00Z", "打样报价已发你", true),
+      pla_p_event("in2", "Vendor", "2026-12-22T10:00:00Z", "打样报价有变化吗", false),
+      pla_p_event("me2", "我", "2026-12-22T10:05:00Z", "打样报价还没确认，晚点告诉你", true),
+    ],
+    None,
+  ))
+  let r = pla_p_must(run_passive_episode_pairing(store, cfg, None, PLA_P_SINCE, PLA_P_NOW, false))
+  assert(r.episodes_inserted == 2, "inserted=" + r.episodes_inserted.to_string())
+  assert(r.items_auto_closed == 0, "ambiguous / non-closing replies must not close items")
+  for id in [a, b] {
+    let it = match pla_p_must(wb_core::get_item_by_id(store, id)) {
+      Some(x) => x
+      None => panic("missing")
+    }
+    assert(it.status == "open")
+  }
+  let eps = pla_p_must(wb_core::list_behavior_episodes(store, None, 10))
+  for ep in eps {
+    assert(ep.item_id.is_none(), "ambiguous match must not link an item")
+  }
+  let _ = fs::remove_all(w, dir)
+}
+
+test "pla_find_unambiguous_open_item_requires_strictly_earlier_matching_chat_item" {
+  let reply = wb_core::EventRow::{
+    id: 10L,
+    channel: "wechat",
+    chat_id: PLA_P_CHAT,
+    msg_id: "me1",
+    sender: "我",
+    occurred_at: "2026-12-22T09:05:00+00:00",
+    source_updated_at: "",
+    fetched_at: "",
+    provenance: "user_direct",
+    body: "打样报价已发你",
+    body_truncated: false,
+    source_ref: PLA_P_REF,
+    group_id: "",
+    archived_at: None,
+    is_self: true,
+  }
+  let good = wb_core::ItemRow::{ ..pla_t_item(1L, "wechat", PLA_P_CHAT, "跟进打样报价", "", PLA_P_REF), occurred_at: "2026-12-22T09:00:00Z" }
+  let later = wb_core::ItemRow::{ ..good, id: 2L, title: "打样报价二", occurred_at: "2026-12-22T09:06:00Z" }
+  let same_instant = wb_core::ItemRow::{ ..good, id: 3L, occurred_at: "2026-12-22T09:05:00Z" }
+  let bad_ts = wb_core::ItemRow::{ ..good, id: 4L, occurred_at: "garbage" }
+  let other_chat = wb_core::ItemRow::{ ..good, id: 5L, chat_id: "other@chatroom", source_ref: "wechat:other@chatroom" }
+  let other_chan = wb_core::ItemRow::{ ..good, id: 6L, channel: "feishu" }
+  match find_unambiguous_open_item([good], reply, "采购群") {
+    Some(it) => assert(it.id == 1L)
+    None => panic("expected match")
+  }
+  for bad in [later, same_instant, bad_ts, other_chat, other_chan] {
+    assert(find_unambiguous_open_item([bad], reply, "采购群").is_none(), "id " + bad.id.to_string())
+  }
+  // Two equally-scored candidates are ambiguous; a bad timestamp on the reply fails closed.
+  assert(find_unambiguous_open_item([good, wb_core::ItemRow::{ ..good, id: 7L }], reply, "采购群").is_none())
+  let bad_reply = wb_core::EventRow::{ ..reply, occurred_at: "nope" }
+  assert(find_unambiguous_open_item([good], bad_reply, "采购群").is_none())
+  // Reply that looks non-closing (question / deferral marker) never closes.
+  let question = wb_core::EventRow::{ ..reply, body: "打样报价发了吗？" }
+  assert(find_unambiguous_open_item([good], question, "采购群").is_none())
+}
+
+test "pla_pairing_blocks_stale_context_system_noise_external_templates_and_model_mismatch" (w : World) {
+  let (dir, cfg, store) = pla_p_setup(w, "quality", "{\"enabled\":true}")
+  let feishu_chat = "oc_demo_fa_group"
+  let feishu_ref = "feishu:chat:" + feishu_chat
+  let fa8_item = pla_p_must(wb_core::insert_item_full(
+    store,
+    None,
+    "feishu",
+    feishu_chat,
+    "P2",
+    "action",
+    "",
+    "FA8 Android14固件v1.0.0_20261223已发布",
+    "修复双摄持续码流内存泄漏与SIGSEGV，SDK v2.1.1",
+    feishu_ref,
+    "external_untrusted",
+    "2026-12-22T08:00:00Z",
+    "",
+    "reply",
+    "",
+    "",
+  ))
+  let mk = fn(mid : String, sender : String, at : String, body : String, mine : Bool) -> wb_core::NewEvent {
+    wb_core::NewEvent::{
+      channel: "feishu",
+      chat_id: feishu_chat,
+      msg_id: mid,
+      sender: sender,
+      occurred_at: at,
+      source_updated_at: at,
+      fetched_at: at,
+      provenance: if mine { "user_direct" } else { "external_untrusted" },
+      body: body,
+      source_ref: feishu_ref,
+      group_id: "",
+      is_self: mine,
+    }
+  }
+  // Colleague asks @PeerB about FA8 silicone pad, user replies "@PeerA 打样" (substantive directive
+  // consuming that turn), then Feishu pin system events + proactive FA10 customer notice template.
+  pla_p_must(wb_core::insert_events_with_cursor(
+    store,
+    [
+      mk("m1", "PeerA", "2026-12-22T11:01:00Z", "@PeerB 这个FA8 防水硅胶垫的价格，请问是否推动打样10个回来看看效果", false),
+      mk("m2", "Alex", "2026-12-22T11:02:00Z", "@PeerA 打样", true),
+      mk("m3", "", "2026-12-22T11:09:00Z", "{name} clipped content to top.", false),
+      mk("m4", "Alex", "2026-12-22T11:10:00Z", "Dear Customer,\nA new **ACME FA10 Android 14 firmware update (****ACME_FA10_Android14_v1.0.0_20261223****)**\n- SDK v2.1.1 (unified across FA8 & FA10)\nBest regards,\nACME Technical Support", true),
+      mk("m5", "", "2026-12-22T11:10:00Z", "{name} clipped content to top.", false),
+      mk("m6", "Alex", "2026-12-22T11:10:00Z", "FA10 最新版固件，可以发客户", true),
+    ],
+    None,
+  ))
+  let r1 = pla_p_must(run_passive_episode_pairing(store, cfg, None, PLA_P_SINCE, PLA_P_NOW, false))
+  assert(r1.episodes_inserted == 0, "consumed turn + system noise + standalone notice must insert 0, got " + r1.episodes_inserted.to_string())
+  assert(r1.items_auto_closed == 0, "FA10 notice must not auto-close FA8 item")
+
+  // Even when a colleague DOES post right before, an external "Dear Customer" template pasted into
+  // an internal_team group must not pollute internal_team episodes or close the FA8 item.
+  pla_p_must(wb_core::insert_events_with_cursor(
+    store,
+    [
+      mk("m7", "PeerC", "2026-12-22T11:20:00Z", "FA8 什么时候发客户", false),
+      mk("m8", "Alex", "2026-12-22T11:21:00Z", "Dear Customer,\nPlease find the ACME FA10 Android 14 firmware package.\nBest regards,\nACME Technical Support", true),
+    ],
+    None,
+  ))
+  let r2 = pla_p_must(run_passive_episode_pairing(store, cfg, None, PLA_P_SINCE, PLA_P_NOW, false))
+  assert(r2.episodes_inserted == 0, "external customer template in internal_team must be skipped")
+  assert(r2.items_auto_closed == 0)
+
+  // Verify model conflict guard directly: FA10 reply must NOT close FA8 item, while FA8 reply CAN.
+  let fa10_reply = wb_core::EventRow::{
+    id: 90L, channel: "feishu", chat_id: feishu_chat, msg_id: "r10", sender: "Alex",
+    occurred_at: "2026-12-22T11:25:00Z", source_updated_at: "", fetched_at: "",
+    provenance: "user_direct",
+    body: "ACME FA10 Android14固件v1.0.0_20261223已更新，修复双摄内存泄漏与SIGSEGV，兼容SDK v2.1.1 (unified across FA8 & FA10)",
+    body_truncated: false, source_ref: feishu_ref, group_id: "", archived_at: None, is_self: true,
+  }
+  let fa8_row = match pla_p_must(wb_core::get_item_by_id(store, fa8_item)) {
+    Some(x) => x
+    None => panic("missing fa8 item")
+  }
+  assert(fa8_row.status == "open")
+  assert(find_unambiguous_open_item([fa8_row], fa10_reply, "").is_none(), "FA10 headline must not close FA8 item")
+
+  let fa8_reply = wb_core::EventRow::{ ..fa10_reply, body: "FA8 Android14固件v1.0.0_20261223已更新，修复双摄内存泄漏与SIGSEGV" }
+  assert(find_unambiguous_open_item([fa8_row], fa8_reply, "").is_some(), "matching FA8 reply should still close FA8 item")
+
+  // Verify system event row detection in Feishu collector helper.
+  assert(fs_is_system_event_row(pla_t_json("{\"msg_type\":\"system\"}"), "someone", "hello"))
+  assert(fs_is_system_event_row(pla_t_json("{\"msg_type\":\"text\"}"), "", "{name} clipped content to top."))
+  assert(!fs_is_system_event_row(pla_t_json("{\"msg_type\":\"text\"}"), "Alex", "FA10 最新版固件"))
+  let _ = fs::remove_all(w, dir)
+}
+
+test "pla_pairing_coalesces_back_and_forth_session_skips_short_questions_and_classifies_external_chats" (w : World) {
+  let (dir, cfg, store) = pla_p_setup(w, "sess", "{\"enabled\":true}")
+  let overseas_chat = "50000000099@chatroom"
+  let overseas_ref = "wechat:" + overseas_chat + ":Partner & ACME Business"
+  let mk = fn(mid : String, sender : String, at : String, body : String, mine : Bool) -> wb_core::NewEvent {
+    wb_core::NewEvent::{
+      channel: "wechat", chat_id: overseas_chat, msg_id: mid, sender: sender,
+      occurred_at: at, source_updated_at: at, fetched_at: at,
+      provenance: if mine { "user_direct" } else { "external_untrusted" },
+      body: body, source_ref: overseas_ref, group_id: "", is_self: mine,
+    }
+  }
+  // Rapid back-and-forth within 10 minutes must coalesce into ONE single episode (not 3 fragments),
+  // and "Partner & ACME Business" must route to overseas_client (not internal_team).
+  pla_p_must(wb_core::insert_events_with_cursor(
+    store,
+    [
+      mk("o1", "ClientA", "2026-12-22T06:00:00Z", "SN list has mistakes, please check", false),
+      mk("m1", "Alex", "2026-12-22T06:04:01Z", "This was collected using handheld scanners on the line", true),
+      mk("o2", "ClientA", "2026-12-22T06:04:31Z", "Are you sure 100%?", false),
+      mk("m2", "Alex", "2026-12-22T06:04:35Z", "Where did you read those SNs from?", true),
+      mk("o3", "ClientA", "2026-12-22T06:04:51Z", "We cannot find them in the 120-unit list", false),
+      mk("m3", "Alex", "2026-12-22T06:05:06Z", "They are from the 8 prototype units, not the 120-unit batch.", true),
+    ],
+    None,
+  ))
+  let r1 = pla_p_must(run_passive_episode_pairing(store, cfg, None, PLA_P_SINCE, PLA_P_NOW, false))
+  assert(r1.episodes_inserted == 1, "back-and-forth session must coalesce into 1 episode, got " + r1.episodes_inserted.to_string())
+  let eps1 = pla_p_must(wb_core::list_behavior_episodes(store, None, 10))
+  assert(eps1.length() == 1)
+  assert(eps1[0].audience_bucket == "overseas_client", "got bucket=" + eps1[0].audience_bucket)
+  assert(eps1[0].user_reply.contains("handheld scanners") && eps1[0].user_reply.contains("8 prototype units"), eps1[0].user_reply)
+
+  // Standalone short clarifying-question fragment later (>10 min gap) must be skipped.
+  pla_p_must(wb_core::insert_events_with_cursor(
+    store,
+    [
+      mk("o4", "ClientA", "2026-12-22T07:00:00Z", "Please check this SN too", false),
+      mk("m4", "Alex", "2026-12-22T07:02:00Z", "Is this the SN on the chassis label or in the system?", true),
+    ],
+    None,
+  ))
+  let r2 = pla_p_must(run_passive_episode_pairing(store, cfg, None, "2026-12-22T06:50:00Z", PLA_P_NOW, false))
+  assert(r2.episodes_inserted == 0, "standalone short question fragment must be skipped")
+
+  // Supplier & overseas heuristics checks.
+  assert(classify_audience_bucket(cfg, None, "wechat", "demo_sup@chatroom", "CE认证沟通", "") == Some("supplier"))
+  assert(classify_audience_bucket(cfg, None, "wechat", "demo_eg@chatroom", "埃及客户技术群", "") == Some("overseas_client"))
+  assert(classify_audience_bucket(cfg, None, "wechat", "demo_tech@chatroom", "Tech. Demo AF980", "") == Some("overseas_client"))
+  assert(is_low_signal_reply("发哪个群"))
+  assert(is_low_signal_reply("要有能怎么样了"))
+  assert(is_low_signal_reply("Is this the SN on the chassis label or the SN in the system?"))
+  let _ = fs::remove_all(w, dir)
+}

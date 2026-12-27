@@ -1,0 +1,229 @@
+import "wb_core"
+import "fs"
+
+fn approval_fixture(w : World) -> TaskContext {
+  let ctx = inv_test_ctx(w)
+  ctx.config.global.paused = false
+  ctx.config.global.notify_window = "08:00-21:00"
+  ctx.config.channels.feishu.user_open_id = "ou_owner"
+  let cfg = ctx.config.channels.invoice
+  cfg.approval_code = "definition"
+  cfg.widgets = wb_core::invoice_widgets_config_default()
+  cfg.expected_buyer_name = "Acme"
+  cfg.expected_buyer_tax_id = ""
+  cfg.ledger_filename = "ledger.xlsx"
+  let home = ctx.assistant_home
+  assert(fs::create_dir_all(w,cfg.root_dir).is_ok())
+  assert(fs::create_dir_all(w,home+"/scripts").is_ok())
+  col_write(w,home+"/scripts/excel_append.py","import json\nprint(json.dumps(dict(ok=True,written_rows=1,deferred_locked=False)))")
+  col_write(w,home+"/mode","ok")
+  col_script(w,home+"/lark",
+    #|exec /usr/bin/python3 - "$@" <<'PY'
+    #|import json, sqlite3, sys, os
+    #|args = sys.argv[1:]
+    #|mode = open("mode").read().strip()
+    #|action = args[:3]
+    #|with open("trace","a") as f: print(" ".join(action),file=f)
+    #|if action == ["approval","approvals","get"]:
+    #|    assert args[3:] == ["--approval-code","definition","--as","user","--json"]
+    #|    form = [
+    #|        dict(id="category",name="费用类型",type="radio",option=[dict(value="opt1",text="办公")]),
+    #|        dict(id="content",name="费用内容",type="radioV2",options=[dict(id="opt2",label="文具")]),
+    #|        dict(id="sum",type="formula"),dict(id="files",type="attachment"),
+    #|        dict(id="details",type="fieldList",children=[
+    #|            dict(id="d",type="date"),dict(id="amt",type="amount"),dict(id="desc",type="textarea"),
+    #|            dict(id="payment",type="radioV2",options=[dict(key="pay",name="汇款")]),
+    #|            dict(id="inv",type="radio",options=[dict(value="yes",text="有发票")])])]
+    #|    data = dict(form=json.dumps(form),is_external=mode=="external")
+    #|elif action == ["api","POST","/approval/openapi/v2/file/upload"]:
+    #|    assert args[3:6] == ["--as","bot","--file"] and os.path.isfile(args[6].split("=",1)[1])
+    #|    assert json.loads(args[8])["type"]=="attachment"
+    #|    if mode == "fail_upload": sys.exit(1)
+    #|    data = dict(code="file-code")
+    #|elif action == ["approval","instances","create"]:
+    #|    assert args[3]=="--data" and args[5:]==["--as","user","--yes","--json"]
+    #|    body=json.loads(args[4])
+    #|    assert body["approval_code"]=="definition" and len(body["uuid"])==36
+    #|    widgets={v["id"]:v for v in json.loads(body["form"])}
+    #|    assert widgets["category"]["type"]=="radio" and widgets["category"]["value"]=="opt1"
+    #|    assert widgets["content"]["value"]=="opt2" and widgets["files"]["value"]==["file-code"]
+    #|    assert widgets["sum"]["value"]==123.45
+    #|    row={v["id"]:v for v in widgets["details"]["value"][0]}
+    #|    assert row["desc"]["type"]=="textarea" and row["amt"]["currency"]=="CNY" and row["amt"]["value"]==123.45
+    #|    assert row["payment"]["value"]=="pay" and row["inv"]["value"]=="yes" and "+08:00" in row["d"]["value"]
+    #|    # The marker must be committed and visible to another connection before the external call.
+    #|    bid=sqlite3.connect("db").execute("select batch_id from invoice_jobs where status='pending_submit'").fetchone()[0]
+    #|    assert "["+bid+"]" in row["desc"]["value"]
+    #|    open("created","w").write(body["uuid"])
+    #|    if mode=="uncertain":
+    #|        print(json.dumps(dict(ok=True,code=101,data=dict(instance_code="wrong"))))
+    #|        sys.exit(0)
+    #|    data=dict(instance_code="INST")
+    #|elif action == ["approval","instances","initiated"]:
+    #|    assert "--page-all" in args and args[4]=="definition"
+    #|    print(json.dumps(dict(ok=True,data=dict(items=[]))))
+    #|    data=dict(instances=["OTHER",dict(instance_code="INST")])
+    #|elif action == ["approval","instances","get"]:
+    #|    data=dict(instance_code=args[4],uuid=open("created").read() if args[4]=="INST" and mode=="ok" else "wrong",status="PENDING")
+    #|elif args[:2] == ["im","+messages-send"]:
+    #|    content=json.loads(args[args.index("--content")+1])
+    #|    if "interactive" in args:
+    #|        assert content["schema"]=="2.0" and "confirm_submit_batch" in str(content) and "{{batch_id}}" not in str(content)
+    #|    data=dict(message_id="om_approval")
+    #|else: sys.exit(3)
+    #|print(json.dumps(dict(ok=True,code=0,data=data)))
+    #|PY
+  )
+  ctx
+}
+
+fn approval_seed(w : World, ctx : TaskContext, id : Int64, kind : String, group_id : String) -> String {
+  let file = ctx.config.channels.invoice.root_dir+"/"+id.to_string()+".pdf"
+  col_write(w,file,"invoice")
+  let sql = "INSERT INTO invoice_jobs(id,source_sha256,file_path,doc_kind,invoice_date,invoice_number,reimburse_mode,expense_type,"+
+    "expense_content,payment_method,buyer_name,item_content,amount_cents,currency,etc_group_id,status,created_at,updated_at) "+
+    "VALUES(?,?,?,?,'2026-12-20',?,'real','办公','文具','汇款','Acme','购纸',12345,'cny',?,'archived_excel','','')"
+  assert(col_must(inv_update(ctx.store,sql,[INum(id),IT("sha"+id.to_string()),IT(file),IT(kind),IT(id.to_string()),IT(group_id)])) == 1)
+  file
+}
+
+test "invoice approval groups ETC without extra amount, rechecks buyer and splits attachments" (w : World) {
+  let ctx = approval_fixture(w)
+  let store = ctx.store
+  let main = approval_seed(w,ctx,1L,"xml","etc")
+  let trans = approval_seed(w,ctx,2L,"etc_trans","etc")
+  let next = approval_seed(w,ctx,3L,"pdf_text","")
+  col_must(inv_update(store,"UPDATE invoice_jobs SET expense_type='差旅' WHERE id=3",[]))
+  let strict = col_must(build_approval_batches(w,store,ctx.config))
+  assert(strict.length() == 2)
+  let merged = col_must(build_approval_batches_with_options(w,store,ctx.config,true))
+  assert(merged.length() == 1 && merged[0].expense_type == "其他" && merged[0].total_amount_cents == 24690L)
+  assert(merged[0].attachment_paths.contains(trans) && merged[0].attachment_paths.length() == 3)
+  col_must(inv_update(store,"UPDATE invoice_jobs SET buyer_name='Other' WHERE id=3",[]))
+  let gated = col_must(build_approval_batches(w,store,ctx.config))
+  assert(gated.length() == 1 && gated[0].total_amount_cents == 12345L && gated[0].attachment_paths.contains(main))
+  col_must(inv_update(store,"UPDATE invoice_jobs SET remarks='[buyer_confirmed]',expense_type='办公' WHERE id=3",[]))
+  let f = col_must(inv_io(fs::create(w,next)))
+  assert(fs::set_len(w,f,31457280L).is_ok())
+  assert(col_must(build_approval_batches(w,store,ctx.config)).length() == 2)
+  assert(fs::set_len(w,f,31457281L).is_ok())
+  assert(fs::close(w,f).is_ok())
+  assert(build_approval_batches(w,store,ctx.config).is_err())
+  col_clean(w,ctx)
+}
+
+test "invoice approval UUID, external definitions, pending fence, reconciliation and status events" (w : World) {
+  assert(batch_id_to_uuid("batch_test") == "1a4bbd74-27d5-552a-a00d-a170ce3ad144")
+  assert(!approval_form_marker("[batch_test2]","batch_test") && approval_form_marker("[batch_test]","batch_test"))
+  assert(!approval_match(col_json("{\"uuid\":\"other\",\"form\":\"[batch_test]\"}"),"batch_test","expected"))
+  let ctx = approval_fixture(w)
+  let store = ctx.store
+  let home = ctx.assistant_home
+  approval_seed(w,ctx,1L,"xml","")
+  let b = col_must(build_approval_batches(w,store,ctx.config))[0]
+  assert(mark_batch_pending_submit(store,b.batch_id,[1L,999L]).is_err())
+  let dry = TaskContext::{..ctx,dry_run:true}
+  assert(col_must(submit_approval_batch(w,dry,store,b)) == DryRunPreview)
+  assert(col_must(reconcile_pending_submit(w,ctx,store)).is_empty() && !fs_exists(w,home+"/trace"))
+  col_write(w,home+"/mode","external")
+  assert(submit_approval_batch(w,ctx,store,b) is Err(wb_core::InvalidInput(_)))
+  assert(col_must(wb_core::get_kv(store,"approval_form_schema:definition")) is None)
+  col_write(w,home+"/mode","fail_upload")
+  assert(submit_approval_batch(w,ctx,store,b).is_err())
+  assert(col_must(approval_job(store,1L)).status == "archived_excel")
+  col_write(w,home+"/mode","uncertain")
+  assert(col_must(submit_approval_batch(w,ctx,store,b)) is PendingSubmitUncertain(_))
+  assert(col_read(w,home+"/created") == batch_id_to_uuid(b.batch_id))
+  assert(col_read(w,home+"/trace").split("approval approvals get").length() == 3)
+  assert(col_must(approval_job(store,1L)).status == "pending_submit")
+  assert(submit_approval_batch(w,ctx,store,b).is_err())
+  assert(!col_must(reconcile_pending_submit(w,dry,store))[0].resolved)
+  assert(!col_must(reconcile_pending_submit(w,ctx,store))[0].resolved)
+  assert(col_must(approval_job(store,1L)).status == "pending_submit")
+  col_write(w,home+"/mode","ok")
+  let result = col_must(reconcile_pending_submit(w,ctx,store))
+  assert(result[0].resolved && result[0].new_status == "submitted" && result[0].approval_instance_code == "INST")
+  assert(col_must(approval_job(store,1L)).excel_writeback_status == "backfilled")
+  assert(col_must(handle_approval_status_event(w,ctx,store,"INST","PENDING")) == 0)
+  assert(col_must(handle_approval_status_event(w,ctx,store,"INST","APPROVED")) == 1)
+  assert(col_must(handle_approval_status_event(w,ctx,store,"INST","REJECTED")) == 0)
+  assert(col_must(approval_job(store,1L)).status == "approved")
+  assert(map_feishu_approval_status("canceled") == Some("rejected"))
+  col_clean(w,ctx)
+}
+
+test "invoice approval card deferred binding, replay rejection, stale processing and explicit submit" (w : World) {
+  let ctx = approval_fixture(w)
+  let store = ctx.store
+  approval_seed(w,ctx,1L,"xml","")
+  let b = col_must(build_approval_batches(w,store,ctx.config))[0]
+  ctx.config.global.notify_window = "11:00-17:00"
+  assert(col_must(send_batch_submit_card(w,ctx,store,b)) == wb_core::DeferredQuietHours)
+  let p = CardCallbackPayload::{..card_callback_payload_default(),operator_open_id:"ou_owner",open_message_id:"om_deferred",
+    batch_id:b.batch_id,action:"cancel_batch",event_id:"event-1",callback_token:"token-1"}
+  assert(handle_batch_card_callback(w,ctx,store,p).is_err())
+  col_must(inv_update(store,"UPDATE notifications SET status='sent',open_message_id='om_deferred' WHERE dedup_key=?",
+    [IT("inv-batch-card-"+b.batch_id)]))
+  assert(col_must(has_active_batch_card(store,b)))
+  assert(col_must(handle_batch_card_callback(w,TaskContext::{..ctx,dry_run:true},store,p)) == Cancelled(b.batch_id))
+  assert(col_must(ack_card_callback(w,store,ctx.config,p,inv_excel_now(ctx))).ack_within_3s)
+  assert(col_must(handle_batch_card_callback(w,ctx,store,p)) == Cancelled(b.batch_id))
+  assert(!col_must(has_active_batch_card(store,b)) && handle_batch_card_callback(w,ctx,store,p).is_err())
+  ctx.config.global.notify_window = "08:00-21:00"
+  let live = col_must(build_approval_batches(w,store,ctx.config))[0]
+  assert(col_must(send_batch_submit_card(w,ctx,store,live)) == wb_core::Sent("om_approval"))
+  let key = batch_card_kv_key(live.batch_id)
+  col_must(inv_update(store,"DELETE FROM runtime_kv WHERE k=?",[IT(key)]))
+  assert(col_must(send_batch_submit_card(w,ctx,store,live)) == wb_core::Deduplicated)
+  let rec = match batch_record(col_kv(store,key)) { Some(r) => r, None => panic("dedup binding missing") }
+  rec.status = "processing"
+  col_must(wb_core::set_kv(store,key,batch_record_json(rec)))
+  let lock = col_must(wb_core::flock_acquire(w,wb_core::resolve_lock_path(w,ctx.assistant_home,"invoice_batch.lock"),false))
+  assert(col_must(reconcile_stale_processing_batch_cards(w,store)) == 1)
+  wb_core::flock_release(lock)
+  assert(!col_must(has_active_batch_card(store,live)))
+  let confirm = CardCallbackPayload::{..p,batch_id:live.batch_id,open_message_id:"om_approval",action:"confirm_submit_batch"}
+  assert(handle_batch_card_callback(w,ctx,store,confirm).is_err())
+  let fresh = CardCallbackPayload::{..confirm,event_id:"event-2",callback_token:"token-2"}
+  assert(handle_batch_card_callback(w,ctx,store,CardCallbackPayload::{..fresh,operator_open_id:"wrong"}).is_err())
+  assert(!fs_exists(w,ctx.assistant_home+"/created"))
+  assert(col_must(handle_batch_card_callback(w,ctx,store,fresh)) == BatchSubmitted(live.batch_id,Submitted("INST")))
+  assert(col_must(approval_job(store,1L)).status == "submitted")
+  assert(handle_batch_card_callback(w,ctx,store,fresh).is_err())
+  col_clean(w,ctx)
+}
+
+test "invoice F11 reconcile_submitted_approvals resolves missed terminal status and enforces identity" (w : World) {
+  let ctx = approval_fixture(w)
+  let store = ctx.store
+  approval_seed(w, ctx, 1L, "xml", "")
+  col_must(inv_update(store, "UPDATE invoice_jobs SET status='submitted',approval_instance_code='INST_DONE' WHERE id=1", []))
+
+  // First test mismatched approval_code -> MUST NOT resolve and reports failed=1 (A-F4/A-F5)
+  col_script(w, ctx.assistant_home + "/lark",
+    #|echo '{"code":0,"data":{"instance_code":"INST_DONE","approval_code":"WRONG_DEF","open_id":"ou_owner","status":"APPROVED"}}'
+  )
+  let r1 = col_must(reconcile_submitted_approvals(w, ctx, store))
+  assert(r1.updated == 0 && r1.failed == 1)
+  assert(col_must(approval_job(store, 1L)).status == "submitted")
+
+  // Second test cross-instance mismatch (returned instance_code != requested) -> MUST NOT resolve (A-F4)
+  col_script(w, ctx.assistant_home + "/lark",
+    #|echo '{"code":0,"data":{"instance_code":"INST_OTHER","approval_code":"definition","open_id":"ou_owner","status":"APPROVED"}}'
+  )
+  let r2 = col_must(reconcile_submitted_approvals(w, ctx, store))
+  assert(r2.updated == 0 && r2.failed == 1)
+  assert(col_must(approval_job(store, 1L)).status == "submitted")
+
+  // Next test matching instance_code + approval_code + open_id + APPROVED -> MUST resolve to approved
+  col_script(w, ctx.assistant_home + "/lark",
+    #|case "$*" in
+    #|  *instances*get*) echo '{"code":0,"data":{"instance_code":"INST_DONE","approval_code":"definition","open_id":"ou_owner","status":"APPROVED"}}' ;;
+    #|  *) echo '{"code":0,"data":{"message_id":"om_reconciled"}}' ;;
+    #|esac
+  )
+  let r3 = col_must(reconcile_submitted_approvals(w, ctx, store))
+  assert(r3.updated == 1 && r3.failed == 0)
+  assert(col_must(approval_job(store, 1L)).status == "approved")
+  col_clean(w, ctx)
+}

@@ -1,0 +1,344 @@
+import "wb_core"
+import "json"
+import "proc"
+
+struct DevRun {
+  events : Array[wb_core::NewEvent]
+  errors : Array[String]
+  cache : Map[String,String]
+  mut attempted : Bool
+  mut success : Bool
+}
+
+fn dev_run() -> DevRun {
+  DevRun::{events:[],errors:[],cache:Map::new(),attempted:false,success:false}
+}
+
+struct GhIdentity {
+  orgs : ImmArray[String]
+  users : ImmArray[String]
+  aliases : ImmArray[String]
+  now : String
+}
+
+fn gh_member(raw : String, list : ImmArray[String]) -> Bool {
+  let s = wb_core::ascii_lower(raw.trim())
+  if s.is_empty() { return false }
+  for entry in list { if wb_core::ascii_lower(entry.trim()) == s { return true } }
+  false
+}
+
+fn gh_mine(s : String, who : GhIdentity) -> Bool {
+  gh_member(s,who.users) || gh_member(s,who.aliases)
+}
+
+fn gh_bot(author : String) -> Bool {
+  let s = wb_core::ascii_lower(author.trim())
+  ["dependabot-preview[bot]","dependabot","renovate"].contains(s) || s.starts_with("dependabot[") || s.starts_with("renovate[")
+}
+
+fn gh_issue(row : json::JsonValue, repo : String, who : GhIdentity) -> Option[wb_core::NewEvent] {
+  let author = col_str(col_get(row,"user"),"login").trim()
+  if gh_bot(author) { return None }
+  let internal = author.is_empty() || wb_core::ascii_lower(author) == wb_core::ascii_lower(repo.split("/")[0]) ||
+  gh_member(author,who.orgs) || gh_member(author,who.users)
+  let mut tag = if internal { "[GITHUB_" } else { "[GITHUB_EXTERNAL_" }
+  tag += if col_get(row,"pull_request") is json::JNull { "ISSUE]" } else { "PR]" }
+  let names : Array[String] = []
+  let mut p0 = false
+  for entry in col_arr(col_get(row,"labels")) {
+    let name = col_str(entry,"name").trim()
+    if name.is_empty() { continue }
+    names.push(name)
+    let lower = wb_core::ascii_lower(name)
+    if col_any(lower,["security","critical"]) || col_bounded(lower,["bug","p0"]) { p0 = true }
+  }
+  if p0 { tag += " [GITHUB_P0]" }
+  let num = col_num(row,"number").to_string()
+  let ts = col_first([col_str(row,"updated_at"),col_str(row,"created_at")])
+  let url = col_str(row,"html_url")
+  let body = tag+" #"+num+" "+col_str(row,"title")+" (by "+col_first([author,"unknown"])+", comments="+
+  col_num(row,"comments").to_string()+", labels=["+names.join(",")+"])"+if url.is_empty() { "" } else { " "+url }
+  Some(col_event("github",repo,"gh-issue-"+repo+"-"+num+"-"+col_first([ts,"open"]),col_first([author,"github"]),
+    col_first([ts,who.now]),who.now,body,col_first([url,"github:"+repo+"#"+num]),gh_mine(author,who)))
+}
+
+fn gh_alert(row : json::JsonValue, repo : String, now : String) -> Option[wb_core::NewEvent] {
+  if wb_core::ascii_lower(col_str(row,"state")) != "open" { return None }
+  let pkg = col_get(col_get(row,"dependency"),"package")
+  let eco = col_str(pkg,"ecosystem")
+  let name = col_first([(if eco.is_empty() { "" } else { eco+":" })+col_str(pkg,"name"),"unknown-pkg"])
+  let adv = col_get(row,"security_advisory")
+  let severity = col_first([col_str(adv,"severity"),col_str(col_get(row,"security_vulnerability"),"severity"),"unknown"])
+  let summary = col_first([col_str(adv,"summary"),"Dependabot security alert"])
+  let advisory = col_first([col_str(adv,"cve_id"),col_str(adv,"ghsa_id"),"advisory"])
+  let p0 = if ["critical","high"].contains(wb_core::ascii_lower(severity)) { " [GITHUB_P0]" } else { "" }
+  let ts = col_first([col_str(row,"updated_at"),col_str(row,"created_at")])
+  let num = col_num(row,"number").to_string()
+  let body = "[GITHUB_SECURITY_ALERT]"+p0+" ["+severity+"] #"+num+" "+name+": "+summary+" ("+advisory+")"
+  Some(col_event("github",repo,"gh-sec-alert-"+repo+"-"+num+"-"+col_first([ts,"open"]),"dependabot_security",
+    col_first([ts,now]),now,body,col_first([col_str(row,"html_url"),"github:"+repo+"/security/dependabot/"+num]),false))
+}
+
+fn gh_run_time(row : json::JsonValue) -> String {
+  for k in ["created_at","updated_at"] {
+    let ts = col_str(row,k).trim()
+    if wb_core::parse_rfc3339_epoch_secs(ts).is_some() { return ts }
+  }
+  ""
+}
+
+fn gh_ci(repo : String, rows : Array[json::JsonValue], now : String) -> Array[wb_core::NewEvent] {
+  let groups : Map[String,Array[json::JsonValue]] = Map::new()
+  for row in rows {
+    if wb_core::ascii_lower(col_str(row,"status")) != "completed" { continue }
+    let wf = col_num(row,"workflow_id")
+    let name = col_str(row,"name").trim()
+    let key = if wf > 0L { "wf:"+wf.to_string() } else if !name.is_empty() { "name:"+name } else { "wf:default" }
+    let branch = col_first([col_str(row,"head_branch"),"default"])
+    let group = key+"\x1f"+branch
+    let xs = groups.get(group).unwrap_or([])
+    let mut i = xs.length()
+    xs.push(row)
+    let ts = gh_run_time(row)
+    while i > 0 {
+      let before = gh_run_time(xs[i-1])
+      if col_before(ts,before) || (!col_before(before,ts) && col_num(row,"id") <= col_num(xs[i-1],"id")) { break }
+      xs[i] = xs[i-1]
+      i -= 1
+    }
+    xs[i] = row
+    groups.set(group,xs)
+  }
+  let out : Array[wb_core::NewEvent] = []
+  for key in json::sorted_keys(groups) {
+    let xs = groups.get(key).unwrap_or([])
+    let mut count = 0
+    for row in xs {
+      if wb_core::ascii_lower(col_str(row,"conclusion")) != "failure" { break }
+      count += 1
+    }
+    if count < 2 { continue }
+    let parts = key.split("\x1f")
+    let r = xs[0]
+    let label = col_first([col_str(r,"name"),parts[0]])
+    let id = col_num(r,"id").to_string()
+    let url = col_str(r,"html_url")
+    let ts = col_first([col_str(r,"updated_at"),col_str(r,"created_at"),now])
+    let body = "[CI_CONSECUTIVE_FAILURE] "+repo+" workflow='"+label+"' branch='"+parts[1]+"' consecutive_failures="+
+    count.to_string()+" latest_run_id="+id+if url.is_empty() { "" } else { " "+url }
+    out.push(col_event("github",repo,"gh-ci-fail-"+repo+"-"+parts[0]+"-"+parts[1]+"-"+id,"github_actions",ts,now,
+      body,col_first([url,"github:"+repo+"/actions/runs/"+id]),false))
+  }
+  out
+}
+
+fn gh_valid_row(r : json::JsonValue, kind : Int) -> Bool {
+  if !col_fields_ok(r,["created_at","updated_at","html_url"],[],[]) { return false }
+  if kind == 2 {
+    if !(col_get(r,"id") is json::JInt(_)) || col_num(r,"id") < 0L ||
+    !col_fields_ok(r,["name","status","head_branch"],["workflow_id"],[]) || col_num(r,"workflow_id") < 0L { return false }
+    return (col_get(r,"conclusion") is json::JNull) || (col_get(r,"conclusion") is json::JStr(_))
+  }
+  if !(col_get(r,"number") is json::JInt(_)) || col_num(r,"number") < 0L { return false }
+  if kind == 1 {
+    if !(col_get(r,"state") is json::JStr(_)) { return false }
+    for k in ["security_advisory","security_vulnerability","dependency"] {
+      let v = col_get(r,k)
+      if !(v is json::JNull) && !col_fields_ok(v,["ghsa_id","summary","severity"],[],[]) { return false }
+    }
+    let pkg = col_get(col_get(r,"dependency"),"package")
+    let cve = col_get(col_get(r,"security_advisory"),"cve_id")
+    return ((pkg is json::JNull) || col_fields_ok(pkg,["name","ecosystem"],[],[])) && ((cve is json::JNull) || (cve is json::JStr(_)))
+  }
+  if !(col_get(r,"title") is json::JStr(_)) || !col_fields_ok(r,[],["comments"],[]) || col_num(r,"comments") < 0L { return false }
+  if json::obj_get(r,"labels") is Some(v) {
+    if !(v is json::JArr(_)) { return false }
+    for x in col_arr(v) { if !col_fields_ok(x,["name"],[],[]) { return false } }
+  }
+  let user = col_get(r,"user")
+  (user is json::JNull) || col_fields_ok(user,["login"],[],[])
+}
+
+struct GhResult {
+  events : ImmArray[wb_core::NewEvent]
+  errors : ImmArray[String]
+  tags : ImmArray[(String,String)]
+  success : Bool
+}
+
+fn gh_repo(w : World, c : GhClient, repo : String, who : GhIdentity, budget : GhBudget) -> GhResult {
+  let events : Array[wb_core::NewEvent] = []
+  let errors : Array[String] = []
+  let tags : Array[(String,String)] = []
+  let mut success = false
+  let endpoints = ["issues?state=open&sort=updated&direction=desc&per_page=30","dependabot/alerts?state=open&per_page=10","actions/runs?per_page=5"]
+  let labels = ["issues","dependabot alerts","actions runs"]
+  for kind in 0..3 {
+    let ep = "/repos/"+repo+"/"+endpoints[kind]
+    let label = "repo "+repo+" "+labels[kind]
+    let page = match gh_single(w,c,ep,budget) {
+      Ok(x) => x
+      Err(GhSkip) => continue
+      Err(GhBudget) => break
+      Err(e) => { errors.push(label+": "+gh_message(e)); continue }
+    }
+    if !(page.value is json::JNull) {
+      let value = if kind == 2 { col_get(page.value,"workflow_runs") } else { page.value }
+      let mut valid = value is json::JArr(_)
+      let rows = col_arr(value)
+      for row in rows { if !gh_valid_row(row,kind) { valid = false; break } }
+      if !valid { errors.push(label+" parse: invalid gh api JSON for "+ep); continue }
+      if kind == 2 { events.extend(gh_ci(repo,rows,who.now)) } else {
+        for row in rows {
+          let event = if kind == 0 { gh_issue(row,repo,who) } else { gh_alert(row,repo,who.now) }
+          if event is Some(ev) { events.push(ev) }
+        }
+      }
+    }
+    success = true
+    if !page.etag.is_empty() { tags.push((gh_etag_kv_key(ep),page.etag)) }
+  }
+  GhResult::{events:events.to_imm(),errors:errors.to_imm(),tags:tags.to_imm(),success}
+}
+
+fn gh_enrich(w : World, c : GhClient, names : ImmArray[String], who : GhIdentity, b : GhBudget, run : DevRun) -> Unit {
+  let replies : Channel[(Int,GhResult)] = Channel::new(names.length()+1)
+  let next = AtomicInt::new(0)
+  scope(w,fn(sc : Scope) -> Unit {
+    for i in 0..4 {
+      if i >= names.length() { break }
+      spawn(sc,fn() -> Unit {
+        while true {
+          let idx = next.fetch_add(1)
+          if idx >= names.length() { break }
+          let _ = replies.send((idx,gh_repo(w,c,names[idx],who,b)))
+        }
+      })
+    }
+  })
+  let ordered : Map[Int,GhResult] = Map::new()
+  for _ in 0..names.length() { if replies.recv() is Some(pair) { ordered.set(pair.0,pair.1) } }
+  for i in 0..names.length() {
+    if ordered.get(i) is Some(r) {
+      if r.success { run.success = true }
+      for ev in r.events { run.events.push(ev) }
+      for e in r.errors { run.errors.push(e) }
+      for tag in r.tags { run.cache.set(tag.0,tag.1) }
+    }
+  }
+}
+
+fn gh_select(repos : Array[(String,Int64)], previous : String) -> Array[String] {
+  let sorted : Array[(String,Int64)] = []
+  let cutoff = if repos.length() > 20 { wb_core::parse_rfc3339_epoch_secs(previous).unwrap_or(-62135596800L)-2592000L } else { -62135596800L }
+  for r in repos {
+    if r.1 != -62135596801L && r.1 < cutoff { continue }
+    let mut i = sorted.length()
+    sorted.push(r)
+    while i > 0 && (sorted[i-1].1 < r.1 || (sorted[i-1].1 == r.1 && sorted[i-1].0 > r.0)) {
+      sorted[i] = sorted[i-1]
+      i -= 1
+    }
+    sorted[i] = r
+    if sorted.length() > 20 { let _ = sorted.pop() }
+  }
+  let names : Array[String] = []
+  for r in sorted { names.push(r.0) }
+  names
+}
+
+fn gh_collect(w : World, ctx : TaskContext, prev : wb_core::CursorRow, run : DevRun) -> Result[Unit,wb_core::CoreError] {
+  let cfg = ctx.config.channels.dev
+  let c = gh_client(w,ctx.config.channels.integrations.gh_bin,ctx.store)
+  let who = GhIdentity::{orgs:cfg.github_orgs.to_imm(),users:cfg.github_users.to_imm(),aliases:ctx.config.persona.self_aliases.to_imm(),now:ctx.now_rfc3339}
+  let allowed : Map[String,Bool] = Map::new()
+  let mut names : Array[String] = []
+  if !cfg.github_repos.is_empty() {
+    for raw in cfg.github_repos {
+      let slug = raw.trim()
+      if !wb_core::is_valid_github_repo_slug(slug) {
+        run.errors.push("invalid github_repos entry skipped: '"+slug+"'")
+        continue
+      }
+      let lower = wb_core::ascii_lower(slug)
+      if allowed.get(lower).is_none() && names.length() < 50 { names.push(slug) }
+      allowed.set(lower,true)
+    }
+  } else {
+    let repos : Array[(String,Int64)] = []
+    let seen : Map[String,Bool] = Map::new()
+    for kind in ["org","user"] {
+      let owners = if kind == "org" { cfg.github_orgs } else { cfg.github_users }
+      for owner in owners {
+        run.attempted = true
+        let ep = "/"+kind+"s/"+owner+"/repos?per_page=100"
+        let (rows,_) = match gh_pages(w,c,ep,"") {
+          Ok(x) => x
+          Err(e) => { run.errors.push(kind+" "+owner+": "+e); continue }
+        }
+        run.success = true
+        for row in rows {
+          let repo = col_str(row,"full_name")
+          if !wb_core::is_valid_github_repo_slug(repo) || !col_fields_ok(row,["updated_at","pushed_at"],[],[]) {
+            return Err(wb_core::Proc("invalid gh "+kind+" repos JSON"))
+          }
+          let updated = col_str(row,"updated_at")
+          let lower = wb_core::ascii_lower(repo)
+          if seen.get(lower).is_none() {
+            seen.set(lower,true)
+            let a = wb_core::parse_rfc3339_epoch_secs(updated).unwrap_or(-62135596801L)
+            let b = wb_core::parse_rfc3339_epoch_secs(col_str(row,"pushed_at")).unwrap_or(-62135596801L)
+            repos.push((repo,if a > b { a } else { b }))
+          }
+          run.events.push(col_event("github",repo,"repo-sync-"+repo+"-"+updated,owner,col_first([updated,who.now]),who.now,
+            "Discovered "+kind+" repo "+repo,"github:"+repo,false))
+        }
+      }
+    }
+    names = gh_select(repos,prev.last_ok_fetched_at)
+  }
+  if !names.is_empty() {
+    run.attempted = true
+    let b = GhBudget::{deadline:proc::deadline_after(w,55000),timeout:15000,delay:500,min_spawn:500,min_retry:2000,stop:AtomicInt::new(0)}
+    gh_enrich(w,c,names.to_imm(),who,b,run)
+  }
+  if cfg.include_participating {
+    run.attempted = true
+    let ep = "/notifications?participating=true"
+    let key = gh_notification_key(ep,allowed)
+    match gh_pages(w,c,ep,key) {
+      Err(e) => run.errors.push("notifications: "+e)
+      Ok(pair) => {
+        run.success = true
+        for n in pair.0 {
+          let repo = col_str(col_get(n,"repository"),"full_name")
+          let subject = col_get(n,"subject")
+          for actor_key in ["sender","author"] {
+            let user = col_get(n,actor_key)
+            if !(user is json::JNull) && !col_fields_ok(user,["login"],[],[]) {
+              return Err(wb_core::Proc("invalid gh notifications JSON"))
+            }
+          }
+          if !(col_get(n,"id") is json::JStr(_)) || !col_fields_ok(n,["reason","updated_at"],[],[]) ||
+            (json::obj_get(n,"subject").is_some() && !col_fields_ok(subject,["type","title"],[],[])) ||
+            (json::obj_get(n,"repository").is_some() && !col_fields_ok(col_get(n,"repository"),["full_name"],[],[])) {
+            return Err(wb_core::Proc("invalid gh notifications JSON"))
+          }
+          if !cfg.github_repos.is_empty() && allowed.get(wb_core::ascii_lower(repo)).is_none() { continue }
+          let title = col_str(subject,"title")
+          let lower = wb_core::ascii_lower(title)
+          let reason = col_str(n,"reason")
+          if col_any(lower,["dependabot","renovate"]) || (cfg.ignore_ci_activity && reason == "ci_activity" && !lower.contains("fail")) { continue }
+          let sender = col_get(n,"sender")
+          let actor = col_str(if sender is json::JNull { col_get(n,"author") } else { sender },"login").trim()
+          run.events.push(col_event("github",repo,"notif-"+col_str(n,"id"),col_first([actor,reason]),
+            col_first([col_str(n,"updated_at"),who.now]),who.now,"["+col_str(subject,"type")+"] "+title,
+            "github:"+repo,gh_mine(actor,who)))
+        }
+        if !pair.1.is_empty() { run.cache.set(key,pair.1) }
+      }
+    }
+  }
+  Ok(())
+}

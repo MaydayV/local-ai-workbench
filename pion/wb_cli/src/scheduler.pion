@@ -1,0 +1,1038 @@
+///| Task scheduler, calendar slot gating, deferred interactive card binding (R16),
+///| bounded concurrent subprocess dispatch, and failure recording matching cli/src/scheduler.rs.
+
+import "fs"
+import "json"
+import "os"
+import "time"
+import "wb_core"
+import "wb_tasks"
+
+pub let SCHEDULE_JITTER_SLACK_SEC : Int64 = 30L
+let MAX_STDERR_SUMMARY_BYTES : Int = 512
+
+pub struct TickReport {
+  pub paused : Bool
+  pub offline : Bool
+  pub flushed_pending : Int
+  pub flood_collapsed : Bool
+  pub failed_tasks : Int
+  pub outcomes : Array[wb_tasks::TaskOutcome]
+}
+
+fn sched_pad2(n : Int) -> String {
+  if n < 10 {
+    "0" + n.to_string()
+  } else {
+    n.to_string()
+  }
+}
+
+fn sched_pad4(n : Int) -> String {
+  let s = n.to_string()
+  if s.length() >= 4 {
+    s
+  } else {
+    "0000".slice(0, 4 - s.length()) + s
+  }
+}
+
+fn sched_date_of(now : wb_core::NotifyTime) -> time::Date {
+  let (y, m, d, _, _, _) = wb_core::notify_time_civil(now)
+  match time::Date::new(y, m, d) {
+    Ok(dt) => dt
+    Err(_) => match time::Date::new(1970, 1, 1) {
+      Ok(dt) => dt
+      Err(_) => panic("unreachable epoch date")
+    }
+  }
+}
+
+pub fn daily_slot_key(now : wb_core::NotifyTime) -> String {
+  let (y, m, d, _, _, _) = wb_core::notify_time_civil(now)
+  "daily:" + sched_pad4(y) + "-" + sched_pad2(m) + "-" + sched_pad2(d)
+}
+
+pub fn weekly_slot_key(now : wb_core::NotifyTime) -> String {
+  let iw = sched_date_of(now).iso_week_date()
+  "weekly:" + sched_pad4(iw.year) + "-W" + sched_pad2(iw.week)
+}
+
+pub fn monthly_slot_key(now : wb_core::NotifyTime) -> String {
+  let (y, m, _, _, _, _) = wb_core::notify_time_civil(now)
+  "monthly:" + sched_pad4(y) + "-" + sched_pad2(m)
+}
+
+pub fn is_last_two_days_of_month(now : wb_core::NotifyTime) -> Bool {
+  let dt = sched_date_of(now)
+  match dt.add_days(2) {
+    Ok(plus2) => plus2.month != dt.month
+    Err(_) => false
+  }
+}
+
+fn slot_covers(last_slot_key : String, token : String) -> Bool {
+  for part in last_slot_key.split("|") {
+    if part == token {
+      return true
+    }
+  }
+  false
+}
+
+fn is_interval_due(now : wb_core::NotifyTime, last_ts : Option[String], interval_sec : Int64) -> Bool {
+  let ts = match last_ts {
+    Some(s) => {
+      let t = s.trim()
+      if t.length() == 0 {
+        return true
+      }
+      t
+    }
+    None => return true
+  }
+  let prev_secs = match wb_core::parse_rfc3339_epoch_secs(ts) {
+    Some(sec) => sec
+    None => return true
+  }
+  let elapsed = now.epoch_secs - prev_secs
+  let slack_elapsed = if elapsed > 9223372036854775807L - SCHEDULE_JITTER_SLACK_SEC {
+    9223372036854775807L
+  } else {
+    elapsed + SCHEDULE_JITTER_SLACK_SEC
+  }
+  slack_elapsed >= interval_sec
+}
+
+pub fn is_task_due(
+  tid : wb_tasks::TaskId,
+  now : wb_core::NotifyTime,
+  schedule : Option[wb_core::TaskScheduleRow],
+  cursor_last_ok : Option[String],
+  interval_sec : Int64,
+) -> Bool {
+  let sched_ts : Option[String] = match schedule {
+    Some(s) => {
+      if s.last_run_at.trim().length() > 0 {
+        Some(s.last_run_at)
+      } else {
+        None
+      }
+    }
+    None => None
+  }
+  let last_ts = match sched_ts {
+    Some(s) => Some(s)
+    None => cursor_last_ok
+  }
+
+  let interval_due = is_interval_due(now, last_ts, interval_sec)
+  if tid != wb_tasks::JobDigestAndHealth {
+    return interval_due
+  }
+  if interval_due {
+    return true
+  }
+
+  let last_slot_key = match schedule {
+    Some(s) => s.last_slot_key
+    None => ""
+  }
+  let (_, _, _, hour, _, _) = wb_core::notify_time_civil(now)
+
+  let daily_key = daily_slot_key(now)
+  if hour >= 9 && !slot_covers(last_slot_key, daily_key) {
+    return true
+  }
+
+  let weekly_key = weekly_slot_key(now)
+  let is_sun = match sched_date_of(now).weekday() {
+    time::Sun => true
+    _ => false
+  }
+  if is_sun && hour >= 21 && !slot_covers(last_slot_key, weekly_key) {
+    return true
+  }
+
+  let monthly_key = monthly_slot_key(now)
+  is_last_two_days_of_month(now) && hour >= 9 && !slot_covers(last_slot_key, monthly_key)
+}
+
+/// Checks whether the host has usable external network connectivity (core/src/net.rs parity).
+pub fn cli_is_network_online(w : World, config : wb_core::Config) -> Bool {
+  if !wb_core::has_active_external_interface() {
+    return false
+  }
+  let targets = wb_core::network_probe_targets(config)
+  for pair in targets {
+    let (host, port) = pair
+    if wb_core::probe_tcp_target(w, host, port, 1500) {
+      return true
+    }
+  }
+  false
+}
+
+fn sched_is_file(w : World, p : String) -> Bool {
+  match fs::stat(w, p) {
+    Ok(m) => match m.kind { fs::File => true; _ => false }
+    Err(_) => false
+  }
+}
+
+pub fn resolve_task_runner_bin(w : World, allow_inproc_fallback : Bool) -> Result[Option[String], wb_core::CoreError] {
+  match env_get(w, "ASSISTANT_CORE_BIN") {
+    Some(override_bin) => {
+      let trimmed = override_bin.trim()
+      if trimmed.length() > 0 {
+        if sched_is_file(w, trimmed) {
+          return Ok(Some(trimmed))
+        }
+        return Err(wb_core::NotFound("ASSISTANT_CORE_BIN not found: " + trimmed))
+      }
+    }
+    None => ()
+  }
+
+  let exe = match os::current_exe(w) {
+    Ok(p) => p
+    Err(e) => return Err(wb_core::Io("os::current_exe failed: " + e.message))
+  }
+  if allow_inproc_fallback {
+    let base = wb_core::path_basename(exe)
+    if base == "assistant-core" {
+      Ok(Some(exe))
+    } else {
+      Ok(None)
+    }
+  } else {
+    Ok(Some(exe))
+  }
+}
+
+pub fn truncate_utf8(s : String, max_bytes : Int) -> String {
+  if s.length() <= max_bytes {
+    return s
+  }
+  let mut idx = max_bytes
+  if idx < 0 {
+    return ""
+  }
+  while idx > 0 && (s[idx] & 192) == 128 {
+    idx -= 1
+  }
+  s.slice(0, idx)
+}
+
+pub fn parse_task_outcome_stdout(stdout_bytes : Bytes) -> Result[wb_tasks::TaskOutcome, wb_core::CoreError] {
+  let text = stdout_bytes.to_string()
+  match json::parse(text) {
+    Ok(v) => {
+      match wb_tasks::task_outcome_from_json(v) {
+        Ok(o) => return Ok(o)
+        Err(_) => ()
+      }
+    }
+    Err(_) => ()
+  }
+  let lines = text.split("\n")
+  let mut i = lines.length() - 1
+  while i >= 0 {
+    let ln = lines[i].trim()
+    if ln.length() > 0 {
+      match json::parse(ln) {
+        Ok(v) => return wb_tasks::task_outcome_from_json(v)
+        Err(e) => return Err(wb_core::Json(e))
+      }
+    }
+    i -= 1
+  }
+  Err(wb_core::Json("empty task subprocess stdout"))
+}
+
+pub fn looks_like_db_error(msg : String) -> Bool {
+  let lower = wb_core::ascii_lower(msg)
+  lower.contains("sqlite") ||
+  lower.contains("database") ||
+  lower.contains("corrupt") ||
+  lower.contains("malformed") ||
+  lower.contains("disk i/o")
+}
+
+pub fn mark_scheduler_db_unhealthy(w : World, home : String, paused : Bool) -> Unit {
+  let now_rfc = wb_core::now_rfc3339_local(w)
+  let _ = wb_core::update_health_locked(w, home, fn(health : wb_core::HealthState) -> Unit {
+    health.updated_at = now_rfc
+    health.global_paused = paused
+    health.checks.db_integrity_ok = false
+  })
+}
+
+pub fn record_scheduler_failure(
+  w : World,
+  home : String,
+  store : wb_core::Store,
+  paused : Bool,
+  tid : wb_tasks::TaskId,
+  started_at : String,
+  duration_ms : Int64,
+  exit_code : Int,
+  raw_err : String,
+) -> wb_tasks::TaskOutcome {
+  let err_msg = wb_core::redact(raw_err).text
+  let finished_at = wb_core::now_rfc3339_local(w)
+  let mut db_error_seen = tid == wb_tasks::JobDigestAndHealth && looks_like_db_error(raw_err)
+  let tid_str = wb_tasks::task_id_as_str(tid)
+
+  match wb_core::record_run(
+    store,
+    wb_core::NewRun::{
+      task_id: tid_str,
+      started_at: started_at,
+      finished_at: finished_at,
+      duration_ms: duration_ms,
+      exit_code: exit_code,
+      status: "fail",
+      coverage_range: "",
+      fetched_count: 0L,
+      inserted_count: 0L,
+      skipped_count: 0L,
+      redacted_count: 0L,
+      llm_calls: 0L,
+      est_tokens: 0L,
+      error_summary: err_msg,
+    },
+  ) {
+    Err(wb_core::Db(_)) => db_error_seen = true
+    _ => ()
+  }
+
+  let prev_slot_key = match wb_core::get_task_schedule(store, tid_str) {
+    Ok(Some(r)) => r.last_slot_key
+    _ => ""
+  }
+  match wb_core::upsert_task_schedule(
+    store,
+    wb_core::TaskScheduleRow::{
+      task_id: tid_str,
+      last_run_at: finished_at,
+      last_status: "fail",
+      last_slot_key: prev_slot_key,
+      updated_at: finished_at,
+    },
+  ) {
+    Err(wb_core::Db(_)) => db_error_seen = true
+    _ => ()
+  }
+
+  let _ = wb_core::update_health_locked(w, home, fn(health : wb_core::HealthState) -> Unit {
+    health.updated_at = finished_at
+    health.global_paused = paused
+    if db_error_seen {
+      health.checks.db_integrity_ok = false
+    }
+    let entry = match health.sources.get(tid_str) {
+      Some(e) => e
+      None => {
+        let ne = wb_core::source_health_default()
+        health.sources.set(tid_str, ne)
+        ne
+      }
+    }
+    entry.status = "fail"
+    entry.consecutive_fails += 1
+    entry.last_err = err_msg
+  })
+  wb_tasks::task_outcome_fail(tid, err_msg)
+}
+
+pub fn child_recorded_run_since(
+  store : wb_core::Store,
+  tid : wb_tasks::TaskId,
+  started_at : String,
+) -> Bool {
+  let rows = match wb_core::list_runs(store, Some(wb_tasks::task_id_as_str(tid)), 1) {
+    Ok(rs) => rs
+    Err(_) => return false
+  }
+  if rows.length() == 0 {
+    return false
+  }
+  let latest = rows[0]
+  match (wb_core::parse_rfc3339_epoch_secs(latest.started_at), wb_core::parse_rfc3339_epoch_secs(started_at)) {
+    (Some(lat), Some(start)) => lat >= start
+    _ => latest.started_at >= started_at
+  }
+}
+
+fn run_task_subprocess(
+  w : World,
+  bin_path : String,
+  home : String,
+  store : wb_core::Store,
+  paused : Bool,
+  tid : wb_tasks::TaskId,
+  task_dry : Bool,
+  timeout_sec : Int,
+) -> wb_tasks::TaskOutcome {
+  let started_at = wb_core::now_rfc3339_local(w)
+  let t0 = clock_now_ms(w)
+  let tid_str = wb_tasks::task_id_as_str(tid)
+
+  let args : Array[String] = ["--home", home]
+  if task_dry {
+    args.push("--dry-run")
+  }
+  args.push("run")
+  args.push("--task")
+  args.push(tid_str)
+  args.push("--json")
+
+  let extra_env : Array[(String, String)] = []
+  match env_get(w, wb_core::KEYCHAIN_ACCESS_GROUP_ENV) {
+    Some(grp) => {
+      if grp.trim().length() > 0 {
+        extra_env.push((wb_core::KEYCHAIN_ACCESS_GROUP_ENV, grp.trim()))
+      }
+    }
+    None => ()
+  }
+  if tid == wb_tasks::CollectDev {
+    match env_get(w, "GH_TOKEN") {
+      Some(tok) => {
+        if tok.trim().length() > 0 {
+          extra_env.push(("GH_TOKEN", tok))
+        }
+      }
+      None => ()
+    }
+  }
+
+  let eff_timeout_sec = if timeout_sec < 1 { 1 } else if timeout_sec > 2000000 { 2000000 } else { timeout_sec }
+  let req = wb_core::ProcRequest::{
+    program: bin_path,
+    args: args,
+    cwd: "",
+    extra_env: extra_env,
+    timeout_ms: eff_timeout_sec * 1000,
+    max_output_bytes: wb_core::DEFAULT_MAX_OUTPUT_BYTES,
+  }
+  let proc_res = wb_core::run_command(w, req)
+  let elapsed = clock_now_ms(w) - t0
+  let duration_ms = if elapsed < 0L { 0L } else { elapsed }
+
+  let out = match proc_res {
+    Ok(o) => o
+    Err(e) => {
+      return record_scheduler_failure(
+        w,
+        home,
+        store,
+        paused,
+        tid,
+        started_at,
+        duration_ms,
+        -1,
+        "subprocess spawn/exec failed: " + wb_core::core_error_message(e),
+      )
+    }
+  }
+
+  if out.timed_out {
+    return record_scheduler_failure(
+      w,
+      home,
+      store,
+      paused,
+      tid,
+      started_at,
+      duration_ms,
+      -1,
+      "task timed out after " + eff_timeout_sec.to_string() + "s",
+    )
+  }
+
+  if out.output_truncated {
+    return record_scheduler_failure(
+      w,
+      home,
+      store,
+      paused,
+      tid,
+      started_at,
+      duration_ms,
+      -1,
+      "task subprocess output exceeded limit",
+    )
+  }
+
+  if out.exit_code != 0 {
+    let stderr_trimmed = wb_core::proc_stderr_str(out).trim()
+    let err_msg = if stderr_trimmed.length() == 0 {
+      "task subprocess exited with code " + out.exit_code.to_string()
+    } else {
+      "task subprocess exited with code " + out.exit_code.to_string() + ": " +
+      truncate_utf8(stderr_trimmed, MAX_STDERR_SUMMARY_BYTES)
+    }
+    if child_recorded_run_since(store, tid, started_at) {
+      return wb_tasks::task_outcome_fail(tid, err_msg)
+    }
+    return record_scheduler_failure(
+      w,
+      home,
+      store,
+      paused,
+      tid,
+      started_at,
+      duration_ms,
+      out.exit_code,
+      err_msg,
+    )
+  }
+
+  match parse_task_outcome_stdout(out.stdout) {
+    Ok(outcome) => outcome
+    Err(e) => {
+      record_scheduler_failure(
+        w,
+        home,
+        store,
+        paused,
+        tid,
+        started_at,
+        duration_ms,
+        0,
+        "invalid task JSON output from subprocess: " + wb_core::core_error_message(e),
+      )
+    }
+  }
+}
+
+fn sched_sqlite_tx(store : wb_core::Store, op : (wb_core::SqliteDb) -> Result[Unit, wb_core::CoreError]) -> Result[Unit, wb_core::CoreError] {
+  let flags = wb_core::SQLITE_OPEN_READWRITE | wb_core::SQLITE_OPEN_FULLMUTEX | 16777216
+  let db = wb_core::sqlite_open_flags(store.db_path, flags)?
+  let res = match wb_core::sqlite_busy_timeout(db, 5000) {
+    Err(e) => Err(e)
+    Ok(_) => {
+      match wb_core::sqlite_exec(db, "BEGIN IMMEDIATE") {
+        Err(e) => Err(e)
+        Ok(_) => {
+          match op(db) {
+            Ok(_) => wb_core::sqlite_exec(db, "COMMIT")
+            Err(e) => {
+              let _ = wb_core::sqlite_exec(db, "ROLLBACK")
+              Err(e)
+            }
+          }
+        }
+      }
+    }
+  }
+  let _ = wb_core::sqlite_close(db)
+  res
+}
+
+fn bind_invoice_card_tx(store : wb_core::Store, job_id : Int64, msg_id : String, now_rfc : String) -> Result[Unit, wb_core::CoreError] {
+  sched_sqlite_tx(store, fn(db : wb_core::SqliteDb) -> Result[Unit, wb_core::CoreError] {
+    let st = wb_core::sqlite_prepare(
+      db,
+      "UPDATE invoice_jobs SET card_message_id = ?1, status = 'card_sent', updated_at = ?2 " +
+      "WHERE id = ?3 AND card_message_id = '' AND status = 'classified_pending' AND reimburse_mode IS NULL",
+    )?
+    let r = match wb_core::stmt_bind_text(st, 1, msg_id) {
+      Err(e) => Err(e)
+      Ok(_) => match wb_core::stmt_bind_text(st, 2, now_rfc) {
+        Err(e) => Err(e)
+        Ok(_) => match wb_core::stmt_bind_int64(st, 3, job_id) {
+          Err(e) => Err(e)
+          Ok(_) => match wb_core::stmt_step(st) {
+            Err(e) => Err(e)
+            Ok(_) => Ok(())
+          }
+        }
+      }
+    }
+    wb_core::stmt_finalize(st)
+    r
+  })
+}
+
+fn bind_invoice_batch_card_tx(store : wb_core::Store, kv_key : String, msg_id : String, now_rfc : String) -> Result[Unit, wb_core::CoreError] {
+  sched_sqlite_tx(store, fn(db : wb_core::SqliteDb) -> Result[Unit, wb_core::CoreError] {
+    let sel = wb_core::sqlite_prepare(db, "SELECT v FROM runtime_kv WHERE k = ?1")?
+    let mut existing : Option[String] = None
+    let sel_res = match wb_core::stmt_bind_text(sel, 1, kv_key) {
+      Err(e) => Err(e)
+      Ok(_) => match wb_core::stmt_step(sel) {
+        Err(e) => Err(e)
+        Ok(true) => {
+          existing = Some(wb_core::stmt_col_text(sel, 0))
+          Ok(())
+        }
+        Ok(false) => Ok(())
+      }
+    }
+    wb_core::stmt_finalize(sel)
+    sel_res?
+
+    match existing {
+      None => Ok(())
+      Some(raw) => {
+        match json::parse(raw) {
+          Err(_) => Ok(())
+          Ok(parsed) => {
+            let is_pending = match json::obj_get(parsed, "status") {
+              Some(json::JStr(s)) => s == "pending_delivery"
+              _ => false
+            }
+            let card_empty = match json::obj_get(parsed, "card_message_id") {
+              Some(json::JStr(s)) => s.trim().length() == 0
+              None => true
+              _ => false
+            }
+            if !is_pending || !card_empty {
+              return Ok(())
+            }
+            let mut next_val = wb_core::cfg_obj_set(parsed, "card_message_id", json::JStr(msg_id))
+            next_val = wb_core::cfg_obj_set(next_val, "status", json::JStr("card_sent"))
+            let updated = json::stringify(next_val)
+            let upd = wb_core::sqlite_prepare(db, "UPDATE runtime_kv SET v = ?1, updated_at = ?2 WHERE k = ?3")?
+            let upd_res = match wb_core::stmt_bind_text(upd, 1, updated) {
+              Err(e) => Err(e)
+              Ok(_) => match wb_core::stmt_bind_text(upd, 2, now_rfc) {
+                Err(e) => Err(e)
+                Ok(_) => match wb_core::stmt_bind_text(upd, 3, kv_key) {
+                  Err(e) => Err(e)
+                  Ok(_) => match wb_core::stmt_step(upd) {
+                    Err(e) => Err(e)
+                    Ok(_) => Ok(())
+                  }
+                }
+              }
+            }
+            wb_core::stmt_finalize(upd)
+            upd_res
+          }
+        }
+      }
+    }
+  })
+}
+
+/// R16: Re-binds flushed deferred interactive card `open_message_id`s onto voice pending jobs,
+/// invoice classify jobs, and invoice batch card records.
+pub fn bind_flushed_interactive_cards(
+  w : World,
+  assistant_home : String,
+  store : wb_core::Store,
+  deliveries : Array[wb_core::FlushedDelivery],
+  now_rfc : String,
+) -> Unit {
+  for delivery in deliveries {
+    if !delivery.is_interactive {
+      continue
+    }
+    let msg_id = delivery.open_message_id.trim()
+    if msg_id.length() == 0 {
+      continue
+    }
+    if delivery.dedup_key.starts_with("voice-confirm-") {
+      match wb_tasks::bind_deferred_voice_card_message_id(w, assistant_home, delivery.dedup_key, msg_id) {
+        Ok(_) => ()
+        Err(err) => {
+          io_eprintln(
+            w,
+            "warn: failed to bind flushed voice card message_id (" + delivery.dedup_key + "): " +
+            wb_core::redact(wb_core::core_error_message(err)).text,
+          )
+        }
+      }
+    } else if delivery.dedup_key.starts_with("inv-card-") {
+      let rest = delivery.dedup_key.slice(9, delivery.dedup_key.length())
+      let parts = rest.split("-")
+      if parts.length() == 0 {
+        continue
+      }
+      let job_id = match parts[0].to_int64() {
+        Some(id) => id
+        None => continue
+      }
+      if job_id <= 0L {
+        continue
+      }
+      match bind_invoice_card_tx(store, job_id, msg_id, now_rfc) {
+        Ok(_) => ()
+        Err(err) => {
+          io_eprintln(
+            w,
+            "warn: failed to bind flushed invoice classify card (" + delivery.dedup_key + "): " +
+            wb_core::redact(wb_core::core_error_message(err)).text,
+          )
+        }
+      }
+    } else if delivery.dedup_key.starts_with("inv-batch-card-") {
+      let batch_id = delivery.dedup_key.slice(15, delivery.dedup_key.length()).trim()
+      if batch_id.length() == 0 {
+        continue
+      }
+      let kv_key = "inv_batch_card:" + batch_id
+      match bind_invoice_batch_card_tx(store, kv_key, msg_id, now_rfc) {
+        Ok(_) => ()
+        Err(err) => {
+          io_eprintln(
+            w,
+            "warn: failed to bind flushed invoice batch card (" + delivery.dedup_key + "): " +
+            wb_core::redact(wb_core::core_error_message(err)).text,
+          )
+        }
+      }
+    }
+  }
+}
+
+struct SendTaskOutcome {
+  task_id : wb_tasks::TaskId
+  status : String
+  fetched_count : Int
+  inserted_count : Int
+  skipped_count : Int
+  redacted_count : Int
+  llm_calls : Int
+  est_tokens : Int
+  summary : String
+  coverage_range : String
+  error_summary : String
+}
+
+fn to_send_outcome(o : wb_tasks::TaskOutcome) -> SendTaskOutcome {
+  SendTaskOutcome::{
+    task_id: o.task_id,
+    status: o.status,
+    fetched_count: o.fetched_count,
+    inserted_count: o.inserted_count,
+    skipped_count: o.skipped_count,
+    redacted_count: o.redacted_count,
+    llm_calls: o.llm_calls,
+    est_tokens: o.est_tokens,
+    summary: o.summary,
+    coverage_range: o.coverage_range,
+    error_summary: o.error_summary,
+  }
+}
+
+fn from_send_outcome(s : SendTaskOutcome) -> wb_tasks::TaskOutcome {
+  wb_tasks::TaskOutcome::{
+    task_id: s.task_id,
+    status: s.status,
+    fetched_count: s.fetched_count,
+    inserted_count: s.inserted_count,
+    skipped_count: s.skipped_count,
+    redacted_count: s.redacted_count,
+    llm_calls: s.llm_calls,
+    est_tokens: s.est_tokens,
+    summary: s.summary,
+    coverage_range: s.coverage_range,
+    error_summary: s.error_summary,
+  }
+}
+
+fn run_task_inline(
+  w : World,
+  home : String,
+  db_path : String,
+  config_json_str : String,
+  tid : wb_tasks::TaskId,
+  task_dry : Bool,
+  now_rfc : String,
+  now_epoch_secs : Int64,
+) -> wb_tasks::TaskOutcome {
+  let tid_str = wb_tasks::task_id_as_str(tid)
+  let lock_path = wb_core::resolve_lock_path(w, home, "task_" + tid_str + ".lock")
+  let lk = match wb_core::flock_acquire(w, lock_path, true) {
+    Ok(g) => g
+    Err(wb_core::LockBusy(_)) => return wb_tasks::task_outcome_skipped(tid, "task already running (flock busy)")
+    Err(e) => return wb_tasks::task_outcome_fail(tid, wb_core::core_error_message(e))
+  }
+  let cfg = match json::parse(config_json_str) {
+    Ok(v) => match wb_core::Config::from_json(v) {
+      Ok(c) => c
+      Err(e) => {
+        wb_core::flock_release(lk)
+        return wb_tasks::task_outcome_fail(tid, "config decode failed: " + e)
+      }
+    }
+    Err(e) => {
+      wb_core::flock_release(lk)
+      return wb_tasks::task_outcome_fail(tid, "config json parse failed: " + e)
+    }
+  }
+  let api_key = match wb_core::get_llm_api_key(w) {
+    Ok(k) => Some(k)
+    Err(_) => None
+  }
+  let llm = wb_core::llm_client_from_optional_key(wb_core::llm_settings_from_config(cfg), api_key)
+  let ctx = wb_tasks::TaskContext::{
+    assistant_home: home,
+    config: cfg,
+    store: wb_core::Store::{ db_path: db_path },
+    llm: llm,
+    notifier: wb_core::notify_dispatcher_new(),
+    dry_run: task_dry,
+    force_digest: false,
+    daemon_managed: false,
+    now_rfc3339: now_rfc,
+    now_epoch_secs: now_epoch_secs,
+  }
+  let res = wb_tasks::dispatch_task(w, tid, ctx)
+  wb_core::flock_release(lk)
+  match res {
+    Ok(o) => o
+    Err(e) => wb_tasks::task_outcome_fail(tid, wb_core::core_error_message(e))
+  }
+}
+
+pub fn run_tick(w : World, assistant_home : String, dry_run_flag : Bool) -> Result[TickReport, wb_core::CoreError] {
+  run_tick_with_options(w, assistant_home, dry_run_flag, None, false)
+}
+
+pub fn run_tick_with_options(
+  w : World,
+  assistant_home : String,
+  dry_run_flag : Bool,
+  online_override : Option[Bool],
+  allow_inproc_fallback : Bool,
+) -> Result[TickReport, wb_core::CoreError] {
+  let tick_lock = wb_core::resolve_lock_path(w, assistant_home, "tick.lock")
+  let lk = wb_core::flock_acquire(w, tick_lock, true)?
+  let res = run_tick_locked(w, assistant_home, dry_run_flag, online_override, allow_inproc_fallback)
+  wb_core::flock_release(lk)
+  res
+}
+
+fn run_tick_locked(
+  w : World,
+  assistant_home : String,
+  dry_run_flag : Bool,
+  online_override : Option[Bool],
+  allow_inproc_fallback : Bool,
+) -> Result[TickReport, wb_core::CoreError] {
+  let config = wb_core::Config::load_snapshot(w, assistant_home)?
+  if config.global.paused {
+    return Ok(TickReport::{
+      paused: true,
+      offline: false,
+      flushed_pending: 0,
+      flood_collapsed: false,
+      failed_tasks: 0,
+      outcomes: [],
+    })
+  }
+
+  let online = match online_override {
+    Some(b) => b
+    None => cli_is_network_online(w, config)
+  }
+  let now_rfc = wb_core::now_rfc3339_local(w)
+  let daemon_lock = wb_core::resolve_lock_path(w, assistant_home, "daemon.lock")
+  let daemon_running = match wb_core::flock_acquire(w, daemon_lock, true) {
+    Ok(g) => {
+      wb_core::flock_release(g)
+      false
+    }
+    Err(wb_core::LockBusy(_)) => true
+    Err(_) => false
+  }
+  if !online {
+    if !daemon_running {
+      let _ = wb_core::update_health_locked(w, assistant_home, fn(health : wb_core::HealthState) -> Unit {
+        if health.updated_at.trim().length() == 0 {
+          return
+        }
+        health.updated_at = now_rfc
+        if health.network_online || health.offline_since.trim().length() == 0 {
+          health.offline_since = now_rfc
+        }
+        health.network_online = false
+      })
+    }
+    return Ok(TickReport::{
+      paused: false,
+      offline: true,
+      flushed_pending: 0,
+      flood_collapsed: false,
+      failed_tasks: 0,
+      outcomes: [],
+    })
+  }
+  if !daemon_running {
+    let _ = wb_core::update_health_locked(w, assistant_home, fn(health : wb_core::HealthState) -> Unit {
+      if health.updated_at.trim().length() > 0 &&
+        (!health.network_online || health.offline_since.length() > 0) {
+        health.network_online = true
+        health.offline_since = ""
+        health.updated_at = now_rfc
+      }
+    })
+  }
+
+  let now = wb_core::notify_time_now(w)
+  let db_path = wb_core::path_join(assistant_home, "assistant.db")
+  let store = match wb_core::store_open(w, db_path) {
+    Ok(s) => s
+    Err(err) => {
+      mark_scheduler_db_unhealthy(w, assistant_home, config.global.paused)
+      return Err(err)
+    }
+  }
+  let notifier = wb_core::notify_dispatcher_new()
+  let effective_dry_run = dry_run_flag || config.global.dry_run
+  let settings = wb_core::notify_settings_from_config(config)
+
+  // Single-pass catch-up flush for deferred notifications when window opens.
+  let flush_res = match wb_core::flush_pending_queue_at(w, notifier, store, settings, assistant_home, now, effective_dry_run) {
+    Ok(r) => r
+    Err(err) => {
+      match err {
+        wb_core::Db(_) => mark_scheduler_db_unhealthy(w, assistant_home, config.global.paused)
+        _ => ()
+      }
+      return Err(err)
+    }
+  }
+  if !effective_dry_run && flush_res.sent_deliveries.length() > 0 {
+    bind_flushed_interactive_cards(
+      w,
+      assistant_home,
+      store,
+      flush_res.sent_deliveries,
+      wb_core::now_rfc3339_local(w),
+    )
+  }
+
+  // Determine due tasks from decoupled task_schedule (fallback to cursors only if no schedule row).
+  let due_tasks_mut : Array[(wb_tasks::TaskId, Bool, Int)] = []
+  for tid in wb_tasks::task_id_all() {
+    let key = wb_tasks::task_id_as_str(tid)
+    let tcfg = match config.tasks.get(key) {
+      Some(tc) => tc
+      None => continue
+    }
+    if !tcfg.enabled {
+      continue
+    }
+    let schedule = match wb_core::get_task_schedule(store, key) {
+      Ok(row) => row
+      Err(err) => {
+        match err {
+          wb_core::Db(_) => mark_scheduler_db_unhealthy(w, assistant_home, config.global.paused)
+          _ => ()
+        }
+        return Err(err)
+      }
+    }
+    let need_cursor = match schedule {
+      None => true
+      Some(r) => r.last_run_at.trim().length() == 0
+    }
+    let cursor_last_ok : Option[String] = if need_cursor {
+      match wb_core::get_cursor(store, key) {
+        Ok(Some(c)) => Some(c.last_ok_fetched_at)
+        Ok(None) => None
+        Err(err) => {
+          match err {
+            wb_core::Db(_) => mark_scheduler_db_unhealthy(w, assistant_home, config.global.paused)
+            _ => ()
+          }
+          return Err(err)
+        }
+      }
+    } else {
+      None
+    }
+    if is_task_due(tid, now, schedule, cursor_last_ok, tcfg.interval_sec.to_int64()) {
+      let task_dry = effective_dry_run || tcfg.dry_run
+      let timeout_sec = if tcfg.timeout_sec < 1 { 1 } else { tcfg.timeout_sec }
+      due_tasks_mut.push((tid, task_dry, timeout_sec))
+    }
+  }
+
+  let runner_bin = resolve_task_runner_bin(w, allow_inproc_fallback)?
+  let due_count = due_tasks_mut.length()
+  let outcomes : Array[wb_tasks::TaskOutcome] = []
+
+  if due_count > 0 {
+    let raw_conc = config.global.max_concurrent_tasks
+    let max_conc = if raw_conc < 1 { 1 } else if raw_conc > 4 { 4 } else { raw_conc }
+    let workers = if due_count < max_conc { due_count } else { max_conc }
+    let due_imm = due_tasks_mut.to_imm()
+    let replies : Channel[(Int, SendTaskOutcome)] = Channel::new(due_count + 1)
+    let next_idx = AtomicInt::new(0)
+    let paused = config.global.paused
+    let store_path = store.db_path
+    let config_json_str = if runner_bin.is_none() { json::stringify(config.to_json()) } else { "" }
+    let now_rfc_run = wb_core::notify_time_to_rfc3339(now)
+    let now_epoch = now.epoch_secs
+
+    scope(w, fn(sc : Scope) -> Unit {
+      for _ in 0..workers {
+        spawn(sc, fn() -> Unit {
+          while true {
+            let idx = next_idx.fetch_add(1)
+            if idx >= due_imm.length() {
+              break
+            }
+            let (tid, task_dry, timeout_sec) = due_imm[idx]
+            let local_store = wb_core::Store::{ db_path: store_path }
+            let outcome = match runner_bin {
+              Some(bin_path) => run_task_subprocess(w, bin_path, assistant_home, local_store, paused, tid, task_dry, timeout_sec)
+              None => {
+                if allow_inproc_fallback {
+                  run_task_inline(w, assistant_home, store_path, config_json_str, tid, task_dry, now_rfc_run, now_epoch)
+                } else {
+                  wb_tasks::task_outcome_fail(tid, "missing task runner executable")
+                }
+              }
+            }
+            let _ = replies.send((idx, to_send_outcome(outcome)))
+          }
+        })
+      }
+    })
+
+    let by_idx : Map[Int, SendTaskOutcome] = Map::new()
+    for _ in 0..due_count {
+      if replies.recv() is Some(pair) {
+        by_idx.set(pair.0, pair.1)
+      }
+    }
+    for i in 0..due_count {
+      let (tid, _, _) = due_tasks_mut[i]
+      let outcome = match by_idx.get(i) {
+        Some(so) => from_send_outcome(so)
+        None => wb_tasks::task_outcome_fail(tid, "scheduler task worker missing result")
+      }
+      if tid == wb_tasks::JobDigestAndHealth &&
+        outcome.status == "fail" &&
+        looks_like_db_error(outcome.error_summary) {
+        mark_scheduler_db_unhealthy(w, assistant_home, config.global.paused)
+      }
+      outcomes.push(outcome)
+    }
+  }
+
+  let mut failed_tasks = 0
+  for o in outcomes {
+    if o.status == "fail" {
+      failed_tasks += 1
+    }
+  }
+
+  Ok(TickReport::{
+    paused: false,
+    offline: false,
+    flushed_pending: flush_res.flushed_count,
+    flood_collapsed: flush_res.collapsed,
+    failed_tasks: failed_tasks,
+    outcomes: outcomes,
+  })
+}

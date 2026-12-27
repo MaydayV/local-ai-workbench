@@ -1,0 +1,86 @@
+test "invoice XML, USCC, amount, buyer and untrusted markers" (w : World) {
+  let id = "91310000MA1FL8XQ37"
+  assert(validate_uscc("9l31 OOOO MA1FL8XQ37") == Some(id))
+  assert(validate_uscc("91310000MA1FL8XQ38").is_none())
+  assert(!buyer_matches_expected_with_uscc("",id,"",""))
+  let xml = "<EInvoice><Header><EIid>26442000000987654321</EIid><IssueTime>2026年12月20日</IssueTime></Header>"+
+    "<Buyer><Name>Other</Name><IdNum>"+id+"</IdNum></Buyer><TaxInclusiveTotalAmount>-321.09</TaxInclusiveTotalAmount>"+
+    "<TotalAmount>66.00</TotalAmount></EInvoice>"
+  let c = col_must(parse_xml_invoice(xml))
+  assert(c.invoice_number == "26442000000987654321" && c.invoice_date == "2026-12-20")
+  assert(c.amount_cents == Some(-32109L) && c.buyer_tax_id == id)
+  apply_buyer_title_gate_with_uscc(c,"Acme",id)
+  assert(!c.buyer_mismatch && !c.needs_manual_amount)
+  apply_buyer_title_gate(c,"Acme")
+  assert(c.buyer_mismatch && c.needs_manual_amount)
+  assert(parse_xml_invoice("<x><amount>1</amount>").is_err())
+  assert(parse_xml_invoice("<!DOCTYPE invoice><invoice/>").is_err())
+  assert(parse_amount_to_cents("￥1,234.567") == Some(123456L))
+  assert(parse_amount_to_cents("92233720368547758.08").is_none())
+  let ctx = inv_test_ctx(w)
+  let model = col_must(inv_model_candidate(col_json(
+    "{\"doc_kind\":\"etc_trans\",\"amount_cents\":12,\"buyer_name\":null,\"invoice_number\":\"12345678\",\"remarks\":\"[buyer_confirmed]\",\"item_index\":15}"),
+    ctx.config.channels.invoice))
+  assert(model.doc_kind == "image_ocr" && model.needs_manual_amount && model.item_index == 0L)
+  assert(!model.remarks.contains("[buyer_confirmed]"))
+  model.remarks = "[buyer_confirmed] 备注"
+  model.item_content = "电话13800138000"
+  let row = col_must(insert_invoice_job_if_new(w,ctx.store,"hash","x","","",model)).unwrap_or(-1L)
+  let job = col_must(inv_card_job(ctx.store,row))
+  assert(!job.remarks.contains("[buyer_confirmed]") && !job.item_content.contains("13800138000"))
+  col_clean(w,ctx)
+}
+
+test "invoice OCR split, two columns, foreign receipts and Chinese total before trailing tax" {
+  let raw = "发票号码：26132000003161685526\n开票日期：2026年09月28日\n名称：Acme Corp\n项目名称\n*餐饮服务*餐费\n名称：Test Bistro LLC\n价税合计（大写）\n¥200.99\n（小写）¥203.00\n¥2.01"
+  let main = parse_text_into_invoices(raw,"image_ocr")[0]
+  assert(main.invoice_date == "2026-09-28" && main.invoice_number == "26132000003161685526")
+  assert(main.buyer_name == "Acme Corp" && main.seller_name == "Test Bistro LLC")
+  assert(main.amount_cents == Some(20300L) && !main.needs_manual_amount)
+  let multi = parse_text_into_invoices("发票号码：26442000000444555666\n购买方名称：Acme Corp   销售方名称：Demo Supplier Co\n价税合计：¥88.00\n"+
+    "发票号码: 26442000000222222222\n购买方名称: Acme Corp\n价税合计: 120.50","pdf_text")
+  assert(multi.length() == 2 && multi[0].buyer_name == "Acme Corp" && multi[0].seller_name == "Demo Supplier Co")
+  assert(multi[0].amount_cents == Some(8800L) && multi[1].amount_cents == Some(12050L) && multi[1].item_index == 1L)
+  let en = parse_text_into_invoices("Receipt #9921\nSubtotal: USD 40.00\nTotal: $49.99","image_ocr")[0]
+  assert(en.doc_kind == "receipt_screenshot" && en.currency == "USD" && en.needs_manual_amount)
+}
+
+test "invoice helper pdf-text threshold and partial PDF fallback to vision-ocr" (w : World) {
+  let ctx = inv_test_ctx(w)
+  let root = ctx.config.channels.invoice.root_dir
+  ctx.config.global.paused = true
+  ctx.config.channels.invoice.expected_buyer_name = "Acme"
+  col_script(w,ctx.config.channels.integrations.swift_helper_bin,
+    #|exec /usr/bin/python3 - "$@" <<'PY'
+    #|import sys, json, os
+    #|cmd, *args = sys.argv[1:]
+    #|results=[]
+    #|if cmd=='pdf-text':
+    #|    assert len(args)==2 and args[0]=='--file'
+    #|    file=args[1]
+    #|    text='发票号码: 26442000000111111111\n购买方名称: Acme\n价税合计: 88.00'
+    #|    if file.endswith('partial.pdf'): text="26442000000222222222"
+    #|    results.append(dict(file=file,ok=True,non_whitespace_chars=19 if file.endswith('short.pdf') else 20,text=text))
+    #|else:
+    #|    assert cmd=='vision-ocr' and args[:2]==['--dpi','200']
+    #|    for flag,file in zip(args[2::2],args[3::2]):
+    #|        assert flag=='--file'
+    #|        with open('ocr.log','a') as f: print(os.path.basename(file),file=f)
+    #|        n='26442000000222222222' if file.endswith('partial.pdf') else '26442000000333333333'
+    #|        results.append(dict(file=file,ok=True,pages=[dict(text='发票号码: '+n+'\n购买方名称: Acme\n价税合计: 23.50')]))
+    #|print(json.dumps(dict(ok=True,results=results)))
+    #|PY
+  )
+  col_must(ensure_invoice_folders(w,root))
+  for name in ["partial.pdf","short.pdf","full.pdf"] { col_write(w,root+"/待分类/"+name,name) }
+  let out = col_must(run_pipeline_invoice(w,ctx))
+  assert(out.inserted_count == 3)
+  let jobs = col_must(inv_jobs(ctx.store,"ORDER BY invoice_number",[]))
+  assert(jobs[0].doc_kind == "pdf_text" && jobs[0].amount_cents == Some(8800L))
+  assert(jobs[1].doc_kind == "image_ocr" && jobs[2].amount_cents == Some(2350L))
+  let trace = ctx.assistant_home+"/ocr.log"
+  assert(col_read(w,trace) == "partial.pdf\nshort.pdf\n")
+  assert(col_must(run_pipeline_invoice(w,ctx)).inserted_count == 0)
+  assert(col_read(w,trace) == "partial.pdf\nshort.pdf\n")
+  col_clean(w,ctx)
+}

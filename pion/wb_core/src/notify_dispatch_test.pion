@@ -1,0 +1,467 @@
+///| State-machine tests for notify.pion with the in-memory `NotifyStore` and a fake lark-cli.
+
+import "json"
+
+fn ntf_row(s : NotifyMemStore, key : String) -> NotifyMemRow {
+  match notify_memstore_row(s, key) {
+    Some(r) => r
+    None => panic("no row for " + key)
+  }
+}
+
+fn ntf_status(s : NotifyMemStore, key : String) -> String {
+  match notify_memstore_status(s, key) {
+    Some(st) => st
+    None => "<none>"
+  }
+}
+
+fn ntf_is(o : NotifyOutcome, expected : NotifyOutcome, what : String) -> Unit {
+  assert(o == expected, what)
+}
+
+fn ntf_defer(w : World, env : NtfEnv, d : NotifyDispatcher, s : NotifyMemStore, key : String, t : NotifyTime) -> Unit {
+  let o = ntf_ok(dispatch_at(w, d, s, env.settings, env.home, ntf_req(key), t))
+  assert(o == NotifyOutcome::DeferredQuietHours, "expected deferral for " + key)
+}
+
+test "dispatch_paused_never_touches_store_or_lark" (w : World) {
+  let env = ntf_env(w, "paused")
+  let s = notify_memstore_new()
+  let d = notify_dispatcher_new()
+  let st = NotifySettings::{ ..env.settings, paused: true }
+  assert(ntf_ok(dispatch_at(w, d, s, st, env.home, ntf_req("p1"), ntf_t(20, 10, 0))) == NotifyOutcome::Paused, "paused")
+  assert(s.rows.length() == 0 && s.events.length() == 0, "store untouched")
+  assert(ntf_calls(w, env) == 0, "lark untouched")
+  ntf_cleanup(w, env)
+}
+
+test "dispatch_dry_run_preview_never_poisons_live_keys" (w : World) {
+  let env = ntf_env(w, "dry")
+  let s = notify_memstore_new()
+  let d = notify_dispatcher_new()
+  let t = ntf_t(20, 10, 0)
+  let dry = NotifySettings::{ ..env.settings, dry_run: true }
+  assert(ntf_ok(dispatch_at(w, d, s, dry, env.home, ntf_req("k"), t)) == NotifyOutcome::DryRunPreview, "settings dry-run")
+  assert(ntf_status(s, "k") == "dry_run", "row dry_run")
+  let log = ntf_read(w, env.home + "/daily/dry_run_notify.log")
+  assert(log.contains("Title k") && log.contains("Body k"), "preview line: " + log)
+  assert(ntf_calls(w, env) == 0, "no lark call in dry-run")
+  // per-request dry run
+  let r2 = NotifyRequest::{ ..ntf_req("k2"), dry_run: true }
+  assert(ntf_ok(dispatch_at(w, d, s, env.settings, env.home, r2, t)) == NotifyOutcome::DryRunPreview, "req dry-run")
+  // a later live dispatch of the same key is NOT deduplicated by the preview
+  assert(ntf_ok(dispatch_at(w, d, s, env.settings, env.home, ntf_req("k"), t)) == NotifyOutcome::Sent("om_live_ok"), "live after preview")
+  assert(ntf_status(s, "k") == "sent", "sent")
+  // dry-run on a sent key -> Deduplicated
+  let r3 = NotifyRequest::{ ..ntf_req("k"), dry_run: true }
+  assert(ntf_ok(dispatch_at(w, d, s, env.settings, env.home, r3, t)) == NotifyOutcome::Deduplicated, "dry-run on sent")
+  // dry-run on a queued key keeps the queued row and writes the namespaced one
+  ntf_defer(w, env, d, s, "q", ntf_t(20, 2, 0))
+  let r4 = NotifyRequest::{ ..ntf_req("q"), dry_run: true }
+  assert(ntf_ok(dispatch_at(w, d, s, env.settings, env.home, r4, t)) == NotifyOutcome::DryRunPreview, "dry-run on queued")
+  assert(ntf_status(s, "q") == "queued" && ntf_status(s, "dry_run:q") == "dry_run", "namespaced preview row")
+  ntf_cleanup(w, env)
+}
+
+test "dispatch_quiet_hours_defers_and_hard_p0_may_bypass" (w : World) {
+  let env = ntf_env(w, "quiet")
+  let s = notify_memstore_new()
+  let d = notify_dispatcher_new()
+  let night = ntf_t(20, 2, 0)
+  assert(ntf_ok(dispatch_at(w, d, s, env.settings, env.home, ntf_req("n1"), night)) == NotifyOutcome::DeferredQuietHours, "deferred")
+  assert(ntf_status(s, "n1") == "queued" && s.pending.length() == 1, "queued row + pending")
+  assert(s.pending[0].available_after == "2026-12-20T09:00:00+08:00", "available_after: " + s.pending[0].available_after)
+  assert(s.pending[0].payload_json == "{\"channel\":\"feishu\",\"priority\":\"P1\",\"title\":\"Title n1\",\"body_summary\":\"Body n1\"}", s.pending[0].payload_json)
+  assert(ntf_calls(w, env) == 0, "nothing sent at night")
+  // re-deferring the same key refreshes, never duplicates
+  assert(ntf_ok(dispatch_at(w, d, s, env.settings, env.home, ntf_req("n1"), night)) == NotifyOutcome::DeferredQuietHours, "re-defer")
+  assert(s.pending.length() == 1, "still one pending row")
+  // hard P0 at night: only with allow_hard_p0_night
+  let p0 = NotifyRequest::{ ..ntf_req("p0"), is_hard_p0: true }
+  assert(ntf_ok(dispatch_at(w, d, s, env.settings, env.home, p0, night)) == NotifyOutcome::DeferredQuietHours, "hard p0 deferred without opt-in")
+  let allow = NotifySettings::{ ..env.settings, allow_hard_p0_night: true }
+  assert(ntf_ok(dispatch_at(w, d, s, allow, env.home, p0, night)) == NotifyOutcome::Sent("om_live_ok"), "hard p0 allowed at night")
+  assert(ntf_calls(w, env) == 1, "one lark call")
+  // allow flag alone is not enough for a non-P0
+  assert(ntf_ok(dispatch_at(w, d, s, allow, env.home, ntf_req("n2"), night)) == NotifyOutcome::DeferredQuietHours, "non-p0 still deferred")
+  // deferring an already-sent key is a dedup
+  assert(ntf_ok(dispatch_at(w, d, s, env.settings, env.home, p0, night)) == NotifyOutcome::Deduplicated, "sent key not re-deferred")
+  // invalid window spec surfaces as an error before any write
+  let bad = NotifySettings::{ ..env.settings, notify_window: "zz" }
+  match dispatch_at(w, d, s, bad, env.home, ntf_req("n3"), night) {
+    Err(ConfigInvalid(_)) => ()
+    _ => panic("bad window must error")
+  }
+  assert(notify_memstore_status(s, "n3") == None, "no row written")
+  ntf_cleanup(w, env)
+}
+
+test "dispatch_three_state_booking_and_failure_circuit" (w : World) {
+  let env = ntf_env(w, "three")
+  let s = notify_memstore_new()
+  let d = notify_dispatcher_with_send_timeout(1500)
+  let t = ntf_t(20, 10, 0)
+  let go = fn(key : String) -> NotifyOutcome {
+    ntf_ok(dispatch_at(w, d, s, env.settings, env.home, ntf_req(key), t))
+  }
+  // confirmed failures: 1st -> Failed, 2nd consecutive -> fallback banner
+  ntf_set_mode(w, env, "fail")
+  assert(go("k1") == NotifyOutcome::Failed, "first failure")
+  assert(d.consecutive_failures == 1 && ntf_status(s, "k1") == "failed", "failed row + counter")
+  assert(s.kv_failures == Some("1"), "persisted counter")
+  assert(ntf_names(w, env.home + "/run").length() == 0, "no banner yet")
+  assert(go("k2") == NotifyOutcome::FailedFallbackTriggered, "second failure triggers local fallback")
+  assert(d.consecutive_failures == 2, "counter 2")
+  assert(ntf_names(w, env.home + "/run/local_notifications").length() == 1, "spool file written")
+  // success resets the circuit
+  ntf_set_mode(w, env, "ok")
+  assert(go("k3") == NotifyOutcome::Sent("om_live_ok"), "sent")
+  assert(d.consecutive_failures == 0 && s.kv_failures == Some("0"), "reset")
+  // a failed key may be retried
+  assert(go("k1") == NotifyOutcome::Sent("om_live_ok"), "retry of failed key")
+  assert(ntf_row(s, "k1").open_message_id == "om_live_ok", "open id stored")
+  // uncertain: lock kept, never re-sent
+  ntf_set_mode(w, env, "uncertain")
+  assert(go("k4") == NotifyOutcome::UncertainTimeout, "uncertain")
+  assert(ntf_status(s, "k4") == "uncertain_timeout", "row uncertain")
+  let calls_before = ntf_calls(w, env)
+  ntf_set_mode(w, env, "ok")
+  assert(go("k4") == NotifyOutcome::Deduplicated, "uncertain key stays locked")
+  assert(ntf_calls(w, env) == calls_before, "no resend")
+  assert(go("k3") == NotifyOutcome::Deduplicated, "sent key deduplicated")
+  // timeout -> uncertain
+  ntf_set_mode(w, env, "slow")
+  assert(go("k5") == NotifyOutcome::UncertainTimeout, "timeout is uncertain")
+  assert(ntf_status(s, "k5") == "uncertain_timeout", "row uncertain after timeout")
+  assert(d.consecutive_failures == 0, "uncertain does not count as failure")
+  ntf_cleanup(w, env)
+}
+
+test "dispatch_empty_open_id_is_confirmed_failure_without_spawn" (w : World) {
+  let env = ntf_env(w, "noid")
+  let s = notify_memstore_new()
+  let d = notify_dispatcher_new()
+  let st = NotifySettings::{ ..env.settings, user_open_id: "" }
+  assert(ntf_ok(dispatch_at(w, d, s, st, env.home, ntf_req("x"), ntf_t(20, 10, 0))) == NotifyOutcome::Failed, "failed")
+  assert(ntf_calls(w, env) == 0 && ntf_status(s, "x") == "failed", "no spawn, row failed")
+  ntf_cleanup(w, env)
+}
+
+test "late_confirmed_failure_cannot_downgrade_reaped_uncertain_timeout" (w : World) {
+  let env = ntf_env(w, "guard")
+  let s = notify_memstore_new()
+  let d = notify_dispatcher_new()
+  let t0 = ntf_t(20, 10, 0)
+  let req = ntf_req("late-fail-guard")
+  let t0s = notify_time_to_rfc3339(t0)
+  assert(ntf_ok(s.reserve_sending(req=req, title=req.title, body=req.body_summary, callback_token="", callback_expires_at=None, now=t0s)), "reserve")
+
+  // 599 s: not stale yet; 600 s: stale (<=)
+  assert(ntf_ok(notify_reap_stale_sending(s, notify_time_add_secs(t0, 599L))) == 0, "599s not reaped")
+  let t1 = notify_time_add_secs(t0, 600L)
+  assert(ntf_ok(notify_reap_stale_sending(s, t1)) == 1, "600s reaped")
+  assert(ntf_status(s, "late-fail-guard") == "uncertain_timeout", "uncertain")
+  assert(ntf_ok(notify_reap_stale_sending(s, t1)) == 0, "idempotent")
+
+  // late in-flight process tries to record a confirmed failure -> ignored
+  let res = ntf_ok(s.record_confirmed_failure(dedup_key=req.dedup_key, done_at=notify_time_to_rfc3339(t1)))
+  assert(res == None, "late failure ignored")
+  assert(s.kv_failures == None, "failure counter untouched")
+  assert(ntf_status(s, "late-fail-guard") == "uncertain_timeout", "still uncertain")
+
+  // next dispatch stays fail-closed
+  assert(ntf_ok(dispatch_at(w, d, s, env.settings, env.home, req, t1)) == NotifyOutcome::Deduplicated, "dedup")
+  assert(ntf_calls(w, env) == 0, "no send")
+
+  // late confirmed success CAN upgrade uncertain_timeout -> sent
+  assert(ntf_ok(s.record_sent(dedup_key=req.dedup_key, open_message_id="om_late_ok", done_at=notify_time_to_rfc3339(t1))), "late success accepted")
+  assert(ntf_status(s, "late-fail-guard") == "sent", "sent")
+  // once sent, a late uncertain_timeout cannot downgrade it
+  ntf_ok(s.record_uncertain_timeout(dedup_key=req.dedup_key, done_at=notify_time_to_rfc3339(t1)))
+  assert(ntf_status(s, "late-fail-guard") == "sent", "no downgrade")
+  ntf_cleanup(w, env)
+}
+
+test "reap_stale_sending_ignores_unparsable_timestamps_and_cancels_queued_pending" (w : World) {
+  let env = ntf_env(w, "reap")
+  let s = notify_memstore_new()
+  let d = notify_dispatcher_new()
+  let t0 = ntf_t(20, 10, 0)
+  notify_memstore_seed_row(s, "bad-ts", "sending", "garbage")
+  notify_memstore_seed_row(s, "old", "sending", notify_time_to_rfc3339(notify_time_add_secs(t0, -3600L)))
+  notify_memstore_seed_row(s, "fresh", "sending", notify_time_to_rfc3339(notify_time_add_secs(t0, -10L)))
+  notify_memstore_seed_row(s, "done", "sent", notify_time_to_rfc3339(notify_time_add_secs(t0, -7200L)))
+  assert(ntf_ok(notify_reap_stale_sending(s, t0)) == 1, "only the old sending row")
+  assert(ntf_status(s, "bad-ts") == "sending" && ntf_status(s, "fresh") == "sending" && ntf_status(s, "done") == "sent" && ntf_status(s, "old") == "uncertain_timeout", "statuses")
+
+  // a queued pending row whose notification became uncertain is cancelled by the reaper
+  ntf_defer(w, env, d, s, "qk", ntf_t(20, 2, 0))
+  ntf_row(s, "qk").status = "sending"
+  ntf_row(s, "qk").updated_at = notify_time_to_rfc3339(notify_time_add_secs(t0, -1000L))
+  assert(ntf_ok(notify_reap_stale_sending(s, t0)) == 1, "qk reaped")
+  assert(notify_memstore_pending_status(s, 1L) == Some("cancelled"), "pending cancelled")
+  ntf_cleanup(w, env)
+}
+
+test "live_notification_not_dropped_when_flood_collapse_triggers" (w : World) {
+  let env = ntf_env(w, "flood")
+  let s = notify_memstore_new()
+  let d = notify_dispatcher_new()
+  let st = NotifySettings::{ ..env.settings, flood_threshold_msgs: 2 }
+  let night = ntf_t(20, 2, 0)
+  for i in 0..3 {
+    let o = ntf_ok(dispatch_at(w, d, s, st, env.home, ntf_req("q-" + i.to_string()), night))
+    assert(o == NotifyOutcome::DeferredQuietHours, "deferred " + i.to_string())
+  }
+  let day = ntf_t(20, 9, 30)
+  let live = NotifyRequest::{ ..ntf_req("live-after-flood"), priority: "P0" }
+  let out = ntf_ok(dispatch_at(w, d, s, st, env.home, live, day))
+  assert(out == NotifyOutcome::Sent("om_live_ok"), "live request must not be dropped")
+  assert(ntf_status(s, "live-after-flood") == "sent", "live row sent")
+  // backlog collapsed into ONE summary message + archive file
+  assert(ntf_status(s, "flood-summary-1-3-3") == "sent", "summary row sent")
+  assert(ntf_status(s, "q-0") == "sent" && ntf_status(s, "q-2") == "sent", "backlog rows marked sent")
+  for i in 1..4 {
+    assert(notify_memstore_pending_status(s, i.to_int64()) == Some("flushed"), "pending flushed " + i.to_string())
+  }
+  assert(ntf_calls(w, env) == 2, "summary + live only")
+  let files = ntf_names(w, env.home + "/daily")
+  assert(files.length() == 1 && files[0] == "flood_2026-12-20_093000.md", "archive file: " + files.join(","))
+  let md = ntf_read(w, env.home + "/daily/" + files[0])
+  assert(md.starts_with("# 静默/离线积压提醒汇总（2026-12-20 09:30）\n\n共积压：3 条\n\n"), md)
+  assert(md.contains("(q-0): Title q-0") && md.contains("(q-2): Title q-2"), md)
+  let calls = ntf_read(w, env.log)
+  assert(calls.contains("flood-summary-1-3-3|text|ou_demo_001|{\"text\":\"积压汇总提醒（3 条）\\n静默/离线期间累计 3 条提醒已合并归档至 daily/flood_2026-12-20_093000.md\"}"), calls)
+  ntf_cleanup(w, env)
+}
+
+test "dispatch_card_with_token_binds_presend_and_refreshes_expiry_on_quiet_hours_flush" (w : World) {
+  let env = ntf_env(w, "cardtok")
+  let s = notify_memstore_new()
+  let d = notify_dispatcher_new()
+  let card = ntf_ok(match json::parse("{\"schema\":\"2.0\",\"header\":{\"template\":\"red\",\"title\":{\"tag\":\"plain_text\",\"content\":\"P0\"}},\"body\":{\"elements\":[{\"tag\":\"markdown\",\"content\":\"urgent 13800138000\"}]}}") {
+    Ok(v) => Ok(v)
+    Err(e) => Err(Json(e))
+  })
+  // 1. live in-window: token + expiry committed in reserve_sending BEFORE the send, then record_sent
+  let t0 = ntf_t(20, 10, 0)
+  let exp_live = notify_time_to_rfc3339(notify_time_add_secs(t0, NOTIFY_CALLBACK_REFRESH_SECS))
+  let tok_live = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let req1 = NotifyRequest::{ ..ntf_req("p0-presend-live"), priority: "P0" }
+  let out = ntf_ok(dispatch_card_with_token_at(w, d, s, env.settings, env.home, req1, card, Some((tok_live, exp_live)), t0))
+  assert(out == NotifyOutcome::Sent("om_live_ok"), "card sent")
+  assert(s.events.length() == 2 && s.events[0] == "reserve_sending:p0-presend-live:" + tok_live && s.events[1] == "record_sent:p0-presend-live", "event order: " + s.events.join(","))
+  assert(ntf_row(s, "p0-presend-live").callback_token == tok_live && ntf_row(s, "p0-presend-live").callback_expires_at == Some(exp_live), "binding persisted")
+  let calls = ntf_read(w, env.log)
+  assert(calls.contains("|interactive|") && !calls.contains("13800138000"), "card redacted before send: " + calls)
+
+  // 2. quiet hours: pre-bound in the queued row; payload keeps the redacted card
+  let night = ntf_t(20, 23, 30)
+  let exp_old = notify_time_to_rfc3339(notify_time_add_secs(night, NOTIFY_CALLBACK_REFRESH_SECS))
+  let tok_q = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  let req2 = NotifyRequest::{ ..ntf_req("p0-presend-quiet"), priority: "P0" }
+  let out2 = ntf_ok(dispatch_card_with_token_at(w, d, s, env.settings, env.home, req2, card, Some((tok_q, exp_old)), night))
+  assert(out2 == NotifyOutcome::DeferredQuietHours, "deferred")
+  assert(ntf_row(s, "p0-presend-quiet").callback_token == tok_q && ntf_status(s, "p0-presend-quiet") == "queued", "queued with token")
+  let payload = s.pending[0].payload_json
+  assert(payload.contains("\"msg_type\":\"interactive\"") && payload.contains("[PHONE_1]") && !payload.contains("13800138000"), "payload: " + payload)
+
+  // flush 5 days later: expiry is refreshed to flush_t + 72h, the card is delivered interactively
+  let flush_t = ntf_t(25, 10, 0)
+  let flush = ntf_ok(flush_pending_queue_at(w, d, s, env.settings, env.home, flush_t, false))
+  assert(flush.flushed_count == 1 && !flush.collapsed && flush.sent_deliveries.length() == 1, "flushed one")
+  assert(flush.sent_deliveries[0].dedup_key == "p0-presend-quiet" && flush.sent_deliveries[0].is_interactive && flush.sent_deliveries[0].open_message_id == "om_live_ok", "delivery info")
+  let expected_refreshed = notify_time_to_rfc3339(notify_time_add_secs(flush_t, NOTIFY_CALLBACK_REFRESH_SECS))
+  assert(ntf_row(s, "p0-presend-quiet").callback_expires_at == Some(expected_refreshed), "expiry refreshed")
+  assert(ntf_status(s, "p0-presend-quiet") == "sent" && notify_memstore_pending_status(s, 1L) == Some("flushed"), "sent + flushed")
+  let calls2 = ntf_read(w, env.log)
+  assert(ntf_count_lines(calls2) == 2 && calls2.contains("p0-presend-quiet|interactive|"), "second send was interactive: " + calls2)
+
+  // validation: nothing is written on invalid input
+  match dispatch_card_with_token_at(w, d, s, env.settings, env.home, ntf_req("v1"), card, Some(("   ", exp_old)), t0) {
+    Err(InvalidInput(_)) => ()
+    _ => panic("empty token")
+  }
+  match dispatch_card_with_token_at(w, d, s, env.settings, env.home, ntf_req("v2"), card, Some((tok_q, "tomorrow")), t0) {
+    Err(InvalidInput(m)) => assert(m.starts_with("invalid RFC3339 callback_expires_at 'tomorrow'"), m)
+    _ => panic("bad expiry")
+  }
+  match dispatch_card_at(w, d, s, env.settings, env.home, ntf_req("v3"), json::JArr([]), t0) {
+    Err(Notify(m)) => assert(m == "card_json must be a JSON object", m)
+    _ => panic("non-object card")
+  }
+  assert(notify_memstore_status(s, "v1") == None && notify_memstore_status(s, "v2") == None && notify_memstore_status(s, "v3") == None, "no rows written")
+  ntf_cleanup(w, env)
+}
+
+test "flush_gates_paused_window_item_id_and_dry_run" (w : World) {
+  let env = ntf_env(w, "flushgate")
+  let s = notify_memstore_new()
+  let d = notify_dispatcher_new()
+  ntf_defer(w, env, d, s, "a", ntf_t(20, 2, 0))
+  ntf_defer(w, env, d, s, "b", ntf_t(20, 3, 0))
+  let day = ntf_t(20, 10, 0)
+  // invalid item id
+  match flush_pending_queue_with_options_at(w, d, s, env.settings, env.home, day, false, false, Some(0L)) {
+    Err(InvalidInput(m)) => assert(m == "pending_queue item_id must be positive, got 0", m)
+    _ => panic("item id 0")
+  }
+  // paused -> default outcome
+  let paused = NotifySettings::{ ..env.settings, paused: true }
+  let p = ntf_ok(flush_pending_queue_at(w, d, s, paused, env.home, day, false))
+  assert(p.flushed_count == 0 && !p.skipped_outside_window && !p.collapsed, "paused flush is a no-op")
+  // outside window -> skipped (unless forced)
+  let night = ntf_t(20, 23, 30)
+  let o = ntf_ok(flush_pending_queue_at(w, d, s, env.settings, env.home, night, false))
+  assert(o.skipped_outside_window && o.flushed_count == 0, "skipped outside window")
+  assert(ntf_calls(w, env) == 0, "nothing sent")
+  // before available_after nothing is due; force ignores availability
+  let early = ntf_t(20, 8, 0)
+  let e = ntf_ok(flush_pending_queue_with_options_at(w, d, s, env.settings, env.home, early, false, true, None))
+  assert(e.flushed_count == 2, "force flushes not-yet-due rows (and ignores the window)")
+  assert(ntf_calls(w, env) == 2, "two sends")
+  ntf_cleanup(w, env)
+
+  // dry-run flush: previews only, queue untouched
+  let env2 = ntf_env(w, "flushdry")
+  let s2 = notify_memstore_new()
+  ntf_defer(w, env2, d, s2, "a", ntf_t(20, 2, 0))
+  ntf_defer(w, env2, d, s2, "b", ntf_t(20, 3, 0))
+  let dr = ntf_ok(flush_pending_queue_at(w, d, s2, env2.settings, env2.home, day, true))
+  assert(dr.flushed_count == 2 && dr.sent_deliveries.length() == 0, "dry flush counts previews")
+  assert(ntf_status(s2, "a") == "queued" && notify_memstore_pending_status(s2, 1L) == Some("queued"), "live rows untouched")
+  assert(ntf_calls(w, env2) == 0, "no sends")
+  assert(ntf_count_lines(ntf_read(w, env2.home + "/daily/dry_run_notify.log")) == 2, "two preview lines")
+  // item_id filter
+  let one = ntf_ok(flush_pending_queue_with_options_at(w, d, s2, env2.settings, env2.home, day, false, false, Some(2L)))
+  assert(one.flushed_count == 1 && one.sent_deliveries[0].dedup_key == "b", "only item 2")
+  assert(ntf_status(s2, "a") == "queued", "item 1 still queued")
+  ntf_cleanup(w, env2)
+}
+
+test "flush_never_collapses_interactive_cards_and_cancels_malformed_ones" (w : World) {
+  let env = ntf_env(w, "flushcard")
+  let s = notify_memstore_new()
+  let d = notify_dispatcher_new()
+  let st = NotifySettings::{ ..env.settings, flood_threshold_msgs: 2 }
+  let night = ntf_t(20, 2, 0)
+  let card = ntf_ok(match json::parse("{\"body\":{\"elements\":[]}}") {
+    Ok(v) => Ok(v)
+    Err(e) => Err(Json(e))
+  })
+  for i in 0..3 {
+    let o = ntf_ok(dispatch_card_with_token_at(w, d, s, st, env.home, ntf_req("c" + i.to_string()), card, Some(("tok" + i.to_string(), "2030-01-01T00:00:00Z")), night))
+    assert(o == NotifyOutcome::DeferredQuietHours, "card deferred")
+  }
+  // malformed interactive payload: msg_type interactive but no card object
+  ntf_defer(w, env, d, s, "bad", night)
+  for p in s.pending {
+    if p.dedup_key == "bad" {
+      p.payload_json = "{\"msg_type\":\"interactive\",\"title\":\"x\"}"
+    }
+  }
+  let day = ntf_t(20, 10, 0)
+  let out = ntf_ok(flush_pending_queue_at(w, d, s, st, env.home, day, false))
+  assert(!out.collapsed, "interactive rows are never flood-collapsed")
+  assert(out.flushed_count == 3, "3 cards delivered individually")
+  assert(out.sent_deliveries.length() == 3, "deliveries")
+  for dl in out.sent_deliveries {
+    assert(dl.is_interactive, "interactive delivery")
+  }
+  assert(ntf_status(s, "bad") == "failed" && notify_memstore_pending_status(s, 4L) == Some("cancelled"), "malformed interactive item cancelled")
+  let calls = ntf_read(w, env.log)
+  assert(ntf_count_lines(calls) == 3 && !calls.contains("flood-summary"), "no summary: " + calls)
+  ntf_cleanup(w, env)
+}
+
+test "flush_text_collapse_by_count_and_by_hours" (w : World) {
+  // by count (threshold 3)
+  let env = ntf_env(w, "collapse")
+  let s = notify_memstore_new()
+  let d = notify_dispatcher_new()
+  let st = NotifySettings::{ ..env.settings, flood_threshold_msgs: 3 }
+  for i in 0..3 {
+    ntf_defer(w, env, d, s, "t" + i.to_string(), notify_time_add_secs(ntf_t(20, 1, 0), (i * 60).to_int64()))
+  }
+  let day = ntf_t(20, 10, 0)
+  let out = ntf_ok(flush_pending_queue_at(w, d, s, st, env.home, day, false))
+  assert(out.collapsed && out.flushed_count == 3 && out.sent_deliveries.length() == 1 && out.sent_deliveries[0].dedup_key == "flood-summary-1-3-3", "collapsed by count")
+  assert(ntf_calls(w, env) == 1, "one summary message")
+  // the same batch is never summarised twice (key blocked): re-flush finds nothing queued
+  let again = ntf_ok(flush_pending_queue_at(w, d, s, st, env.home, day, false))
+  assert(again.flushed_count == 0 && ntf_calls(w, env) == 1, "no duplicate summary")
+  ntf_cleanup(w, env)
+
+  // by hours: 10 rows spanning exactly 6h with a high count threshold
+  let env2 = ntf_env(w, "collapse-hours")
+  let s2 = notify_memstore_new()
+  for i in 0..10 {
+    ntf_defer(w, env2, d, s2, "h" + i.to_string(), notify_time_add_secs(ntf_t(20, 0, 0), (i * 2400).to_int64()))
+  }
+  let o2 = ntf_ok(flush_pending_queue_at(w, d, s2, env2.settings, env2.home, day, false))
+  assert(o2.collapsed && o2.flushed_count == 10, "collapsed by time span with >= 10 rows")
+  assert(ntf_calls(w, env2) == 1, "single summary")
+  ntf_cleanup(w, env2)
+
+  // 9 rows spanning 6h -> NOT collapsed (needs >= 10), delivered one by one
+  let env3 = ntf_env(w, "collapse-nine")
+  let s3 = notify_memstore_new()
+  for i in 0..9 {
+    ntf_defer(w, env3, d, s3, "n" + i.to_string(), notify_time_add_secs(ntf_t(20, 0, 0), (i * 2700).to_int64()))
+  }
+  let o3 = ntf_ok(flush_pending_queue_at(w, d, s3, env3.settings, env3.home, day, false))
+  assert(!o3.collapsed && o3.flushed_count == 9 && ntf_calls(w, env3) == 9, "9 rows delivered individually")
+  ntf_cleanup(w, env3)
+
+  // dry-run collapse: preview file with the flood_dry_run prefix, queue untouched
+  let env4 = ntf_env(w, "collapse-dry")
+  let s4 = notify_memstore_new()
+  for i in 0..3 {
+    ntf_defer(w, env4, d, s4, "z" + i.to_string(), notify_time_add_secs(ntf_t(20, 1, 0), (i * 60).to_int64()))
+  }
+  let st4 = NotifySettings::{ ..env4.settings, flood_threshold_msgs: 3 }
+  let o4 = ntf_ok(flush_pending_queue_at(w, d, s4, st4, env4.home, day, true))
+  assert(o4.collapsed && o4.flushed_count == 3 && o4.sent_deliveries.length() == 0, "dry collapse")
+  let names = ntf_names(w, env4.home + "/daily")
+  let mut has_dry = false
+  for n in names {
+    if n.starts_with("flood_dry_run_") {
+      has_dry = true
+    }
+  }
+  assert(has_dry && ntf_status(s4, "z0") == "queued" && ntf_calls(w, env4) == 0, "dry-run leaves live state alone: " + names.join(","))
+  ntf_cleanup(w, env4)
+}
+
+test "flush_uncertain_delivery_cancels_pending_item_and_keeps_lock" (w : World) {
+  let env = ntf_env(w, "flushunc")
+  let s = notify_memstore_new()
+  let d = notify_dispatcher_new()
+  ntf_defer(w, env, d, s, "u1", ntf_t(20, 2, 0))
+  ntf_set_mode(w, env, "uncertain")
+  let day = ntf_t(20, 10, 0)
+  let out = ntf_ok(flush_pending_queue_at(w, d, s, env.settings, env.home, day, false))
+  assert(out.flushed_count == 0, "nothing flushed")
+  assert(ntf_status(s, "u1") == "uncertain_timeout" && notify_memstore_pending_status(s, 1L) == Some("cancelled"), "uncertain + cancelled")
+  // confirmed failure keeps the pending item queued for retry
+  let s2 = notify_memstore_new()
+  ntf_defer(w, env, d, s2, "f1", ntf_t(20, 2, 0))
+  ntf_set_mode(w, env, "fail")
+  let out2 = ntf_ok(flush_pending_queue_at(w, d, s2, env.settings, env.home, day, false))
+  assert(out2.flushed_count == 0 && ntf_status(s2, "f1") == "failed" && notify_memstore_pending_status(s2, 1L) == Some("queued"), "failure keeps queue item")
+  ntf_cleanup(w, env)
+}
+
+test "reserve_pending_item_cancels_when_notification_row_moved_on" (w : World) {
+  let env = ntf_env(w, "rsvpend")
+  let s = notify_memstore_new()
+  let d = notify_dispatcher_new()
+  ntf_defer(w, env, d, s, "m1", ntf_t(20, 2, 0))
+  // another process already sent it
+  ntf_row(s, "m1").status = "sent"
+  let out = ntf_ok(flush_pending_queue_at(w, d, s, env.settings, env.home, ntf_t(20, 10, 0), false))
+  assert(out.flushed_count == 0 && ntf_calls(w, env) == 0, "not re-sent")
+  assert(notify_memstore_pending_status(s, 1L) == Some("cancelled"), "pending cancelled")
+  ntf_cleanup(w, env)
+}

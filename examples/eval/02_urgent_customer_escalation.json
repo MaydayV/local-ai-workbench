@@ -1,0 +1,9 @@
+{
+  "id": "eval_02_urgent_customer_escalation",
+  "category": "urgent",
+  "channel": "whatsapp",
+  "sender": "Acme Customer Ops",
+  "text": "Urgent: 120 terminals offline in retail store after overnight OTA. Need rollback steps ASAP.",
+  "expected_priority": "P0",
+  "must_preserve": ["OTA"]
+}

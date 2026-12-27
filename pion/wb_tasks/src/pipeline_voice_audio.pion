@@ -1,0 +1,1391 @@
+///| Audio transcoding/segmentation, SenseVoice + diarization + voiceprint matching,
+///| whisper-cli fallback, hotword correction, Channel A Feishu Minutes collection,
+///| and Channel B voice_inbox scanning mirroring tasks/src/pipeline_voice.rs.
+
+import "crypto"
+import "fs"
+import "json"
+import "wb_core"
+
+// ---------------------------------------------------------------------------
+// File & Temp Dir Helpers
+// ---------------------------------------------------------------------------
+
+fn pv_is_regular_file(w : World, path : String) -> Bool {
+  match fs::stat(w, path) {
+    Ok(m) => m.kind == fs::File
+    Err(_) => false
+  }
+}
+
+fn pv_sha256_file(w : World, path : String) -> Result[String, wb_core::CoreError] {
+  let opts = fs::OpenOptions::{ ..fs::open_options(), read: true }
+  let f = match fs::open(w, path, opts) {
+    Ok(h) => h
+    Err(e) => return Err(wb_core::Io("open(" + path + "): " + e.message))
+  }
+  let hash = crypto::Sha256::new()
+  let buf = Bytes::new(16384)
+  while true {
+    match fs::read_into(w, f, buf, 0, buf.length()) {
+      Ok(0) => break
+      Ok(n) => hash.update_slice(buf, 0, n)
+      Err(e) => {
+        let _ = fs::close(w, f)
+        return Err(wb_core::Io("read(" + path + "): " + e.message))
+      }
+    }
+  }
+  let _ = fs::close(w, f)
+  Ok(crypto::bytes_to_hex(hash.finalize()))
+}
+
+fn pv_create_private_temp_dir(w : World, prefix : String) -> Result[String, wb_core::CoreError] {
+  let base = fs::temp_dir(w)
+  let dir = match fs::create_temp_dir(w, base, "wb_" + prefix + "_*") {
+    Ok(p) => p
+    Err(e) => return Err(wb_core::Io("create_temp_dir(" + prefix + "): " + e.message))
+  }
+  let _ = wb_core::chmod_path(dir, 448) // 0o700
+  Ok(dir)
+}
+
+// ---------------------------------------------------------------------------
+// Audio Probe, Resample, Segment, Slice & Whisper CLI
+// ---------------------------------------------------------------------------
+
+fn pv_probe_audio_duration(w : World, ffmpeg_bin : String, audio_path : String) -> Int64 {
+  let req = wb_core::ProcRequest::{
+    ..wb_core::proc_request(ffmpeg_bin, ["-protocol_whitelist", "file", "-i", audio_path]),
+    timeout_ms: 20000,
+    max_output_bytes: 524288,
+  }
+  match wb_core::run_command(w, req) {
+    Ok(out) => parse_ffmpeg_duration_secs(wb_core::proc_stderr_str(out)).unwrap_or(0L)
+    Err(_) => 0L
+  }
+}
+
+pub fn resample_and_segment_audio(
+  w : World,
+  ffmpeg_bin : String,
+  audio_path : String,
+  work_dir : String,
+  segment_threshold_sec : Int,
+  duration_sec_override : Option[Int64],
+) -> Result[(Int64, Array[String]), wb_core::CoreError] {
+  match fs::create_dir_all(w, work_dir) {
+    Ok(_) => ()
+    Err(e) => return Err(wb_core::Io("create_dir_all(" + work_dir + "): " + e.message))
+  }
+  let duration_sec = match duration_sec_override {
+    Some(d) => d
+    None => pv_probe_audio_duration(w, ffmpeg_bin, audio_path)
+  }
+
+  let wav_path = wb_core::path_join(work_dir, "resampled_16k_mono.wav")
+  let req = wb_core::ProcRequest::{
+    ..wb_core::proc_request(ffmpeg_bin, [
+      "-y",
+      "-protocol_whitelist",
+      "file",
+      "-i",
+      audio_path,
+      "-ar",
+      "16000",
+      "-ac",
+      "1",
+      "-c:a",
+      "pcm_s16le",
+      wav_path,
+    ]),
+    timeout_ms: 120000,
+    max_output_bytes: 2097152,
+  }
+  let res = wb_core::run_command(w, req)?
+  if res.timed_out || res.exit_code != 0 {
+    return Err(wb_core::Proc(
+      "ffmpeg resample failed (exit=" + res.exit_code.to_string() +
+      ", timed_out=" + res.timed_out.to_string() + "): " +
+      wb_core::redact(wb_core::proc_stderr_str(res)).text,
+    ))
+  }
+
+  let threshold = if segment_threshold_sec <= 0 { 1800L } else { segment_threshold_sec.to_int64() }
+  if duration_sec > threshold {
+    let seg_pattern = wb_core::path_join(work_dir, "chunk_%03d.wav")
+    let seg_req = wb_core::ProcRequest::{
+      ..wb_core::proc_request(ffmpeg_bin, [
+        "-y",
+        "-protocol_whitelist",
+        "file",
+        "-i",
+        wav_path,
+        "-f",
+        "segment",
+        "-segment_time",
+        threshold.to_string(),
+        "-c",
+        "copy",
+        seg_pattern,
+      ]),
+      timeout_ms: 120000,
+      max_output_bytes: 2097152,
+    }
+    let seg_res = wb_core::run_command(w, seg_req)?
+    if seg_res.timed_out || seg_res.exit_code != 0 {
+      return Err(wb_core::Proc(
+        "ffmpeg segment failed (exit=" + seg_res.exit_code.to_string() +
+        ", timed_out=" + seg_res.timed_out.to_string() + ")",
+      ))
+    }
+    let entries = match fs::read_dir(w, work_dir) {
+      Ok(es) => es
+      Err(e) => return Err(wb_core::Io("read_dir(" + work_dir + "): " + e.message))
+    }
+    let chunks : Array[String] = []
+    for entry in entries {
+      let name = entry.name
+      if name.starts_with("chunk_") && name.ends_with(".wav") {
+        chunks.push(wb_core::path_join(work_dir, name))
+      }
+    }
+    chunks.sort()
+    if chunks.length() > 0 {
+      let _ = fs::remove_file(w, wav_path)
+      return Ok((duration_sec, chunks))
+    }
+  }
+
+  Ok((duration_sec, [wav_path]))
+}
+
+pub fn transcribe_wav_chunks(
+  w : World,
+  whisper_bin : String,
+  model_path : String,
+  hotwords_prompt : String,
+  chunks : Array[String],
+) -> Result[String, wb_core::CoreError] {
+  let parts : Array[String] = []
+  let multi = chunks.length() > 1
+  for idx, chunk in chunks {
+    let args : Array[String] = ["-m", model_path, "-f", chunk, "-l", "zh"]
+    if hotwords_prompt.trim().length() > 0 {
+      args.push("--prompt")
+      args.push(hotwords_prompt)
+    }
+    let req = wb_core::ProcRequest::{
+      ..wb_core::proc_request(whisper_bin, args),
+      timeout_ms: 180000,
+      max_output_bytes: 4194304,
+    }
+    let out = wb_core::run_command(w, req)?
+    if out.timed_out || out.exit_code != 0 {
+      return Err(wb_core::Proc(
+        "whisper-cli failed on chunk #" + idx.to_string() +
+        " (exit=" + out.exit_code.to_string() + ", timed_out=" + out.timed_out.to_string() + ")",
+      ))
+    }
+    let txt = wb_core::proc_stdout_str(out).trim()
+    if txt.length() > 0 {
+      if multi {
+        parts.push("[段 " + (idx + 1).to_string() + "]\n" + txt)
+      } else {
+        parts.push(txt)
+      }
+    }
+  }
+  Ok(parts.join("\n\n"))
+}
+
+fn pv_resolve_ffprobe_bin(w : World, ffmpeg_bin : String) -> String {
+  if ffmpeg_bin.contains("/") {
+    let parent = wb_core::path_parent(ffmpeg_bin)
+    if parent.length() > 0 && parent != "." {
+      let sibling = wb_core::path_join(parent, "ffprobe")
+      if pv_is_regular_file(w, sibling) {
+        return sibling
+      }
+    }
+  }
+  "ffprobe"
+}
+
+fn pv_probe_audio_channels(w : World, ffmpeg_bin : String, audio_path : String) -> Int {
+  let ffprobe_bin = pv_resolve_ffprobe_bin(w, ffmpeg_bin)
+  let req = wb_core::ProcRequest::{
+    ..wb_core::proc_request(ffprobe_bin, [
+      "-v",
+      "error",
+      "-select_streams",
+      "a:0",
+      "-show_entries",
+      "stream=channels",
+      "-of",
+      "default=nokey=1:noprint_wrappers=1",
+      audio_path,
+    ]),
+    timeout_ms: 15000,
+    max_output_bytes: 65536,
+  }
+  let out = match wb_core::run_command(w, req) {
+    Ok(o) => o
+    Err(_) => return 1
+  }
+  if out.timed_out || out.exit_code != 0 {
+    return 1
+  }
+  for line in wb_core::proc_stdout_str(out).split("\n") {
+    match line.trim().to_int() {
+      Some(c) => if c >= 1 { return c }
+      None => ()
+    }
+  }
+  1
+}
+
+fn pv_extract_channel_wav(
+  w : World,
+  ffmpeg_bin : String,
+  audio_path : String,
+  channel_idx : Int,
+  out_wav : String,
+) -> Result[Unit, wb_core::CoreError] {
+  let filter = "pan=mono|c0=c" + channel_idx.to_string()
+  let req = wb_core::ProcRequest::{
+    ..wb_core::proc_request(ffmpeg_bin, [
+      "-y",
+      "-protocol_whitelist",
+      "file",
+      "-i",
+      audio_path,
+      "-af",
+      filter,
+      "-ar",
+      "16000",
+      "-ac",
+      "1",
+      "-c:a",
+      "pcm_s16le",
+      out_wav,
+    ]),
+    timeout_ms: 120000,
+    max_output_bytes: 2097152,
+  }
+  let res = wb_core::run_command(w, req)?
+  if res.timed_out || res.exit_code != 0 {
+    return Err(wb_core::Proc(
+      "ffmpeg channel extract ch=" + channel_idx.to_string() +
+      " failed (exit=" + res.exit_code.to_string() + ", timed_out=" + res.timed_out.to_string() + "): " +
+      wb_core::redact(wb_core::proc_stderr_str(res)).text,
+    ))
+  }
+  Ok(())
+}
+
+fn pv_slice_wav_segment(
+  w : World,
+  ffmpeg_bin : String,
+  src_wav : String,
+  start_sec : Double,
+  end_sec : Double,
+  out_wav : String,
+) -> Result[Unit, wb_core::CoreError] {
+  let safe_start = if start_sec < 0.0 { 0.0 } else { start_sec }
+  let raw_dur = end_sec - safe_start
+  let safe_dur = if raw_dur < 0.1 { 0.1 } else { raw_dur }
+  let req = wb_core::ProcRequest::{
+    ..wb_core::proc_request(ffmpeg_bin, [
+      "-y",
+      "-protocol_whitelist",
+      "file",
+      "-ss",
+      pv_format_f64_3(safe_start),
+      "-t",
+      pv_format_f64_3(safe_dur),
+      "-i",
+      src_wav,
+      "-ar",
+      "16000",
+      "-ac",
+      "1",
+      "-c:a",
+      "pcm_s16le",
+      out_wav,
+    ]),
+    timeout_ms: 60000,
+    max_output_bytes: 1048576,
+  }
+  let res = wb_core::run_command(w, req)?
+  if res.timed_out || res.exit_code != 0 {
+    return Err(wb_core::Proc(
+      "ffmpeg slice failed (exit=" + res.exit_code.to_string() +
+      ", timed_out=" + res.timed_out.to_string() + "): " +
+      wb_core::redact(wb_core::proc_stderr_str(res)).text,
+    ))
+  }
+  Ok(())
+}
+
+fn pv_run_sherpa_diarization(
+  w : World,
+  diarize_bin : String,
+  seg_model : String,
+  emb_model : String,
+  wav_path : String,
+) -> Result[Array[PvRawSpeakerTurn], wb_core::CoreError] {
+  let req = wb_core::ProcRequest::{
+    ..wb_core::proc_request(diarize_bin, [
+      "--segmentation.pyannote-model=" + seg_model,
+      "--embedding.model=" + emb_model,
+      "--clustering.cluster-threshold=0.5",
+      "--segmentation.num-threads=4",
+      "--embedding.num-threads=4",
+      "--print-args=false",
+      wav_path,
+    ]),
+    timeout_ms: 300000,
+    max_output_bytes: 4194304,
+  }
+  let res = wb_core::run_command(w, req)?
+  if res.timed_out || res.exit_code != 0 {
+    return Err(wb_core::Proc(
+      "sherpa-onnx diarization failed (exit=" + res.exit_code.to_string() +
+      ", timed_out=" + res.timed_out.to_string() + "): " +
+      wb_core::redact(wb_core::proc_stderr_str(res)).text,
+    ))
+  }
+  let mut turns = pv_parse_diarization_output(wb_core::proc_stdout_str(res))
+  if turns.length() == 0 {
+    turns = pv_parse_diarization_output(wb_core::proc_stderr_str(res))
+  }
+  Ok(turns)
+}
+
+fn pv_transcribe_with_sense_voice(
+  w : World,
+  asr_bin : String,
+  model_dir : String,
+  language : String,
+  wavs : Array[String],
+) -> Result[Array[String], wb_core::CoreError] {
+  if wavs.length() == 0 {
+    return Ok([])
+  }
+  let model_arg = "--sense-voice-model=" + wb_core::path_join(model_dir, "model.int8.onnx")
+  let tokens_arg = "--tokens=" + wb_core::path_join(model_dir, "tokens.txt")
+  let lang = if language.trim().length() == 0 { "auto" } else { language.trim() }
+  let lang_arg = "--sense-voice-language=" + lang
+
+  let all_texts : Array[String] = []
+  let mut off = 0
+  let total = wavs.length()
+  while off < total {
+    let end = if off + 32 < total { off + 32 } else { total }
+    let batch_len = end - off
+    let args : Array[String] = [
+      model_arg,
+      lang_arg,
+      "--sense-voice-use-itn=1",
+      tokens_arg,
+      "--num-threads=4",
+    ]
+    for i in off..end {
+      args.push(wavs[i])
+    }
+    let req = wb_core::ProcRequest::{
+      ..wb_core::proc_request(asr_bin, args),
+      timeout_ms: 300000,
+      max_output_bytes: 8388608,
+    }
+    let res = wb_core::run_command(w, req)?
+    if res.timed_out || res.exit_code != 0 {
+      return Err(wb_core::Proc(
+        "sherpa-onnx-offline failed (exit=" + res.exit_code.to_string() +
+        ", timed_out=" + res.timed_out.to_string() + "): " +
+        wb_core::redact(wb_core::proc_stderr_str(res)).text,
+      ))
+    }
+    let parsed = pv_parse_sense_voice_outputs(
+      wb_core::proc_stdout_str(res),
+      wb_core::proc_stderr_str(res),
+      batch_len,
+    )
+    for j in 0..batch_len {
+      if j < parsed.length() {
+        all_texts.push(parsed[j])
+      } else {
+        all_texts.push("")
+      }
+    }
+    off = end
+  }
+  Ok(all_texts)
+}
+
+fn pv_pad4_idx(n : Int) -> String {
+  let s = n.to_string()
+  if s.length() >= 4 { s } else { "0000".slice(0, 4 - s.length()) + s }
+}
+
+fn pv_transcribe_audio_phase_ab(
+  w : World,
+  ctx : TaskContext,
+  ffmpeg_bin : String,
+  whisper_bin : String,
+  whisper_model_path : String,
+  audio_path : String,
+  work_dir : String,
+  hotword_dict : HotwordDict,
+) -> Result[PvAudioTranscribeOutput, wb_core::CoreError] {
+  let vcfg = ctx.config.channels.voice
+  let sherpa_bin_dir = resolve_path_template(w, ctx.config.channels.integrations.sherpa_onnx_bin_dir, ctx.assistant_home)
+  let asr_bin = wb_core::path_join(sherpa_bin_dir, "sherpa-onnx-offline")
+  let diarize_bin = wb_core::path_join(sherpa_bin_dir, "sherpa-onnx-offline-speaker-diarization")
+  let sense_voice_dir = resolve_path_template(w, vcfg.sense_voice_model_dir, ctx.assistant_home)
+  let seg_model = resolve_path_template(w, vcfg.segmentation_model_path, ctx.assistant_home)
+  let emb_model = resolve_path_template(w, vcfg.speaker_embedding_model_path, ctx.assistant_home)
+
+  let prefer_sense_voice = vcfg.engine.trim() != "whisper_cpp"
+  let sense_voice_ready = prefer_sense_voice &&
+    pv_is_regular_file(w, asr_bin) &&
+    pv_is_regular_file(w, wb_core::path_join(sense_voice_dir, "model.int8.onnx")) &&
+    pv_is_regular_file(w, wb_core::path_join(sense_voice_dir, "tokens.txt"))
+  let diarize_ready = vcfg.diarization_enabled &&
+    pv_is_regular_file(w, diarize_bin) &&
+    pv_is_regular_file(w, seg_model) &&
+    pv_is_regular_file(w, emb_model)
+
+  let channels = pv_probe_audio_channels(w, ffmpeg_bin, audio_path)
+  let lang = if vcfg.language.trim().length() == 0 { "auto" } else { vcfg.language.trim() }
+
+  if sense_voice_ready {
+    match fs::create_dir_all(w, work_dir) {
+      Ok(_) => ()
+      Err(e) => return Err(wb_core::Io("create_dir_all(" + work_dir + "): " + e.message))
+    }
+    let duration_sec = pv_probe_audio_duration(w, ffmpeg_bin, audio_path)
+    let duration_sec_f64 = duration_sec.to_double()
+    let seg_specs : Array[PvSegmentSpec] = []
+
+    if channels >= 2 {
+      let stereo_chs : Array[(Int, String, String)] = [(0, "left", "我"), (1, "right", "对方")]
+      for ch_spec in stereo_chs {
+        let (ch_idx, ch_label, ch_name) = ch_spec
+        let ch_wav = wb_core::path_join(work_dir, "stereo_ch" + ch_idx.to_string() + ".wav")
+        pv_extract_channel_wav(w, ffmpeg_bin, audio_path, ch_idx, ch_wav)?
+        let turns = if diarize_ready {
+          match pv_run_sherpa_diarization(w, diarize_bin, seg_model, emb_model, ch_wav) {
+            Ok(raw) => pv_merge_speaker_turns(raw, 0.8, 30.0)
+            Err(_) => []
+          }
+        } else {
+          []
+        }
+        if turns.length() == 0 {
+          seg_specs.push(PvSegmentSpec::{
+            start_sec: 0.0,
+            end_sec: duration_sec_f64,
+            speaker_label: ch_label,
+            display_name: ch_name,
+            channel: ch_label,
+            wav_path: ch_wav,
+            voiceprint_id: None,
+            speaker_embedding: None,
+          })
+        } else {
+          for idx, turn in turns {
+            let slice_path = wb_core::path_join(
+              work_dir,
+              "stereo_ch" + ch_idx.to_string() + "_" + pv_pad4_idx(idx) + ".wav",
+            )
+            pv_slice_wav_segment(w, ffmpeg_bin, ch_wav, turn.start_sec, turn.end_sec, slice_path)?
+            seg_specs.push(PvSegmentSpec::{
+              start_sec: turn.start_sec,
+              end_sec: turn.end_sec,
+              speaker_label: ch_label,
+              display_name: ch_name,
+              channel: ch_label,
+              wav_path: slice_path,
+              voiceprint_id: None,
+              speaker_embedding: None,
+            })
+          }
+        }
+      }
+      // Sort stereo seg_specs ascending by start_sec
+      let sn = seg_specs.length()
+      for i in 1..sn {
+        let key = seg_specs[i]
+        let mut j = i - 1
+        while j >= 0 && key.start_sec < seg_specs[j].start_sec {
+          seg_specs[j + 1] = seg_specs[j]
+          j -= 1
+        }
+        seg_specs[j + 1] = key
+      }
+    } else {
+      let mono_wav = wb_core::path_join(work_dir, "resampled_16k_mono.wav")
+      let (_, chunks) = resample_and_segment_audio(
+        w,
+        ffmpeg_bin,
+        audio_path,
+        work_dir,
+        vcfg.segment_threshold_sec,
+        Some(duration_sec),
+      )?
+
+      if diarize_ready && chunks.length() == 1 && pv_is_regular_file(w, mono_wav) {
+        let turns = match pv_run_sherpa_diarization(w, diarize_bin, seg_model, emb_model, mono_wav) {
+          Ok(raw) => pv_merge_speaker_turns(raw, 0.8, 30.0)
+          Err(_) => []
+        }
+        if turns.length() > 0 {
+          let sliced_paths : Array[String] = []
+          let longest_by_speaker : Map[String, (Int, Double)] = Map::new()
+          for idx, turn in turns {
+            let slice_path = wb_core::path_join(work_dir, "mono_seg_" + pv_pad4_idx(idx) + ".wav")
+            pv_slice_wav_segment(w, ffmpeg_bin, mono_wav, turn.start_sec, turn.end_sec, slice_path)?
+            let dur = turn.end_sec - turn.start_sec
+            match longest_by_speaker.get(turn.speaker_label) {
+              Some((_, best_dur)) => {
+                if dur > best_dur {
+                  longest_by_speaker.set(turn.speaker_label, (idx, dur))
+                }
+              }
+              None => longest_by_speaker.set(turn.speaker_label, (idx, dur))
+            }
+            sliced_paths.push(slice_path)
+          }
+
+          let known_vps = match wb_core::list_voiceprints(ctx.store) {
+            Ok(rows) => rows
+            Err(_) => []
+          }
+          let parsed_vps = parse_known_voiceprints(known_vps)
+          let speaker_resolved : Map[String, PvResolvedSpeaker] = Map::new()
+          for sp_label in longest_by_speaker.keys() {
+            let (best_idx, best_dur) = match longest_by_speaker.get(sp_label) {
+              Some(p) => p
+              None => continue
+            }
+            let mut display = sp_label
+            let mut vp_id : Option[Int64] = None
+            let mut emb_to_store : Option[Array[Double]] = None
+            if best_dur >= 1.5 {
+              let emb_wav = if best_dur > 15.0 {
+                let trimmed = wb_core::path_join(work_dir, "emb_" + pv_pad4_idx(best_idx) + ".wav")
+                let t = turns[best_idx]
+                let end_cap = if t.start_sec + 15.0 < t.end_sec { t.start_sec + 15.0 } else { t.end_sec }
+                match pv_slice_wav_segment(w, ffmpeg_bin, mono_wav, t.start_sec, end_cap, trimmed) {
+                  Ok(_) => trimmed
+                  Err(_) => sliced_paths[best_idx]
+                }
+              } else {
+                sliced_paths[best_idx]
+              }
+              match extract_speaker_embedding_trusted(w, ctx.assistant_home, sherpa_bin_dir, emb_model, emb_wav, 4) {
+                Ok(Some(emb)) => {
+                  match match_voiceprint_parsed(emb, parsed_vps, vcfg.voiceprint_match_threshold) {
+                    Some((matched_id, matched_name, _)) => {
+                      display = matched_name
+                      vp_id = Some(matched_id)
+                    }
+                    None => emb_to_store = Some(emb)
+                  }
+                }
+                _ => ()
+              }
+            }
+            speaker_resolved.set(sp_label, PvResolvedSpeaker::{
+              display_name: display,
+              voiceprint_id: vp_id,
+              embedding: emb_to_store,
+            })
+          }
+
+          let emb_attached : Map[String, Bool] = Map::new()
+          for idx, turn in turns {
+            let slice_path = sliced_paths[idx]
+            let (display, vp_id, maybe_emb) = match speaker_resolved.get(turn.speaker_label) {
+              Some(r) => (r.display_name, r.voiceprint_id, r.embedding)
+              None => (turn.speaker_label, None, None)
+            }
+            let seg_emb = if vp_id.is_none() && maybe_emb.is_some() && !emb_attached.contains(turn.speaker_label) {
+              emb_attached.set(turn.speaker_label, true)
+              maybe_emb
+            } else {
+              None
+            }
+            seg_specs.push(PvSegmentSpec::{
+              start_sec: turn.start_sec,
+              end_sec: turn.end_sec,
+              speaker_label: turn.speaker_label,
+              display_name: display,
+              channel: "mono",
+              wav_path: slice_path,
+              voiceprint_id: vp_id,
+              speaker_embedding: seg_emb,
+            })
+          }
+        }
+      }
+
+      if seg_specs.length() == 0 {
+        let per_chunk = if chunks.length() > 1 {
+          let raw_pc = duration_sec_f64 / chunks.length().to_double()
+          if raw_pc > 1.0 { raw_pc } else { 1.0 }
+        } else {
+          duration_sec_f64
+        }
+        for idx, chunk in chunks {
+          let start = idx.to_double() * per_chunk
+          let end = if idx == 0 && per_chunk == duration_sec_f64 {
+            duration_sec_f64
+          } else {
+            let next_e = (idx + 1).to_double() * per_chunk
+            if next_e < duration_sec_f64 { next_e } else { duration_sec_f64 }
+          }
+          seg_specs.push(PvSegmentSpec::{
+            start_sec: start,
+            end_sec: end,
+            speaker_label: "speaker_00",
+            display_name: "说话人 1",
+            channel: "mono",
+            wav_path: chunk,
+            voiceprint_id: None,
+            speaker_embedding: None,
+          })
+        }
+      }
+    }
+
+    let wav_list : Array[String] = []
+    for s in seg_specs {
+      wav_list.push(s.wav_path)
+    }
+    let transcripts = pv_transcribe_with_sense_voice(w, asr_bin, sense_voice_dir, lang, wav_list)?
+
+    let all_terms : Array[HotwordTerm] = []
+    let hint_set : Map[String, Bool] = Map::new()
+    let segments : Array[PvSerializedVoiceSegment] = []
+    let lines : Array[String] = []
+    let pre_lines : Array[String] = []
+
+    for idx, spec in seg_specs {
+      let raw_txt = if idx < transcripts.length() { transcripts[idx] } else { "" }
+      let trimmed = raw_txt.trim()
+      if trimmed.length() == 0 {
+        continue
+      }
+      pre_lines.push(trimmed)
+      let corr = correct_transcript(
+        trimmed,
+        hotword_dict,
+        vcfg.hotword_replace_threshold,
+        vcfg.hotword_hint_threshold,
+      )
+      for h in corr.hint_terms {
+        hint_set.set(h, true)
+      }
+      for t in corr.terms {
+        all_terms.push(t)
+      }
+      let final_text = corr.corrected_text.trim()
+      if final_text.length() == 0 {
+        continue
+      }
+      lines.push("[" + pv_format_mm_ss(spec.start_sec) + "] " + spec.display_name + ": " + final_text)
+      segments.push(PvSerializedVoiceSegment::{
+        start_sec: spec.start_sec,
+        end_sec: spec.end_sec,
+        speaker_label: spec.speaker_label,
+        speaker_name: spec.display_name,
+        display_name: spec.display_name,
+        text: final_text,
+        channel: spec.channel,
+        voiceprint_id: spec.voiceprint_id,
+        speaker_embedding: spec.speaker_embedding,
+      })
+    }
+
+    let hint_terms : Array[String] = []
+    for hk in hint_set.keys() {
+      hint_terms.push(hk)
+    }
+    hint_terms.sort()
+
+    let raw_transcript = if segments.length() == 1 && channels == 1 {
+      segments[0].text
+    } else {
+      lines.join("\n")
+    }
+
+    return Ok(PvAudioTranscribeOutput::{
+      duration_sec: duration_sec,
+      duration_sec_f64: duration_sec_f64,
+      channels: if channels >= 1 { channels.to_int64() } else { 1L },
+      engine: "sense_voice",
+      raw_transcript: raw_transcript,
+      segments: segments,
+      corrected_terms_json: pv_to_voice_corrected_terms_json(all_terms),
+      hint_terms: hint_terms,
+      pre_correction_transcript: Some(pre_lines.join("\n")),
+    })
+  }
+
+  // Fallback to whisper-cli
+  let (duration_sec, chunks) = resample_and_segment_audio(
+    w,
+    ffmpeg_bin,
+    audio_path,
+    work_dir,
+    vcfg.segment_threshold_sec,
+    None,
+  )?
+  let raw_txt = transcribe_wav_chunks(w, whisper_bin, whisper_model_path, vcfg.hotwords_prompt, chunks)?
+  let corr = correct_transcript(
+    raw_txt,
+    hotword_dict,
+    vcfg.hotword_replace_threshold,
+    vcfg.hotword_hint_threshold,
+  )
+  let corrected = corr.corrected_text
+  let segments : Array[PvSerializedVoiceSegment] = if corrected.trim().length() == 0 {
+    []
+  } else {
+    [PvSerializedVoiceSegment::{
+      start_sec: 0.0,
+      end_sec: duration_sec.to_double(),
+      speaker_label: "speaker_00",
+      speaker_name: PV_DEFAULT_OFFLINE_SPEAKER,
+      display_name: PV_DEFAULT_OFFLINE_SPEAKER,
+      text: corrected.trim(),
+      channel: "mono",
+      voiceprint_id: None,
+      speaker_embedding: None,
+    }]
+  }
+  Ok(PvAudioTranscribeOutput::{
+    duration_sec: duration_sec,
+    duration_sec_f64: duration_sec.to_double(),
+    channels: if channels >= 1 { channels.to_int64() } else { 1L },
+    engine: "whisper_cpp",
+    raw_transcript: corrected,
+    segments: segments,
+    corrected_terms_json: pv_to_voice_corrected_terms_json(corr.terms),
+    hint_terms: corr.hint_terms,
+    pre_correction_transcript: Some(raw_txt),
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Channel A: Feishu Minutes Collection
+// ---------------------------------------------------------------------------
+
+struct PvMinuteSearchItem {
+  minute_token : String
+  title : String
+  description : String
+  duration_sec : Int64
+  create_time : String
+}
+
+fn pv_json_opt_u64_lenient(v : json::JsonValue, key : String) -> Int64 {
+  match json::obj_get(v, key) {
+    Some(json::JInt(n)) => if n > 0L { n } else { 0L }
+    Some(json::JFloat(f)) => if f > 0.0 { f.to_int64() } else { 0L }
+    Some(json::JStr(s)) => pv_parse_nonneg_u64(s.trim()).unwrap_or(0L)
+    _ => 0L
+  }
+}
+
+fn pv_json_opt_str_or_num(v : json::JsonValue, key : String) -> String {
+  match json::obj_get(v, key) {
+    Some(json::JStr(s)) => s
+    Some(json::JInt(n)) => n.to_string()
+    Some(json::JFloat(f)) => f.to_int64().to_string()
+    _ => ""
+  }
+}
+
+fn pv_parse_minute_search_item(v : json::JsonValue) -> Result[PvMinuteSearchItem, String] {
+  match v {
+    json::JObj(_) => ()
+    _ => return Err("minute search item is not an object")
+  }
+  let token = match json::obj_get(v, "minute_token") {
+    Some(json::JStr(s)) => s
+    _ => match json::obj_get(v, "token") {
+      Some(json::JStr(s)) => s
+      _ => ""
+    }
+  }
+  let title = match json::obj_get(v, "title") {
+    Some(json::JStr(s)) => s
+    _ => match json::obj_get(v, "display_info") {
+      Some(json::JStr(s)) => s
+      _ => ""
+    }
+  }
+  let desc = match json::obj_get(v, "meta_data") {
+    Some(meta) => wb_core::json_opt_str(meta, "description", "")
+    None => ""
+  }
+  Ok(PvMinuteSearchItem::{
+    minute_token: token,
+    title: title,
+    description: desc,
+    duration_sec: pv_json_opt_u64_lenient(v, "duration_sec"),
+    create_time: pv_json_opt_str_or_num(v, "create_time"),
+  })
+}
+
+fn pv_json_ptr(v : json::JsonValue, keys : Array[String]) -> Option[json::JsonValue] {
+  let mut cur = v
+  for k in keys {
+    match cur {
+      json::JObj(_) => match json::obj_get(cur, k) {
+        Some(next) => cur = next
+        None => return None
+      }
+      json::JArr(xs) => match k.to_int() {
+        Some(idx) => if idx >= 0 && idx < xs.length() { cur = xs[idx] } else { return None }
+        None => return None
+      }
+      _ => return None
+    }
+  }
+  Some(cur)
+}
+
+fn pv_non_empty_json_str(opt : Option[json::JsonValue]) -> Option[String] {
+  match opt {
+    Some(json::JStr(s)) => {
+      let t = s.trim()
+      if t.length() > 0 { Some(t) } else { None }
+    }
+    _ => None
+  }
+}
+
+fn pv_read_contained_artifact(w : World, base_dir : String, raw_path : String) -> Result[String, wb_core::CoreError] {
+  let trimmed = raw_path.trim()
+  if trimmed.length() == 0 {
+    return Err(wb_core::InvalidInput("empty transcript artifact path"))
+  }
+  let base_canon = match fs::canonicalize_existing(w, base_dir) {
+    Ok(p) => p
+    Err(e) => return Err(wb_core::Io("canonicalize(" + base_dir + "): " + e.message))
+  }
+  let candidate = if trimmed.starts_with("/") {
+    trimmed
+  } else {
+    wb_core::path_join(base_dir, trimmed)
+  }
+  let file_canon = match fs::canonicalize_existing(w, candidate) {
+    Ok(p) => p
+    Err(e) => return Err(wb_core::Io("canonicalize(" + candidate + "): " + e.message))
+  }
+  if !wb_core::cfg_path_starts_with(file_canon, base_canon) {
+    return Err(wb_core::InvalidInput(
+      "transcript artifact path escapes output-dir: " + wb_core::redact(trimmed).text,
+    ))
+  }
+  let meta = match fs::stat(w, file_canon) {
+    Ok(m) => m
+    Err(e) => return Err(wb_core::Io("stat(" + file_canon + "): " + e.message))
+  }
+  if meta.kind != fs::File {
+    return Err(wb_core::InvalidInput("transcript artifact path is not a regular file"))
+  }
+  if meta.size > PV_MAX_TRANSCRIPT_ARTIFACT_BYTES {
+    return Err(wb_core::InvalidInput(
+      "transcript artifact exceeds max size (" + meta.size.to_string() + " bytes)",
+    ))
+  }
+  match fs::read_to_string(w, file_canon) {
+    Ok(s) => Ok(s)
+    Err(e) => Err(wb_core::Io("read(" + file_canon + "): " + e.message))
+  }
+}
+
+fn pv_extract_detail_minute_entry(detail_json : json::JsonValue, minute_token : String) -> Option[json::JsonValue] {
+  match pv_json_ptr(detail_json, ["data", "minutes"]) {
+    Some(json::JArr(arr)) => {
+      for entry in arr {
+        let tok = match json::obj_get(entry, "minute_token") {
+          Some(json::JStr(s)) => s.trim()
+          _ => match json::obj_get(entry, "token") {
+            Some(json::JStr(s)) => s.trim()
+            _ => ""
+          }
+        }
+        if tok == minute_token {
+          return Some(entry)
+        }
+      }
+      if arr.length() > 0 { Some(arr[0]) } else { None }
+    }
+    _ => None
+  }
+}
+
+fn pv_extract_minute_transcript(
+  w : World,
+  detail_json : json::JsonValue,
+  minute_token : String,
+  output_dir : String,
+) -> Result[String, wb_core::CoreError] {
+  let entry = pv_extract_detail_minute_entry(detail_json, minute_token)
+  let mut transcript_file : Option[String] = None
+  match entry {
+    Some(e) => transcript_file = pv_non_empty_json_str(pv_json_ptr(e, ["artifacts", "transcript_file"]))
+    None => ()
+  }
+  if transcript_file.is_none() {
+    transcript_file = pv_non_empty_json_str(pv_json_ptr(detail_json, ["data", "minutes", "0", "artifacts", "transcript_file"]))
+  }
+  if transcript_file.is_none() {
+    transcript_file = pv_non_empty_json_str(pv_json_ptr(detail_json, ["data", "artifacts", "transcript_file"]))
+  }
+  if transcript_file.is_none() {
+    transcript_file = pv_non_empty_json_str(pv_json_ptr(detail_json, ["data", "transcript_file"]))
+  }
+
+  match transcript_file {
+    Some(raw_file) => {
+      let from_disk = pv_read_contained_artifact(w, output_dir, raw_file)?
+      if from_disk.trim().length() > 0 {
+        return Ok(from_disk.trim())
+      }
+    }
+    None => ()
+  }
+
+  let candidates : Array[Option[json::JsonValue]] = []
+  match entry {
+    Some(e) => {
+      candidates.push(json::obj_get(e, "transcript"))
+      candidates.push(pv_json_ptr(e, ["artifacts", "summary"]))
+      candidates.push(json::obj_get(e, "summary"))
+    }
+    None => ()
+  }
+  candidates.push(pv_json_ptr(detail_json, ["data", "minutes", "0", "transcript"]))
+  candidates.push(pv_json_ptr(detail_json, ["data", "minutes", "0", "artifacts", "summary"]))
+  candidates.push(pv_json_ptr(detail_json, ["data", "minutes", "0", "summary"]))
+  candidates.push(pv_json_ptr(detail_json, ["data", "transcript"]))
+  candidates.push(pv_json_ptr(detail_json, ["data", "artifacts", "summary"]))
+  candidates.push(pv_json_ptr(detail_json, ["data", "summary"]))
+
+  for cand in candidates {
+    match pv_non_empty_json_str(cand) {
+      Some(s) => return Ok(s)
+      None => ()
+    }
+  }
+  Ok("")
+}
+
+fn pv_update_channel_a_cursor(
+  ctx : TaskContext,
+  channel_errors : Array[String],
+  fetched_new_count : Int,
+) -> Result[Unit, wb_core::CoreError] {
+  let now_str = ctx.now_rfc3339
+  let prev = wb_core::get_cursor(ctx.store, PV_CHANNEL_A_CURSOR_KEY)?
+
+  if channel_errors.length() > 0 {
+    let err_msg = wb_core::redact(channel_errors.join("; ")).text
+    let prev_fails = match prev {
+      Some(c) => c.consecutive_fails
+      None => 0L
+    }
+    let status = if fetched_new_count > 0 { "partial" } else { "fail" }
+    let cursor = wb_core::CursorRow::{
+      source_key: PV_CHANNEL_A_CURSOR_KEY,
+      latest_event_at: match prev { Some(c) => c.latest_event_at; None => "" },
+      source_updated_at: match prev { Some(c) => c.source_updated_at; None => "" },
+      last_ok_fetched_at: match prev { Some(c) => c.last_ok_fetched_at; None => "" },
+      last_ok_cursor: match prev { Some(c) => c.last_ok_cursor; None => "" },
+      processed_cursor: match prev { Some(c) => c.processed_cursor; None => "" },
+      writeback_status: status,
+      last_err: err_msg,
+      consecutive_fails: prev_fails + 1L,
+      meta_json: "{}",
+    }
+    let _ = wb_core::insert_events_with_cursor(ctx.store, [], Some(cursor))?
+    return Ok(())
+  }
+
+  let needs_recovery_write = match prev {
+    Some(c) => c.consecutive_fails > 0L || c.last_err.length() > 0 || c.writeback_status != "ok"
+    None => false
+  }
+  if fetched_new_count > 0 || needs_recovery_write {
+    let cursor = wb_core::CursorRow::{
+      source_key: PV_CHANNEL_A_CURSOR_KEY,
+      latest_event_at: now_str,
+      source_updated_at: now_str,
+      last_ok_fetched_at: now_str,
+      last_ok_cursor: now_str,
+      processed_cursor: "",
+      writeback_status: "ok",
+      last_err: "",
+      consecutive_fails: 0L,
+      meta_json: "{}",
+    }
+    let _ = wb_core::insert_events_with_cursor(ctx.store, [], Some(cursor))?
+  }
+  Ok(())
+}
+
+fn pv_collect_channel_a_minutes(
+  w : World,
+  ctx : TaskContext,
+  partial_errors : Array[String],
+) -> Result[Array[VoiceInputItem], wb_core::CoreError] {
+  if pv_effective_dry_run(ctx) {
+    return Ok([])
+  }
+  let lark_bin = ctx.config.channels.integrations.lark_cli_bin
+  let channel_errors : Array[String] = []
+
+  let search_req = wb_core::ProcRequest::{
+    ..wb_core::proc_request(lark_bin, [
+      "minutes",
+      "+search",
+      "--as",
+      "user",
+      "--owner-ids",
+      "me",
+      "--page-size",
+      "20",
+      "--json",
+    ]),
+    timeout_ms: 30000,
+    max_output_bytes: 2097152,
+  }
+  let search_out = match wb_core::run_command(w, search_req) {
+    Ok(o) => o
+    Err(err) => {
+      channel_errors.push(
+        "minutes +search failed to execute: " + wb_core::redact(wb_core::core_error_message(err)).text,
+      )
+      pv_update_channel_a_cursor(ctx, channel_errors, 0)?
+      for e in channel_errors { partial_errors.push(e) }
+      return Ok([])
+    }
+  }
+
+  if search_out.timed_out || search_out.exit_code != 0 {
+    let stderr_red = wb_core::redact(wb_core::proc_stderr_str(search_out)).text
+    channel_errors.push(
+      "minutes +search failed (exit=" + search_out.exit_code.to_string() +
+      ", timed_out=" + search_out.timed_out.to_string() + "): " + stderr_red.trim(),
+    )
+    pv_update_channel_a_cursor(ctx, channel_errors, 0)?
+    for e in channel_errors { partial_errors.push(e) }
+    return Ok([])
+  }
+
+  let search_json = match json::parse(wb_core::proc_stdout_str(search_out)) {
+    Ok(v) => v
+    Err(err) => {
+      channel_errors.push("minutes +search invalid JSON: " + err)
+      pv_update_channel_a_cursor(ctx, channel_errors, 0)?
+      for e in channel_errors { partial_errors.push(e) }
+      return Ok([])
+    }
+  }
+
+  let ok_flag = match json::obj_get(search_json, "ok") {
+    Some(json::JBool(true)) => true
+    _ => false
+  }
+  if !ok_flag {
+    let api_err = match pv_non_empty_json_str(pv_json_ptr(search_json, ["error", "message"])) {
+      Some(s) => s
+      None => match pv_non_empty_json_str(json::obj_get(search_json, "error")) {
+        Some(s) => s
+        None => pv_non_empty_json_str(json::obj_get(search_json, "message")).unwrap_or("ok != true")
+      }
+    }
+    channel_errors.push("minutes +search returned non-ok response: " + wb_core::redact(api_err).text)
+    pv_update_channel_a_cursor(ctx, channel_errors, 0)?
+    for e in channel_errors { partial_errors.push(e) }
+    return Ok([])
+  }
+
+  let raw_items_val = match pv_json_ptr(search_json, ["data", "items"]) {
+    Some(v) => Some(v)
+    None => pv_json_ptr(search_json, ["data", "minutes"])
+  }
+  let items : Array[PvMinuteSearchItem] = []
+  match raw_items_val {
+    None | Some(json::JNull) => ()
+    Some(json::JArr(arr)) => {
+      for idx, elem in arr {
+        match pv_parse_minute_search_item(elem) {
+          Ok(it) => items.push(it)
+          Err(err) => channel_errors.push("minutes +search item #" + idx.to_string() + " parse error: " + err)
+        }
+      }
+    }
+    Some(_) => {
+      channel_errors.push("minutes +search /data/items is not an array")
+      pv_update_channel_a_cursor(ctx, channel_errors, 0)?
+      for e in channel_errors { partial_errors.push(e) }
+      return Ok([])
+    }
+  }
+
+  let from_now_cutoff_date : Option[String] = match wb_core::get_cursor(ctx.store, "pipeline_voice")? {
+    Some(c) => if c.writeback_status == "from_now" {
+      pv_parse_minute_date_candidate(w, c.last_ok_fetched_at)
+    } else {
+      None
+    }
+    None => None
+  }
+
+  let fallback_date = pv_ctx_local_date(ctx)
+  let out : Array[VoiceInputItem] = []
+
+  for item in items {
+    let token = item.minute_token.trim()
+    if token.length() == 0 {
+      continue
+    }
+    if token.starts_with("-") {
+      channel_errors.push("minutes +search rejected unsafe minute token: " + wb_core::redact(token).text)
+      continue
+    }
+    let source_key = "voice_minute:" + token
+    if wb_core::get_cursor(ctx.store, source_key)?.is_some() {
+      continue
+    }
+
+    let parsed_minute_date = match pv_parse_minute_date_candidate(w, item.create_time) {
+      Some(d) => Some(d)
+      None => pv_extract_date_from_minute_desc(w, item.description)
+    }
+    match (from_now_cutoff_date, parsed_minute_date) {
+      (Some(cutoff), Some(mdate)) => {
+        if mdate < cutoff {
+          continue
+        }
+      }
+      _ => ()
+    }
+
+    let detail_dir = match pv_create_private_temp_dir(w, "voice_min_detail") {
+      Ok(d) => d
+      Err(err) => {
+        channel_errors.push("minutes +detail temp dir failed for " + token + ": " + wb_core::core_error_message(err))
+        continue
+      }
+    }
+
+    // Run `lark-cli minutes +detail` with cwd = detail_dir and `--output-dir .`
+    // because real `lark-cli` rejects macOS `$TMPDIR` (`/var/folders/...`) paths.
+    let detail_req = wb_core::ProcRequest::{
+      ..wb_core::proc_request(lark_bin, [
+        "minutes",
+        "+detail",
+        "--as",
+        "user",
+        "--minute-tokens",
+        token,
+        "--transcript",
+        "--summary",
+        "--todo",
+        "--output-dir",
+        ".",
+        "--overwrite",
+        "--json",
+      ]),
+      cwd: detail_dir,
+      timeout_ms: 30000,
+      max_output_bytes: 4194304,
+    }
+    let detail_res = match wb_core::run_command(w, detail_req) {
+      Ok(r) => r
+      Err(err) => {
+        let _ = fs::remove_all(w, detail_dir)
+        channel_errors.push(
+          "minutes +detail failed to execute for " + token + ": " +
+          wb_core::redact(wb_core::core_error_message(err)).text,
+        )
+        continue
+      }
+    }
+
+    if detail_res.timed_out || detail_res.exit_code != 0 {
+      let _ = fs::remove_all(w, detail_dir)
+      let stderr_red = wb_core::redact(wb_core::proc_stderr_str(detail_res)).text
+      channel_errors.push(
+        "minutes +detail failed for " + token + " (exit=" + detail_res.exit_code.to_string() +
+        ", timed_out=" + detail_res.timed_out.to_string() + "): " + stderr_red.trim(),
+      )
+      continue
+    }
+
+    let detail_json = match json::parse(wb_core::proc_stdout_str(detail_res)) {
+      Ok(v) => v
+      Err(err) => {
+        let _ = fs::remove_all(w, detail_dir)
+        channel_errors.push("minutes +detail invalid JSON for " + token + ": " + err)
+        continue
+      }
+    }
+    let detail_ok = match json::obj_get(detail_json, "ok") {
+      Some(json::JBool(true)) => true
+      _ => false
+    }
+    if !detail_ok {
+      let _ = fs::remove_all(w, detail_dir)
+      channel_errors.push("minutes +detail returned non-ok response for " + token)
+      continue
+    }
+
+    let transcript = match pv_extract_minute_transcript(w, detail_json, token, detail_dir) {
+      Ok(t) => t
+      Err(err) => {
+        let _ = fs::remove_all(w, detail_dir)
+        channel_errors.push(
+          "minutes +detail transcript read failed for " + token + ": " + wb_core::core_error_message(err),
+        )
+        continue
+      }
+    }
+    let _ = fs::remove_all(w, detail_dir)
+
+    if transcript.length() == 0 {
+      continue
+    }
+
+    let detail_duration = match pv_extract_detail_minute_entry(detail_json, token) {
+      Some(e) => {
+        let d = pv_json_opt_u64_lenient(e, "duration_sec")
+        if d > 0L { d } else {
+          match pv_json_ptr(detail_json, ["data"]) {
+            Some(dv) => pv_json_opt_u64_lenient(dv, "duration_sec")
+            None => 0L
+          }
+        }
+      }
+      None => match pv_json_ptr(detail_json, ["data"]) {
+        Some(dv) => pv_json_opt_u64_lenient(dv, "duration_sec")
+        None => 0L
+      }
+    }
+    let duration_sec = if item.duration_sec > 0L { item.duration_sec } else { detail_duration }
+
+    let title_raw = if item.title.trim().length() > 0 {
+      item.title.trim()
+    } else if item.description.trim().length() > 0 {
+      item.description.trim()
+    } else {
+      "飞书妙记"
+    }
+    let title = pv_strip_simple_html_tags(title_raw)
+    let recorded_date = match parsed_minute_date {
+      Some(d) => d
+      None => pv_parse_minute_recorded_date(w, item.create_time, fallback_date)
+    }
+
+    out.push(VoiceInputItem::{
+      source_key: source_key,
+      item_id: token,
+      channel: "feishu_minutes",
+      is_offline: false,
+      duration_sec: duration_sec,
+      raw_transcript: transcript,
+      recorded_date: recorded_date,
+      source_ref: "minutes:" + token + " (" + title + ")",
+      audio_path: None,
+      sha256: None,
+    })
+  }
+
+  pv_update_channel_a_cursor(ctx, channel_errors, out.length())?
+  for e in channel_errors {
+    partial_errors.push(e)
+  }
+  Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Channel B: voice_inbox Scanning
+// ---------------------------------------------------------------------------
+
+fn pv_file_ext_lower(path : String) -> String {
+  let base = wb_core::path_basename(path)
+  let mut dot = base.length() - 1
+  while dot > 0 {
+    if base[dot] == 46 {
+      return wb_core::ascii_lower(base.slice(dot + 1, base.length()))
+    }
+    dot -= 1
+  }
+  ""
+}
+
+fn pv_file_stem(path : String) -> String {
+  let base = wb_core::path_basename(path)
+  let mut dot = base.length() - 1
+  while dot > 0 {
+    if base[dot] == 46 {
+      return base.slice(0, dot)
+    }
+    dot -= 1
+  }
+  base
+}
+
+fn pv_scan_voice_inbox(w : World, inbox_dir : String) -> Result[Array[String], wb_core::CoreError] {
+  if !fs_exists(w, inbox_dir) {
+    return Ok([])
+  }
+  let archive_dir = wb_core::path_join(inbox_dir, "archive")
+  let files : Array[String] = []
+  let stack : Array[String] = [inbox_dir]
+  while stack.length() > 0 {
+    let dir = stack.pop().unwrap_or("")
+    if dir.length() == 0 {
+      continue
+    }
+    let entries = match fs::read_dir(w, dir) {
+      Ok(es) => es
+      Err(e) => return Err(wb_core::Io("read_dir(" + dir + "): " + e.message))
+    }
+    for entry in entries {
+      let name = entry.name
+      if name.starts_with(".") || name.contains(".tmp") {
+        continue
+      }
+      let path = wb_core::path_join(dir, name)
+      if wb_core::cfg_path_starts_with(path, archive_dir) {
+        continue
+      }
+      match fs::stat(w, path) {
+        Ok(m) => {
+          if m.kind == fs::Dir {
+            stack.push(path)
+          } else if m.kind == fs::File {
+            let ext = pv_file_ext_lower(path)
+            if PV_AUDIO_EXTENSIONS.contains(ext) {
+              files.push(path)
+            }
+          }
+        }
+        Err(_) => ()
+      }
+    }
+  }
+  files.sort()
+  Ok(files)
+}

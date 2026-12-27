@@ -1,0 +1,649 @@
+///| Direct Feishu OpenAPI IM & Notification Card operations (F6, F7).
+///|
+///| Provides:
+///| - Direct Bot DM/card send (`POST /open-apis/im/v1/messages?receive_id_type=open_id`) with
+///|   deterministic `uuid` idempotency key and strict three-state `FeishuSendResult` (F6);
+///| - Direct delayed card update (`POST /open-apis/interactive/v1/card/update`) and in-place
+///|   card patch (`PATCH /open-apis/im/v1/messages/:id`);
+///| - Direct paginated chat list (`GET /open-apis/im/v1/chats`) for both `user` and `bot`;
+///| - Direct chat messages page (`GET /open-apis/im/v1/messages`) with single automatic refresh
+///|   on `99991677` (expired user_access_token) and `Retry-After` / 429 propagation (F7).
+
+import "json"
+import "rand"
+
+pub struct FeishuChatItem {
+  pub chat_id : String
+  pub name : String
+  pub chat_mode : String
+  pub chat_type : String
+  pub external : Bool
+}
+
+pub fn feishu_chat_item_to_json(c : FeishuChatItem) -> json::JsonValue {
+  json::JObj([
+    json::field("chat_id", json::JStr(c.chat_id)),
+    json::field("name", json::JStr(c.name)),
+    json::field("chat_mode", json::JStr(c.chat_mode)),
+    json::field("chat_type", json::JStr(c.chat_type)),
+    json::field("external", json::JBool(c.external)),
+  ])
+}
+
+/// Executes a Bot-authenticated JSON request, retrying ONCE on `99991663` (stale tenant token)
+/// ONLY for read requests (`is_write == false`); write requests never auto-retry once sent (F6).
+pub fn feishu_bot_json_request_ex(
+  w : World,
+  endpoints : FeishuEndpoints,
+  cs : FeishuCredStore,
+  app_id : String,
+  method : String,
+  path : String,
+  query : Array[(String, String)],
+  body_json : String,
+  timeout_ms : Int,
+  is_write : Bool,
+) -> Result[FeishuHttpResponse, FeishuHttpError] {
+  let tok = match feishu_get_tenant_access_token_ex(w, endpoints, cs, app_id) {
+    Ok(t) => t
+    Err(e) => return Err(FeishuHttpError::{ message: core_error_message(e), request_sent: false, timed_out: false, truncated: false })
+  }
+  let headers : Array[(String, String)] = [("Authorization", "Bearer " + tok)]
+  if body_json.length() > 0 {
+    headers.push(("Content-Type", "application/json; charset=utf-8"))
+  }
+  let res = feishu_http_exchange(w, FeishuHttpRequest::{
+    method: method,
+    base_url: endpoints.open_base,
+    path: path,
+    query: query,
+    headers: headers,
+    body: body_json.to_bytes(),
+    timeout_ms: timeout_ms,
+    max_body_bytes: FEISHU_DEFAULT_MAX_BODY_BYTES,
+    allow_loopback_test: endpoints.allow_loopback_test,
+  })?
+  // Check for stale tenant token (99991663): safe to invalidate and retry once (server rejected before action).
+  if let Ok(parsed) = json::parse(res.body_text) {
+    let code = json_opt_int64(parsed, "code", 0L)
+    if code == 99991663L || code == 99991664L {
+      feishu_invalidate_tenant_token(endpoints.open_base + "|" + app_id.trim())
+      feishu_invalidate_tenant_token(app_id.trim())
+      if !is_write || code == 99991663L {
+        let tok2 = match feishu_get_tenant_access_token_ex(w, endpoints, cs, app_id) {
+          Ok(t) => t
+          Err(e) => return Err(FeishuHttpError::{ message: core_error_message(e), request_sent: false, timed_out: false, truncated: false })
+        }
+        let h2 : Array[(String, String)] = [("Authorization", "Bearer " + tok2)]
+        if body_json.length() > 0 { h2.push(("Content-Type", "application/json; charset=utf-8")) }
+        return feishu_http_exchange(w, FeishuHttpRequest::{
+          method: method,
+          base_url: endpoints.open_base,
+          path: path,
+          query: query,
+          headers: h2,
+          body: body_json.to_bytes(),
+          timeout_ms: timeout_ms,
+          max_body_bytes: FEISHU_DEFAULT_MAX_BODY_BYTES,
+          allow_loopback_test: endpoints.allow_loopback_test,
+        })
+      }
+    }
+  }
+  Ok(res)
+}
+
+/// Executes a User-OAuth-authenticated request, refreshing once on `99991677` (expired user token).
+/// When `read_only` is true (dry_run, F5), NEVER rotates `refresh_token` or writes Keychain.
+pub fn feishu_user_json_request_opts(
+  w : World,
+  endpoints : FeishuEndpoints,
+  cs : FeishuCredStore,
+  assistant_home : String,
+  app_id : String,
+  user_open_id : String,
+  method : String,
+  path : String,
+  query : Array[(String, String)],
+  body_json : String,
+  timeout_ms : Int,
+  read_only : Bool,
+) -> Result[FeishuHttpResponse, String] {
+  let rec = match feishu_get_valid_user_access_token_opts(w, endpoints, cs, assistant_home, app_id, user_open_id, 0L, read_only) {
+    Ok(r) => r
+    Err(e) => return Err(feishu_user_token_error_message(e))
+  }
+  let headers : Array[(String, String)] = [("Authorization", "Bearer " + rec.access_token)]
+  if body_json.length() > 0 {
+    headers.push(("Content-Type", "application/json; charset=utf-8"))
+  }
+  let res = match feishu_http_exchange(w, FeishuHttpRequest::{
+    method: method,
+    base_url: endpoints.open_base,
+    path: path,
+    query: query,
+    headers: headers,
+    body: body_json.to_bytes(),
+    timeout_ms: timeout_ms,
+    max_body_bytes: FEISHU_DEFAULT_MAX_BODY_BYTES,
+    allow_loopback_test: endpoints.allow_loopback_test,
+  }) {
+    Ok(r) => r
+    Err(e) => return Err("feishu HTTPS error: " + redact(e.message).text)
+  }
+  // If user_access_token expired server-side (99991677), force version-aware refresh once and retry (F7).
+  let mut need_refresh = false
+  if let Ok(parsed) = json::parse(res.body_text) {
+    if json_opt_int64(parsed, "code", 0L) == 99991677L {
+      need_refresh = true
+    }
+  }
+  if need_refresh {
+    if read_only {
+      return Err("dry_run: Feishu returned 99991677 (token expired); skipped Keychain rotation in read-only mode")
+    }
+    let rec2 = match feishu_get_valid_user_access_token_opts(w, endpoints, cs, assistant_home, app_id, user_open_id, rec.version, false) {
+      Ok(r) => r
+      Err(e) => return Err(feishu_user_token_error_message(e))
+    }
+    let h2 : Array[(String, String)] = [("Authorization", "Bearer " + rec2.access_token)]
+    if body_json.length() > 0 { h2.push(("Content-Type", "application/json; charset=utf-8")) }
+    match feishu_http_exchange(w, FeishuHttpRequest::{
+      method: method,
+      base_url: endpoints.open_base,
+      path: path,
+      query: query,
+      headers: h2,
+      body: body_json.to_bytes(),
+      timeout_ms: timeout_ms,
+      max_body_bytes: FEISHU_DEFAULT_MAX_BODY_BYTES,
+      allow_loopback_test: endpoints.allow_loopback_test,
+    }) {
+      Ok(r2) => return Ok(r2)
+      Err(e) => return Err("feishu HTTPS retry error: " + redact(e.message).text)
+    }
+  }
+  Ok(res)
+}
+
+pub fn feishu_user_json_request_ex(
+  w : World,
+  endpoints : FeishuEndpoints,
+  cs : FeishuCredStore,
+  assistant_home : String,
+  app_id : String,
+  user_open_id : String,
+  method : String,
+  path : String,
+  query : Array[(String, String)],
+  body_json : String,
+  timeout_ms : Int,
+) -> Result[FeishuHttpResponse, String] {
+  feishu_user_json_request_opts(w, endpoints, cs, assistant_home, app_id, user_open_id, method, path, query, body_json, timeout_ms, false)
+}
+
+/// Direct Bot send with strict three-state classification (F6).
+/// Never releases dedup lock on post-send timeout, EOF, 5xx, truncation, or missing message_id!
+pub fn feishu_direct_send_message_ex(
+  w : World,
+  endpoints : FeishuEndpoints,
+  cs : FeishuCredStore,
+  app_id : String,
+  user_open_id : String,
+  dedup_key : String,
+  msg_type : String,
+  content_json : String,
+  timeout_ms : Int,
+) -> FeishuSendResult {
+  let uid = user_open_id.trim()
+  if uid.length() == 0 {
+    return FeishuConfirmedFailed("feishu.user_open_id is empty")
+  }
+  let idem_key = normalize_idempotency_key(dedup_key)
+  let body = json::stringify(json::JObj([
+    json::field("receive_id", json::JStr(uid)),
+    json::field("msg_type", json::JStr(msg_type)),
+    json::field("content", json::JStr(content_json)),
+    json::field("uuid", json::JStr(idem_key)),
+  ]))
+  let resp = match feishu_bot_json_request_ex(
+    w,
+    endpoints,
+    cs,
+    app_id,
+    "POST",
+    "/open-apis/im/v1/messages",
+    [("receive_id_type", "open_id")],
+    body,
+    timeout_ms,
+    true,
+  ) {
+    Ok(r) => r
+    Err(e) => {
+      if !e.request_sent {
+        return FeishuConfirmedFailed("feishu direct send failed before transmit: " + redact(e.message).text)
+      }
+      return FeishuUncertain("feishu direct send uncertain after transmit: " + redact(e.message).text)
+    }
+  }
+  if resp.status >= 500 || resp.status == 408 {
+    return FeishuUncertain("feishu direct send uncertain HTTP " + resp.status.to_string())
+  }
+  let parsed = match json::parse(resp.body_text) {
+    Ok(v) => v
+    Err(e) => return FeishuUncertain("feishu direct send unparsable response (HTTP " + resp.status.to_string() + "): " + e)
+  }
+  let code = json_opt_int64(parsed, "code", -1L)
+  let msg = redact(json_opt_str(parsed, "msg", "")).text
+  if resp.status >= 200 && resp.status < 300 && code == 0L {
+    match extract_lark_message_id(parsed) {
+      Some(mid) => FeishuSent(mid)
+      None => FeishuUncertain("feishu direct send returned code=0 without data.message_id")
+    }
+  } else if resp.status >= 400 && resp.status < 500 && code != 0L {
+    FeishuConfirmedFailed("feishu direct send rejected (HTTP " + resp.status.to_string() + ", code=" + code.to_string() + "): " + msg)
+  } else if code != 0L && code != -1L {
+    FeishuConfirmedFailed("feishu direct send rejected (code=" + code.to_string() + "): " + msg)
+  } else {
+    FeishuUncertain("feishu direct send ambiguous response (HTTP " + resp.status.to_string() + ")")
+  }
+}
+
+pub fn feishu_direct_update_card_via_token_ex(
+  w : World,
+  endpoints : FeishuEndpoints,
+  cs : FeishuCredStore,
+  app_id : String,
+  token : String,
+  redacted_card_json : json::JsonValue,
+  timeout_ms : Int,
+) -> Result[Unit, CoreError] {
+  let body = json::stringify(json::JObj([
+    json::field("token", json::JStr(token)),
+    json::field("card", redacted_card_json),
+  ]))
+  let resp = match feishu_bot_json_request_ex(
+    w, endpoints, cs, app_id, "POST", "/open-apis/interactive/v1/card/update", [], body, timeout_ms, true,
+  ) {
+    Ok(r) => r
+    Err(e) => return Err(Notify("feishu direct card update error: " + redact(e.message).text))
+  }
+  match feishu_parse_openapi_envelope(resp) {
+    Ok(_) => Ok(())
+    Err((_, code, msg)) => Err(Notify("feishu direct card update rejected (code=" + code.to_string() + "): " + msg))
+  }
+}
+
+pub fn feishu_direct_patch_card_ex(
+  w : World,
+  endpoints : FeishuEndpoints,
+  cs : FeishuCredStore,
+  app_id : String,
+  open_message_id : String,
+  redacted_card_json : json::JsonValue,
+  timeout_ms : Int,
+) -> Result[Unit, CoreError] {
+  let body = json::stringify(json::JObj([
+    json::field("content", json::JStr(json::stringify(redacted_card_json))),
+  ]))
+  let resp = match feishu_bot_json_request_ex(
+    w, endpoints, cs, app_id, "PATCH", "/open-apis/im/v1/messages/" + feishu_url_encode(open_message_id), [], body, timeout_ms, true,
+  ) {
+    Ok(r) => r
+    Err(e) => return Err(Notify("feishu direct card patch error: " + redact(e.message).text))
+  }
+  match feishu_parse_openapi_envelope(resp) {
+    Ok(_) => Ok(())
+    Err((_, code, msg)) => Err(Notify("feishu direct card patch rejected (code=" + code.to_string() + "): " + msg))
+  }
+}
+
+/// Paginated `GET /open-apis/im/v1/chats` for either `as_bot=true` or `as_bot=false` (user, F5, F7, F9).
+pub fn feishu_direct_list_chats_opts(
+  w : World,
+  endpoints : FeishuEndpoints,
+  cs : FeishuCredStore,
+  assistant_home : String,
+  app_id : String,
+  user_open_id : String,
+  as_bot : Bool,
+  sort_type : String,
+  read_only : Bool,
+) -> Result[Array[FeishuChatItem], String] {
+  let out : Array[FeishuChatItem] = []
+  let seen_ids : Map[String, Bool] = Map::new()
+  let seen_tokens : Array[String] = []
+  let mut page_token = ""
+  let st = if sort_type.trim().length() > 0 { sort_type.trim() } else { "ByCreateTimeAsc" }
+
+  for page_idx in 0..30 {
+    let query : Array[(String, String)] = [("sort_type", st), ("page_size", "100")]
+    if page_token.length() > 0 {
+      query.push(("page_token", page_token))
+    }
+    let resp = if as_bot {
+      match feishu_bot_json_request_ex(w, endpoints, cs, app_id, "GET", "/open-apis/im/v1/chats", query, "", 20000, false) {
+        Ok(r) => r
+        Err(e) => return Err("feishu bot list chats failed: " + redact(e.message).text)
+      }
+    } else {
+      feishu_user_json_request_opts(w, endpoints, cs, assistant_home, app_id, user_open_id, "GET", "/open-apis/im/v1/chats", query, "", 20000, read_only)?
+    }
+    let parsed = match feishu_parse_openapi_envelope(resp) {
+      Ok(v) => v
+      Err((_, code, msg)) => return Err("feishu list chats error (HTTP " + resp.status.to_string() + ", code=" + code.to_string() + "): " + msg)
+    }
+    let data = match json::obj_get(parsed, "data") {
+      Some(d) => match d {
+        json::JObj(_) => d
+        _ => return Err("feishu list chats response data is not an object")
+      }
+      None => return Err("feishu list chats response missing data object")
+    }
+    match json::obj_get(data, "items") {
+      Some(json::JArr(items)) => {
+        for item in items {
+          let cid = json_opt_str(item, "chat_id", "").trim()
+          if cid.length() > 0 && seen_ids.get(cid).is_none() {
+            seen_ids.set(cid, true)
+            out.push(FeishuChatItem::{
+              chat_id: cid,
+              name: json_opt_str(item, "name", ""),
+              chat_mode: json_opt_str(item, "chat_mode", ""),
+              chat_type: json_opt_str(item, "chat_type", ""),
+              external: json_opt_bool(item, "external", false),
+            })
+          }
+        }
+      }
+      Some(json::JNull) | None => ()
+      _ => return Err("feishu list chats invalid items field (expected array)")
+    }
+    let has_more = match json::obj_get(data, "has_more") {
+      Some(json::JBool(b)) => b
+      None => false
+      _ => return Err("feishu list chats invalid has_more field (expected boolean)")
+    }
+    if !has_more {
+      break
+    }
+    if page_idx == 29 {
+      return Err("feishu list chats truncated at 30-page cap (has_more=true)")
+    }
+    let next_tok = json_opt_str(data, "page_token", "").trim()
+    if next_tok.length() == 0 || seen_tokens.contains(next_tok) {
+      return Err("feishu list chats invalid or repeating page_token")
+    }
+    seen_tokens.push(next_tok)
+    page_token = next_tok
+  }
+  Ok(out)
+}
+
+pub fn feishu_direct_list_chats_ex(
+  w : World,
+  endpoints : FeishuEndpoints,
+  cs : FeishuCredStore,
+  assistant_home : String,
+  app_id : String,
+  user_open_id : String,
+  as_bot : Bool,
+  sort_type : String,
+) -> Result[Array[FeishuChatItem], String] {
+  feishu_direct_list_chats_opts(w, endpoints, cs, assistant_home, app_id, user_open_id, as_bot, sort_type, false)
+}
+
+/// Fetches a single page of `GET /open-apis/im/v1/messages` using User OAuth (F5, F7, F8, F14).
+/// Returns `(items_array, has_more, next_page_token)` or explicit error string (preserving HTTP 429/Retry-After/5xx).
+pub fn feishu_direct_list_messages_page_opts(
+  w : World,
+  endpoints : FeishuEndpoints,
+  cs : FeishuCredStore,
+  assistant_home : String,
+  app_id : String,
+  user_open_id : String,
+  chat_id : String,
+  start_time_secs : Option[Int64],
+  asc : Bool,
+  page_size : Int,
+  page_token : String,
+  read_only : Bool,
+) -> Result[(Array[json::JsonValue], Bool, String), String] {
+  let ps = if page_size < 1 { 50 } else if page_size > 50 { 50 } else { page_size }
+  let query : Array[(String, String)] = [
+    ("container_id_type", "chat"),
+    ("container_id", chat_id),
+    ("sort_type", if asc { "ByCreateTimeAsc" } else { "ByCreateTimeDesc" }),
+    ("page_size", ps.to_string()),
+  ]
+  match start_time_secs {
+    Some(sec) => if sec > 0L { query.push(("start_time", sec.to_string())) }
+    None => ()
+  }
+  if page_token.trim().length() > 0 {
+    query.push(("page_token", page_token.trim()))
+  }
+  let resp = feishu_user_json_request_opts(
+    w, endpoints, cs, assistant_home, app_id, user_open_id,
+    "GET", "/open-apis/im/v1/messages", query, "", 25000, read_only,
+  )?
+  let parsed = match feishu_parse_openapi_envelope(resp) {
+    Ok(v) => v
+    Err((_, code, msg)) => {
+      let ra = feishu_http_retry_after_secs(w, resp)
+      let ra_tag = if ra > 0L { " [retry_after=" + ra.to_string() + "s]" } else { "" }
+      return Err("feishu im/v1/messages failed (HTTP " + resp.status.to_string() + ", code=" + code.to_string() + ")" + ra_tag + ": " + msg)
+    }
+  }
+  let data = match json::obj_get(parsed, "data") {
+    Some(d) => match d {
+      json::JObj(_) => d
+      _ => return Err("feishu im/v1/messages response data is not an object")
+    }
+    None => return Err("feishu im/v1/messages response missing data object")
+  }
+  let items : Array[json::JsonValue] = match json::obj_get(data, "items") {
+    Some(json::JArr(xs)) => xs
+    Some(json::JNull) | None => []
+    _ => return Err("feishu im/v1/messages invalid items field")
+  }
+  let has_more = match json::obj_get(data, "has_more") {
+    Some(json::JBool(b)) => b
+    None => false
+    _ => return Err("feishu im/v1/messages invalid has_more flag")
+  }
+  let next_tok = json_opt_str(data, "page_token", "").trim()
+  Ok((items, has_more, next_tok))
+}
+
+pub fn feishu_direct_list_messages_page_ex(
+  w : World,
+  endpoints : FeishuEndpoints,
+  cs : FeishuCredStore,
+  assistant_home : String,
+  app_id : String,
+  user_open_id : String,
+  chat_id : String,
+  start_time_secs : Option[Int64],
+  asc : Bool,
+  page_size : Int,
+  page_token : String,
+) -> Result[(Array[json::JsonValue], Bool, String), String] {
+  feishu_direct_list_messages_page_opts(w, endpoints, cs, assistant_home, app_id, user_open_id, chat_id, start_time_secs, asc, page_size, page_token, false)
+}
+
+/// Sends a deduped P2 (expiring <3d) or P1 (expired/uncertain) Feishu Bot DM alert when direct_api
+/// user OAuth needs renewal (F4, F5). Never sends in effective dry_run; never recurses on Bot failure.
+pub fn feishu_maybe_send_oauth_renewal_alert(
+  w : World,
+  store : Store,
+  cfg : Config,
+  assistant_home : String,
+  status : String,
+  detail : String,
+  effective_dry_run : Bool,
+) -> Unit {
+  if effective_dry_run || cfg.global.dry_run || cfg.global.paused || !feishu_is_direct_api(cfg.channels.feishu) {
+    return
+  }
+  let uid = cfg.channels.feishu.user_open_id.trim()
+  let app_id = cfg.channels.feishu.bot_app_id.trim()
+  if uid.length() == 0 || app_id.length() == 0 {
+    return
+  }
+  let now = notify_time_now(w)
+  let (y, m, d, _, _, _) = notify_time_civil(now)
+  let day_key = y.to_string() + "-" + m.to_string() + "-" + d.to_string()
+  let (priority, dedup_key, title, body) = if status == "expiring_soon" {
+    (
+      "P2",
+      "feishu-oauth-expiring-" + app_id + "-" + day_key,
+      "飞书直连授权即将过期（剩余不足 3 天）",
+      "请尽快在终端执行 `assistant-core feishu-auth`（或在控制台点击续期）完成重新授权，避免采集与审批中断。" +
+      (if detail.length() > 0 { "\n详情：" + redact(detail).text } else { "" }),
+    )
+  } else if status == "expired" || status == "uncertain_refresh" {
+    (
+      "P1",
+      "feishu-oauth-expired-" + app_id + "-" + day_key,
+      "飞书直连个人授权已失效，需要续期",
+      "飞书直连模式（direct_api）的个人 OAuth 令牌已过期或刷新中断，请执行 `assistant-core feishu-auth` 重新授权。" +
+      (if detail.length() > 0 { "\n原因：" + redact(detail).text } else { "" }),
+    )
+  } else {
+    return
+  }
+  let settings = notify_settings_from_config_for_home(cfg, assistant_home)
+  let disp = notify_dispatcher_new()
+  let _ = dispatch_at(
+    w,
+    disp,
+    store,
+    settings,
+    assistant_home,
+    NotifyRequest::{
+      dedup_key: dedup_key,
+      channel: "feishu",
+      priority: priority,
+      title: title,
+      body_summary: body,
+      is_hard_p0: false,
+      dry_run: false,
+    },
+    now,
+  )
+}
+
+fn feishu_bytes_contains(haystack : Bytes, needle : Bytes) -> Bool {
+  let nlen = needle.length()
+  let hlen = haystack.length()
+  if nlen == 0 { return true }
+  if nlen > hlen { return false }
+  let limit = hlen - nlen + 1
+  for i in 0..limit {
+    let mut matched = true
+    for j in 0..nlen {
+      if haystack[i + j] != needle[j] {
+        matched = false
+        break
+      }
+    }
+    if matched { return true }
+  }
+  false
+}
+
+fn feishu_generate_multipart_boundary(w : World, content : Bytes) -> Result[String, CoreError] {
+  let hex = "0123456789abcdef"
+  for attempt in 0..8 {
+    let sb = StringBuilder::with_capacity(64)
+    sb.write_string("----wbFeishuUpload_")
+    match rand::random_bytes(w, 16) {
+      Ok(rb) => {
+        for i in 0..rb.length() {
+          let v = rb[i].to_int()
+          let hi = (v >> 4) & 15
+          let lo = v & 15
+          sb.write_string(hex.slice(hi, hi + 1))
+          sb.write_string(hex.slice(lo, lo + 1))
+        }
+      }
+      Err(_) => {
+        sb.write_string(clock_now_ms(w).to_string())
+        sb.write_string("_")
+        sb.write_string(attempt.to_string())
+      }
+    }
+    let cand = sb.to_string()
+    if !feishu_bytes_contains(content, cand.to_bytes()) {
+      return Ok(cand)
+    }
+  }
+  Err(Io("failed to generate collision-free multipart boundary"))
+}
+
+/// Uploads an approval attachment via multipart/form-data to `https://www.feishu.cn/approval/openapi/v2/file/upload`
+/// using Bot `tenant_access_token` (F10). Sanitizes filename header value, enforces 30 MiB cap, and uses a
+/// random collision-free multipart boundary (F16).
+pub fn feishu_direct_upload_approval_file_ex(
+  w : World,
+  endpoints : FeishuEndpoints,
+  cs : FeishuCredStore,
+  app_id : String,
+  filename : String,
+  content : Bytes,
+) -> Result[String, CoreError] {
+  if content.length() == 0 || content.length() > 31457280 {
+    return Err(InvalidInput("approval attachment empty or exceeds 30 MiB cap"))
+  }
+  let safe_name = filename.trim().replace("\"", "_").replace("\r", "").replace("\n", "")
+  if safe_name.length() == 0 {
+    return Err(InvalidInput("approval attachment filename is empty"))
+  }
+  let tok = feishu_get_tenant_access_token_ex(w, endpoints, cs, app_id)?
+  let boundary = feishu_generate_multipart_boundary(w, content)?
+  let pre = StringBuilder::with_capacity(512)
+  pre.write_string("--" + boundary + "\r\n")
+  pre.write_string("Content-Disposition: form-data; name=\"name\"\r\n\r\n")
+  pre.write_string(safe_name + "\r\n")
+  pre.write_string("--" + boundary + "\r\n")
+  pre.write_string("Content-Disposition: form-data; name=\"type\"\r\n\r\n")
+  pre.write_string("attachment\r\n")
+  pre.write_string("--" + boundary + "\r\n")
+  pre.write_string("Content-Disposition: form-data; name=\"content\"; filename=\"" + safe_name + "\"\r\n")
+  pre.write_string("Content-Type: application/octet-stream\r\n\r\n")
+  let pre_b = pre.to_bytes()
+  let post_b = ("\r\n--" + boundary + "--\r\n").to_bytes()
+  let body = Bytes::new(pre_b.length() + content.length() + post_b.length())
+  pre_b.blit_to(body, 0, 0, pre_b.length())
+  content.blit_to(body, 0, pre_b.length(), content.length())
+  post_b.blit_to(body, 0, pre_b.length() + content.length(), post_b.length())
+
+  let resp = match feishu_http_exchange(w, FeishuHttpRequest::{
+    method: "POST",
+    base_url: endpoints.www_base,
+    path: "/approval/openapi/v2/file/upload",
+    query: [],
+    headers: [
+      ("Authorization", "Bearer " + tok),
+      ("Content-Type", "multipart/form-data; boundary=" + boundary),
+    ],
+    body: body,
+    timeout_ms: 60000,
+    max_body_bytes: 1048576,
+    allow_loopback_test: endpoints.allow_loopback_test,
+  }) {
+    Ok(r) => r
+    Err(e) => return Err(Io("feishu direct approval file upload failed: " + redact(e.message).text))
+  }
+  let parsed = match feishu_parse_openapi_envelope(resp) {
+    Ok(v) => v
+    Err((_, code, msg)) => return Err(Proc("feishu direct approval file upload rejected (code=" + code.to_string() + "): " + msg))
+  }
+  let data = json::obj_get(parsed, "data").unwrap_or(json::JNull)
+  let fcode = json_opt_str(data, "code", json_opt_str(data, "file_code", "")).trim()
+  if fcode.length() == 0 {
+    return Err(Proc("feishu direct approval file upload missing data.code"))
+  }
+  Ok(fcode)
+}

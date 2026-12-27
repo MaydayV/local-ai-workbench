@@ -1,0 +1,177 @@
+import "wb_core"
+import "json"
+
+fn mdm_title(s : String) -> Option[String] {
+  let i = s.index_of("title=\"")
+  if i < 0 { return None }
+  let rest = s.slice(i+7,s.length())
+  let end = rest.index_of("\"")
+  if end < 0 { None } else { Some(rest.slice(0,end).trim()) }
+}
+
+fn mdm_topic(body : String, recovery : Bool) -> String {
+  let line = body.split("\n")[0].trim()
+  let title = mdm_title(line).unwrap_or(line)
+  if title.contains(if recovery { "哨兵恢复" } else { "哨兵告警" }) { return "__sentinel__" }
+  if recovery && !col_any(wb_core::ascii_lower(title),["已恢复","恢复通知","恢复正常","resolved","recovered"]) { return "" }
+  for end in ["】","]"] {
+    let i = title.index_of(end)
+    if i >= 0 { return title.slice(i+end.length(),title.length()).trim() }
+  }
+  title
+}
+
+pub fn parse_mdm_alert_line(body : String) -> Option[String] {
+  let line = body.split("\n")[0].trim()
+  if line.is_empty() { return None }
+  if mdm_title(line) is Some(title) {
+    let lower = wb_core::ascii_lower(title)
+    if col_any(lower,["状态报告","已恢复","哨兵恢复","恢复正常","恢复通知","daily status","resolved","recovered"]) { return None }
+    if col_any(lower,["告警","异常","故障","不可用","离线","p0","p1","offline","error","alert","critical","down"]) {
+      return Some("MDM_ALERT: "+line)
+    }
+    return None
+  }
+  if col_any(wb_core::ascii_lower(line),["每日状态报告","已恢复","哨兵恢复","系统正常","恢复正常","resolved","recovered"]) { return None }
+  if col_any(wb_core::ascii_lower(body),["offline","error","离线","告警","异常","故障"]) {
+    return Some(if line.starts_with("MDM_ALERT:") { line } else { "MDM_ALERT: "+line })
+  }
+  None
+}
+
+struct MdmRow {
+  id : Int64
+  ts : String
+  body : String
+}
+
+fn mdm_recent(ctx : TaskContext, chat : String, run : DevRun) -> Result[Array[MdmRow],wb_core::CoreError] {
+  let since = col_at(ctx.now_epoch_secs-7200L,col_offset(ctx.now_rfc3339))
+  let db = wb_core::sqlite_open_ro(ctx.store.db_path)?
+  let result = col_stmt(db,"SELECT id,occurred_at,body FROM events WHERE channel='feishu' AND chat_id=? AND occurred_at>=? AND is_self=0 ORDER BY occurred_at DESC,id DESC LIMIT 50",
+    [chat,since],fn(st : wb_core::SqliteStmt) -> Result[Array[MdmRow],wb_core::CoreError] {
+      let rows : Array[MdmRow] = []
+      while wb_core::stmt_step(st)? {
+        rows.push(MdmRow::{id:wb_core::stmt_col_int64(st,0),ts:wb_core::stmt_col_text(st,1),body:wb_core::stmt_col_text(st,2)})
+      }
+      Ok(rows)
+  })
+  let _ = wb_core::sqlite_close(db)
+  let rows = result?
+  let recovered : Map[String,Int64] = Map::new()
+  for row in rows {
+    let topic = mdm_topic(row.body,true)
+    if !topic.is_empty() {
+      if wb_core::parse_rfc3339_epoch_secs(row.ts) is Some(n) {
+        if n > recovered.get(topic).unwrap_or(-62135596801L) { recovered.set(topic,n) }
+      }
+    }
+  }
+  let pending : Array[MdmRow] = []
+  for row in rows {
+    if parse_mdm_alert_line(row.body) is Some(body) {
+      run.events.push(col_event("mdm",chat,"mdm-parsed-"+row.id.to_string(),"mdm_parser",row.ts,ctx.now_rfc3339,body,"mdm:"+chat,false))
+      let topic = mdm_topic(row.body,false)
+      if recovered.get(topic) is Some(ts) {
+        if wb_core::parse_rfc3339_epoch_secs(row.ts) is Some(n) { if ts >= n { continue } }
+      }
+      pending.push(MdmRow::{..row,body})
+    }
+  }
+  Ok(pending)
+}
+
+fn mdm_dispatch(w : World, ctx : TaskContext, pending : Array[MdmRow]) -> Result[Unit,wb_core::CoreError] {
+  let key = "mdm_notified_source_ids"
+  let raw = wb_core::get_kv(ctx.store,key)?.unwrap_or("[]")
+  let ids : Array[Int64] = []
+  for x in col_arr(col_json(raw)) { if x is json::JInt(n) { if !ids.contains(n) { ids.push(n) } } }
+  let fresh : Array[MdmRow] = []
+  for i in 0..pending.length() {
+    let row = pending[pending.length()-1-i]
+    if ids.contains(row.id) { continue }
+    let old = wb_core::list_notifications_filtered(ctx.store,Some("mdm-p0-"+row.id.to_string()),1)?
+    if !old.is_empty() && ["sent","queued","uncertain_timeout"].contains(old[0].status) { continue }
+    fresh.push(row)
+  }
+  if fresh.is_empty() { return Ok(()) }
+  let mut dedup = "mdm-p0-"+fresh[0].id.to_string()
+  let mut title = "MDM P0 告警"
+  let mut body = fresh[0].body
+  if fresh.length() > 1 {
+    let lines : Array[String] = []
+    let mut low = fresh[0].id
+    let mut high = low
+    for r in fresh {
+      if r.id < low { low = r.id }
+      if r.id > high { high = r.id }
+      if lines.length() < 5 && !lines.contains(r.body) { lines.push(r.body) }
+    }
+    let n = fresh.length().to_string()
+    dedup = "mdm-p0-batch-"+low.to_string()+"-"+high.to_string()+"-"+n
+    title = "MDM 告警汇总（"+n+" 条未恢复）"
+    body = lines.join("\n")
+    if fresh.length() > lines.length() { body += "\n（共 "+n+" 条未恢复告警）" }
+  }
+  let req = wb_core::NotifyRequest::{dedup_key:dedup,channel:"mdm",priority:"P0",title,body_summary:body,is_hard_p0:true,dry_run:false}
+  let now = wb_core::notify_time_new(ctx.now_epoch_secs,col_offset(ctx.now_rfc3339))
+  if wb_core::dispatch_at(w,ctx.notifier,ctx.store,wb_core::notify_settings_from_config(ctx.config),ctx.assistant_home,req,now) is Ok(_) {
+    if fresh.length() > 1 {
+      for r in fresh { ids.push(r.id) }
+      ids.sort()
+      let trimmed : Array[Int64] = []
+      for i in 0..ids.length() { if ids.length()-i <= 200 { trimmed.push(ids[i]) } }
+      let _ = wb_core::set_kv(ctx.store,key,json::array_to_string(trimmed))
+    }
+  }
+  Ok(())
+}
+
+fn dev_cache(ctx : TaskContext, run : DevRun) -> Unit {
+  // Only make ETags and fingerprints visible after the events/cursor transaction.
+  for key in run.cache.keys() {
+    if run.cache.get(key) is Some(value) { let _ = wb_core::set_kv(ctx.store,key,value) }
+  }
+}
+
+pub fn run_collect_dev(w : World, ctx : TaskContext) -> Result[TaskOutcome,wb_core::CoreError] {
+  let cfg = ctx.config.channels.dev
+  let mdm = ctx.config.channels.feishu.mdm_chat_id.trim()
+  let github = !cfg.github_orgs.is_empty() || !cfg.github_users.is_empty() || !cfg.github_repos.is_empty() || cfg.include_participating
+  if !github && cfg.local_git_roots.is_empty() && mdm.is_empty() {
+    return Ok(task_outcome_skipped(CollectDev,"dev channels not configured"))
+  }
+  let saved = wb_core::get_cursor(ctx.store,"collect_dev")?
+  let prev = saved.unwrap_or(col_empty_cursor("collect_dev",""))
+  let run = dev_run()
+  if github { gh_collect(w,ctx,prev,run)? }
+  if !cfg.local_git_roots.is_empty() { git_scan(w,ctx,run,saved.is_some(),"/usr/bin/git") }
+  let pending = if mdm.is_empty() { [] } else { mdm_recent(ctx,mdm,run)? }
+  let partial = !run.errors.is_empty()
+  let err = wb_core::redact(run.errors.join("; ")).text
+  if run.attempted && !run.success && cfg.local_git_roots.is_empty() && mdm.is_empty() && partial {
+    let _ = wb_core::insert_events_with_cursor(ctx.store,[],Some(wb_core::CursorRow::{..prev,
+      writeback_status:"fail",last_err:err,consecutive_fails:prev.consecutive_fails+1L}))
+    return Err(wb_core::Proc(err))
+  }
+  let now = ctx.now_rfc3339
+  let cursor = wb_core::CursorRow::{..prev,latest_event_at:if run.events.is_empty() { prev.latest_event_at } else { now },
+    source_updated_at:if run.events.is_empty() { prev.source_updated_at } else { now },
+    last_ok_fetched_at:if partial { prev.last_ok_fetched_at } else { now },last_ok_cursor:if partial { prev.last_ok_cursor } else { now },
+    writeback_status:if partial { "partial" } else { "ok" },last_err:err,consecutive_fails:if partial { prev.consecutive_fails+1L } else { 0L }}
+  if run.events.is_empty() && !partial {
+    if prev.consecutive_fails > 0L || prev.writeback_status != "ok" {
+      let _ = wb_core::insert_events_with_cursor(ctx.store,[],Some(cursor))?
+    }
+    dev_cache(ctx,run)
+    return Ok(task_outcome_ok(CollectDev,"dev idle (0 new events)"))
+  }
+  let dry = col_dry(ctx,"collect_dev")
+  let batch = wb_core::insert_events_with_cursor(ctx.store,run.events,Some(cursor))?
+  dev_cache(ctx,run)
+  if !dry && !pending.is_empty() { mdm_dispatch(w,ctx,pending)? }
+  Ok(TaskOutcome::{..task_outcome_ok(CollectDev,batch.inserted.to_string()+" dev events inserted"),
+    status:if partial { "partial" } else if dry { "dry_run" } else { "ok" },error_summary:err,
+    fetched_count:run.events.length(),inserted_count:batch.inserted,skipped_count:batch.skipped,redacted_count:batch.redacted_count,
+    coverage_range:format_coverage_range("已巡检研发与 Git",col_counts(batch),Map::new(),[])})
+}

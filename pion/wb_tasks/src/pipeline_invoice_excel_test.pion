@@ -1,0 +1,82 @@
+import "wb_core"
+import "fs"
+
+fn inv_mock_excel(w : World, ctx : TaskContext) -> Unit {
+  let home = ctx.assistant_home
+  col_must(inv_mkdir(w,home+"/scripts"))
+  col_write(w,home+"/scripts/excel_append.py",
+    #|import sys, fcntl, json, os, stat, zipfile
+    #|from pathlib import Path
+    #|home=Path(__file__).parent.parent
+    #|cfg=dict(zip(sys.argv[1::2],sys.argv[2::2]))
+    #|path=Path(cfg['--input'])
+    #|assert stat.S_IMODE(path.stat().st_mode)==0o600
+    #|mode=(home/'mode').read_text()
+    #|payload=json.loads(path.read_text())
+    #|assert payload['records' if cfg['--mode']=='append' else 'updates']
+    #|with open(home/'locks/invoice_card.lock','a') as card,open(home/'locks/excel.lock','a') as excel:
+    #|    fcntl.flock(card,fcntl.LOCK_NB|fcntl.LOCK_EX)
+    #|    try: fcntl.flock(excel,fcntl.LOCK_NB|fcntl.LOCK_EX)
+    #|    except BlockingIOError: pass
+    #|    else: raise AssertionError('excel.lock missing')
+    #|(home/'last').write_text(str(path))
+    #|if mode!='fail':
+    #|    rows=[['发票号码','报销状态','飞书审批单号']]
+    #|    if mode!='missing':
+    #|        rows.append(['inv1','archived_excel',''] if cfg['--mode']=='append' else ['inv1','approved','instance'])
+    #|    if mode=='heal': rows.append(['inv2','approved','instance'])
+    #|    data=''
+    #|    for i,row in enumerate(rows,1):
+    #|        cells=''.join(f'<c r="{col}{i}" t="inlineStr"><is><t>{val}</t></is></c>' for col,val in zip('ABC',row))
+    #|        data+=f'<row r="{i}">{cells}</row>'
+    #|    with zipfile.ZipFile(cfg['--xlsx'],'w') as z:
+    #|        z.writestr('xl/workbook.xml','<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet r:id="r1" name="发票清单"/></sheets></workbook>')
+    #|        z.writestr('xl/_rels/workbook.xml.rels','<Relationships><Relationship Id="r1" Target="worksheets/sheet1.xml"/></Relationships>')
+    #|        z.writestr('xl/worksheets/sheet1.xml',f'<worksheet><sheetData>{data}</sheetData></worksheet>')
+    #|print(json.dumps(dict(ok=mode!='fail',written_rows=int(mode=='partial'),deferred_locked=False)))
+  )
+}
+
+test "invoice Excel lock order, zero writes, failed response and partial backfill compensation" (w : World) {
+  let ctx = inv_test_ctx(w)
+  let home = ctx.assistant_home
+  let store = ctx.store
+  ctx.config.global.paused = true
+  inv_mock_excel(w,ctx)
+  inv_test_card_job(w,ctx,1L)
+  let mode = home+"/mode"
+  col_write(w,mode,"missing")
+  assert(apply_card_classification(w,ctx,store,inv_test_callback()).is_err())
+  assert(!fs_exists(w,col_read(w,home+"/last")))
+  let deferred = col_must(inv_card_job(store,1L))
+  assert(deferred.status == "classified_pending" && deferred.excel_writeback_status == "deferred_locked")
+  assert(deferred.error_msg.contains("subset"))
+  col_write(w,mode,"fail")
+  assert(col_must(retry_pending_excel_writebacks(w,ctx,store)) == 0)
+  assert(col_must(inv_card_job(store,1L)).error_msg.contains("ok=false"))
+  let lock = ctx.config.channels.invoice.root_dir+"/~$demo.xlsx"
+  col_write(w,lock,"")
+  col_write(w,mode,"zero")
+  assert(col_must(retry_pending_excel_writebacks(w,ctx,store)) == 0)
+  assert(fs::remove_file(w,lock).is_ok())
+  assert(col_must(retry_pending_excel_writebacks(w,ctx,store)) == 1)
+  let synced = col_must(inv_card_job(store,1L))
+  assert(synced.status == "archived_excel" && synced.excel_writeback_status == "written")
+  inv_test_card_job(w,ctx,2L)
+  col_must(inv_update(store,"UPDATE invoice_jobs SET status='approved',approval_instance_code='instance',excel_writeback_status='deferred_locked'",[]))
+  col_write(w,mode,"partial")
+  assert(!col_must(backfill_jobs_excel_or_queue_compensation(w,ctx,store,[1L,2L],"approved","instance")))
+  assert(col_must(inv_card_job(store,1L)).excel_writeback_status == "backfilled")
+  assert(col_must(inv_card_job(store,2L)).excel_writeback_status == "deferred_locked")
+  let query = "SELECT k FROM runtime_kv WHERE k GLOB 'inv_backfill_alert_pending:*'"
+  assert(col_must(inv_select(store,query,[],1)).length() == 1)
+  col_write(w,mode,"heal")
+  assert(col_must(retry_pending_excel_writebacks(w,ctx,store)) == 1)
+  assert(col_must(inv_card_job(store,2L)).excel_writeback_status == "backfilled")
+  assert(col_must(inv_select(store,query,[],1)).is_empty())
+  assert(!fs_exists(w,col_read(w,home+"/last")))
+  let timeout = wb_core::ProcOutput::{timed_out:true,output_truncated:false,exit_code:0,
+    stdout:"{\"ok\":true,\"written_rows\":1,\"deferred_locked\":false}".to_bytes(),stderr:Bytes::new(0)}
+  assert(inv_excel_response(timeout).is_err())
+  col_clean(w,ctx)
+}

@@ -1,0 +1,344 @@
+import "json"
+import "wb_core"
+
+struct FsRun {
+  events : Array[wb_core::NewEvent]
+  inbox : Map[String,Bool]
+  drafts : FsDrafts
+  fetched : String
+  mut latest : String
+  mut threads : Int
+}
+
+pub struct LarkCalEvent {
+  pub event_id : String
+  pub summary : String
+  pub start_time : String
+  pub end_time : String
+}
+
+fn col_before(a : String, b : String) -> Bool {
+  wb_core::max_rfc3339(a,b) != a
+}
+
+pub fn detect_calendar_conflicts(events : Array[LarkCalEvent]) -> Array[String] {
+  let sorted : Array[LarkCalEvent] = []
+  for ev in events {
+    let a = normalize_feishu_timestamp(ev.start_time,"")
+    let b = normalize_feishu_timestamp(ev.end_time,"")
+    if a.is_empty() || b.is_empty() || !col_before(a,b) { continue }
+    let mut i = sorted.length()
+    sorted.push(ev)
+    while i > 0 && col_before(a,sorted[i-1].start_time) {
+      sorted[i] = sorted[i-1]
+      i -= 1
+    }
+    sorted[i] = LarkCalEvent::{..ev,start_time:a,end_time:b}
+  }
+  let conflicts : Array[String] = []
+  for i in 0..sorted.length() {
+    let a = sorted[i]
+    for j in (i+1)..sorted.length() {
+      let b = sorted[j]
+      if !col_before(b.start_time,a.end_time) { break }
+      conflicts.push("Calendar conflict: '"+a.summary+"' overlaps '"+b.summary+"' ("+b.start_time.slice(11,16)+" - "+a.end_time.slice(11,16)+")")
+    }
+  }
+  conflicts
+}
+
+/// Direct OpenAPI Calendar (`calendars/primary` -> `events/instance_view`) and Task (`task/v2/tasks`, F9 / A-F14 / R2-F14).
+/// Returns `(rows, partial_warning, next_task_resume_token)`.
+fn fs_agenda_direct_rows(
+  w : World,
+  ctx : TaskContext,
+  calendar : Bool,
+  initial_task_token : String,
+) -> Result[(Array[json::JsonValue], String, String), String] {
+  let cfg = ctx.config.channels.feishu
+  let endpoints = wb_core::feishu_endpoints_default()
+  let cs = wb_core::feishu_cred_store_keychain()
+  let read_only = col_dry(ctx, "collect_feishu")
+  if calendar {
+    // Step 1: Resolve primary calendar_id (fallback "primary")
+    let mut cal_id = "primary"
+    if wb_core::feishu_user_json_request_opts(
+      w, endpoints, cs, ctx.assistant_home, cfg.bot_app_id, cfg.user_open_id,
+      "POST", "/open-apis/calendar/v4/calendars/primary", [], "{}", 15000, read_only,
+    ) is Ok(presp) {
+      if wb_core::feishu_parse_openapi_envelope(presp) is Ok(pp) {
+        let cals = col_arr(col_get(col_get(pp, "data"), "calendars"))
+        if !cals.is_empty() {
+          let cid = col_str(col_get(cals[0], "calendar"), "calendar_id").trim()
+          if !cid.is_empty() { cal_id = cid }
+        }
+      }
+    }
+    // Step 2: Query expanded recurring + all-day instances over [now-1h, now+7d]
+    let start_s = (if ctx.now_epoch_secs > 3600L { ctx.now_epoch_secs - 3600L } else { 1L }).to_string()
+    let end_s = (ctx.now_epoch_secs + 7L * 86400L).to_string()
+    let resp = wb_core::feishu_user_json_request_opts(
+      w, endpoints, cs, ctx.assistant_home, cfg.bot_app_id, cfg.user_open_id,
+      "GET", "/open-apis/calendar/v4/calendars/" + wb_core::feishu_url_encode(cal_id) + "/events/instance_view",
+      [("start_time", start_s), ("end_time", end_s)], "", 20000, read_only,
+    )?
+    let parsed = match wb_core::feishu_parse_openapi_envelope(resp) {
+      Ok(v) => v
+      Err((_, code, msg)) => return Err("feishu calendar instance_view failed (code=" + code.to_string() + "): " + msg)
+    }
+    let data = col_get(parsed, "data")
+    match json::obj_get(data, "items") {
+      Some(json::JArr(xs)) => Ok((xs, "", ""))
+      Some(json::JNull) | None => Ok(([], "", ""))
+      _ => Err("feishu calendar instance_view invalid items field")
+    }
+  } else {
+    let out : Array[json::JsonValue] = []
+    let seen_tokens : Array[String] = []
+    let mut page_token = initial_task_token.trim()
+    if !page_token.is_empty() { seen_tokens.push(page_token) }
+    let mut truncated_warn = ""
+    let mut next_resume = ""
+    let max_pages = 20
+    for page_idx in 0..max_pages {
+      let query : Array[(String, String)] = [("completed", "false"), ("page_size", "50")]
+      if !page_token.is_empty() { query.push(("page_token", page_token)) }
+      let resp = wb_core::feishu_user_json_request_opts(
+        w, endpoints, cs, ctx.assistant_home, cfg.bot_app_id, cfg.user_open_id,
+        "GET", "/open-apis/task/v2/tasks", query, "", 20000, read_only,
+      )?
+      let parsed = match wb_core::feishu_parse_openapi_envelope(resp) {
+        Ok(v) => v
+        Err((_, code, msg)) => return Err("feishu task/v2/tasks failed (code=" + code.to_string() + "): " + msg)
+      }
+      let data = col_get(parsed, "data")
+      match json::obj_get(data, "items") {
+        Some(json::JArr(xs)) => { for x in xs { out.push(x) } }
+        Some(json::JNull) | None => ()
+        _ => return Err("feishu task/v2/tasks invalid items field")
+      }
+      let has_more = match json::obj_get(data, "has_more") {
+        Some(json::JBool(b)) => b
+        None => false
+        _ => return Err("feishu task/v2/tasks invalid has_more flag")
+      }
+      if !has_more {
+        next_resume = ""
+        break
+      }
+      let next_tok = col_str(data, "page_token").trim()
+      // A-F14: Reject missing or cycling pagination tokens explicitly instead of silently stopping.
+      if next_tok.is_empty() || seen_tokens.contains(next_tok) {
+        return Err("feishu task/v2/tasks invalid or duplicate page_token while has_more=true")
+      }
+      if page_idx + 1 >= max_pages {
+        // R2-F14: Persist next_tok so the following tick continues from page 21 instead of restarting at page 1.
+        next_resume = next_tok
+        truncated_warn = "task pagination cap reached (" + max_pages.to_string() + " pages); resuming from saved cursor next tick"
+        break
+      }
+      seen_tokens.push(next_tok)
+      page_token = next_tok
+    }
+    Ok((out, truncated_warn, next_resume))
+  }
+}
+
+/// Returns true if a calendar instance blocks the user's time for conflict detection (A-F15).
+/// Excludes `free_busy_status == "free"`, cancelled events, and declined self-RSVP instances,
+/// while preserving busy all-day and recurring instances.
+pub fn fs_calendar_blocks_time(row : json::JsonValue) -> Bool {
+  let fb = wb_core::ascii_lower(col_str(row, "free_busy_status").trim())
+  if fb == "free" { return false }
+  let st = wb_core::ascii_lower(col_str(row, "status").trim())
+  if st == "cancelled" || st == "canceled" { return false }
+  let rsvp = wb_core::ascii_lower(col_first([
+    col_str(row, "rsvp_status").trim(),
+    col_str(row, "self_rsvp_status").trim(),
+  ]))
+  if rsvp == "decline" || rsvp == "declined" { return false }
+  true
+}
+
+fn fs_agenda(w : World, ctx : TaskContext, run : FsRun, calendar : Bool, initial_task_token : String) -> Result[(String, String),String] {
+  let (rows, partial_warn, next_task_token) = if wb_core::feishu_is_direct_api(ctx.config.channels.feishu) {
+    fs_agenda_direct_rows(w, ctx, calendar, initial_task_token)?
+  } else {
+    let args = if calendar { ["calendar","+agenda","--as","user","--json"] } else { ["task","+get-my-tasks","--as","user","--json"] }
+    let p = fs_lark(w,ctx.config.channels.integrations.lark_cli_bin,args)?
+    (fs_rows(p,if calendar { "calendar" } else { "task" })?, "", "")
+  }
+  let now = ctx.now_rfc3339
+  let agenda : Array[LarkCalEvent] = []
+  for row in rows {
+    let summary = col_scalar(col_alias(row,["summary","title"]))
+    let mut ts = now
+    if calendar {
+      let id = col_scalar(col_alias(row,["event_id","id"]))
+      let a = fs_raw_time(col_alias(row,["start_time","start"]))
+      let b = fs_raw_time(col_alias(row,["end_time","end"]))
+      ts = normalize_feishu_timestamp(a,now)
+      let end = normalize_feishu_timestamp(b,ts)
+      if fs_calendar_blocks_time(row) {
+        agenda.push(LarkCalEvent::{event_id:id,summary,start_time:fs_normal(a,"",col_offset(now)),end_time:fs_normal(b,"",col_offset(now))})
+      }
+      let range = if !b.is_empty() && end != ts { ts+" ~ "+end } else { ts }
+      let body = "[CALENDAR_AGENDA] "+col_first([summary,"(untitled event)"])+" ("+range+")"
+      run.events.push(col_event("feishu_calendar","calendar_agenda","cal-event-"+id,"calendar",ts,run.fetched,body,"feishu:calendar:"+id,false))
+    } else {
+      let completed = col_scalar(col_get(row,"completed_at")).trim()
+      if col_bool(row,"completed") || col_bool(row,"is_completed") || (!completed.is_empty() && completed != "0") { continue }
+      let id = col_scalar(col_alias(row,["guid","id","task_id"]))
+      let due = fs_raw_time(col_get(row,"due"))
+      let title = col_first([summary,"(untitled task)"])
+      let mut body = "[NO_DUE] "+title
+      if !due.is_empty() {
+        ts = normalize_feishu_timestamp(due,now)
+        let tag = if col_before(ts,now) { "[TASK_OVERDUE]" } else { "[TASK_OPEN]" }
+        body = tag+" "+title+" (due: "+ts+")"
+      }
+      run.events.push(col_event("feishu_task","my_tasks","task-"+id,"feishu_task",ts,run.fetched,body,"feishu:task:"+id,false))
+    }
+    run.latest = wb_core::max_rfc3339(run.latest,if col_before(now,ts) { now } else { ts })
+  }
+  if calendar {
+    let conflicts = detect_calendar_conflicts(agenda)
+    let day = wb_core::notify_take_chars(now,10).replace("-","")
+    for i in 0..conflicts.length() {
+      run.events.push(col_event("feishu_calendar","calendar_conflicts","conflict-"+day+"-"+i.to_string(),"calendar",now,
+        run.fetched,"[CALENDAR_CONFLICT] "+conflicts[i],"feishu:calendar",false))
+    }
+  }
+  Ok((partial_warn, next_task_token))
+}
+
+fn fs_meta(names : Map[String,String], d : FsDrafts, cursors : Map[String,String], offset : Int, task_resume_token : String) -> String {
+  let drafts : Array[json::JsonField] = []
+  for k in json::sorted_keys(d.entries) { drafts.push(json::field(k,d.entries.get(k).unwrap_or(json::JNull))) }
+  let fields = [json::field("seen_chat_names",col_json(json::map_to_string(names))),json::field("outbound_drafts",json::JObj(drafts))]
+  if !d.order.is_empty() { fields.push(json::field("outbound_draft_order",col_json(json::array_to_string(d.order)))) }
+  fields.push(json::field("chat_cursors",col_json(json::map_to_string(cursors))))
+  fields.push(json::field("cold_chat_offset",json::JInt(offset.to_int64())))
+  if !task_resume_token.trim().is_empty() {
+    fields.push(json::field("task_resume_token", json::JStr(task_resume_token.trim())))
+  }
+  json::stringify(json::JObj(fields))
+}
+
+pub fn run_collect_feishu(w : World, ctx : TaskContext) -> Result[TaskOutcome,wb_core::CoreError] {
+  let cfg = ctx.config.channels.feishu
+  let total = cfg.monitored_chat_ids.length()
+  if total == 0 && cfg.user_open_id.is_empty() { return Ok(task_outcome_skipped(CollectFeishu,"feishu channels not configured")) }
+  let saved = wb_core::get_cursor(ctx.store,"collect_feishu")?
+  let prev = saved.unwrap_or(col_empty_cursor("collect_feishu",""))
+  let meta = col_json(prev.meta_json)
+  let names = col_map(col_get(meta,"seen_chat_names"))
+  let cursors = col_map(col_get(meta,"chat_cursors"))
+  let mut offset = wb_core::json_opt_int(meta,"cold_chat_offset",0)
+  if offset < 0 { offset = 0 }
+  let mut task_resume_token = col_str(meta, "task_resume_token").trim()
+  let fetched = wb_core::now_rfc3339_local(w)
+  let run = FsRun::{events:[],inbox:Map::new(),drafts:fs_drafts(meta),fetched,latest:prev.latest_event_at,threads:0}
+  let fallback = if ["from_now","backfill_pending"].contains(prev.writeback_status) &&
+  wb_core::parse_rfc3339_epoch_secs(prev.last_ok_cursor.trim()).is_some() { prev.last_ok_cursor.trim() } else { "" }
+  let dirty = fs_dirty(col_kv(ctx.store,FS_DIRTY))
+  let wave = fs_select(w,ctx,cursors,fallback,dirty,offset)
+  let gens = dirty.unwrap_or(Map::new())
+  let cleared : Map[String,Int64] = Map::new()
+  let errors : Array[String] = []
+  let scanned : Array[String] = []
+  let mut success = wave.list_ok
+  let mut cold_ok = false
+  for r in fs_chats(w,ctx,wave,fallback,cursors,fetched) {
+    if !r.name.is_empty() { names.set(r.id,r.name) }
+    let lower = wb_core::ascii_lower(r.error)
+    let dissolved = !lower.contains("merge_forward_prefetch_failed") && col_any(lower,["already been dissolved","chat is disbanded"])
+    if r.error.is_empty() || dissolved {
+      if gens.get(r.id) is Some(g) { cleared.set(r.id,g) }
+      if dissolved { continue }
+      scanned.push(r.id)
+      if wave.cold.contains(r.id) { cold_ok = true }
+      success = true
+      if wb_core::parse_rfc3339_epoch_secs(r.latest).is_some() { cursors.set(r.id,r.latest) }
+      for ev in r.events { run.latest = wb_core::max_rfc3339(run.latest,ev.occurred_at) }
+    } else {
+      if !fallback.is_empty() && cursors.get(r.id).is_none() { cursors.set(r.id,fallback) }
+      errors.push("chat "+r.id+": "+r.error)
+    }
+    // A failed page must never advance this chat's cursor. Already read rows are idempotent.
+    for ev in r.events { run.events.push(ev) }
+  }
+  if wave.batched {
+    if !fallback.is_empty() { for id in cfg.monitored_chat_ids { if cursors.get(id).is_none() { cursors.set(id,fallback) } } }
+    if cold_ok || (wave.cold.is_empty() && !scanned.is_empty()) { offset = wave.offset }
+  }
+  let full = !wave.incremental && !wave.batched && errors.is_empty()
+  match fs_mail(w,ctx,run,false) {
+    Ok(warn) => {
+      success = true
+      if !warn.is_empty() { errors.push("mail: " + warn) }
+    }
+    Err(e) => errors.push("mail: "+e)
+  }
+  // SENT is optional persona evidence, never a substitute for a working primary source;
+  // R2-F14: Report direct-mode SENT errors/warnings into partial errors (while keeping lark_cli optionality).
+  match fs_mail(w,ctx,run,true) {
+    Ok(sent_warn) => if !sent_warn.is_empty() { errors.push("mail_sent: " + sent_warn) }
+    Err(e) => if wb_core::feishu_is_direct_api(cfg) { errors.push("mail_sent: " + e) }
+  }
+  match fs_agenda(w,ctx,run,true,"") {
+    Ok((warn, _)) => {
+      success = true
+      if !warn.is_empty() { errors.push("calendar: " + warn) }
+    }
+    Err(e) => errors.push("calendar: "+e)
+  }
+  match fs_agenda(w,ctx,run,false,task_resume_token) {
+    Ok((warn, next_tok)) => {
+      success = true
+      task_resume_token = next_tok
+      if !warn.is_empty() { errors.push("task: " + warn) }
+    }
+    Err(e) => errors.push("task: "+e)
+  }
+  let partial = !errors.is_empty()
+  let err = wb_core::redact(errors.join("; ")).text
+  if !success && partial {
+    let _ = wb_core::insert_events_with_cursor(ctx.store,[],Some(wb_core::CursorRow::{..prev,
+      writeback_status:"fail",last_err:err,consecutive_fails:prev.consecutive_fails+1L}))
+    return Err(wb_core::Proc(err))
+  }
+  let encoded = fs_meta(names,run.drafts,cursors,offset,task_resume_token)
+  let cursor = wb_core::CursorRow::{..prev,latest_event_at:run.latest,source_updated_at:run.latest,
+    last_ok_fetched_at:if partial { prev.last_ok_fetched_at } else { fetched },
+    last_ok_cursor:if partial { prev.last_ok_cursor } else { fetched },
+    writeback_status:if partial { "partial" } else { "ok" },last_err:err,
+    consecutive_fails:if partial { prev.consecutive_fails+1L } else { 0L },meta_json:encoded}
+  let skipped = wave.skipped.to_string()
+  if !partial && run.events.is_empty() {
+    let changed = if saved.is_none() { names.length() > 0 || offset != 0 }
+    else { prev.meta_json != encoded || prev.consecutive_fails > 0L || prev.writeback_status != "ok" }
+    if changed {
+      let _ = wb_core::insert_events_with_cursor(ctx.store,[],Some(wb_core::CursorRow::{..cursor,source_updated_at:prev.source_updated_at}))?
+    }
+    let _ = fs_clear(ctx.store,cleared,full,ctx.now_rfc3339)
+    return Ok(task_outcome_ok(CollectFeishu,if wave.incremental { "feishu idle (0 new events, skipped "+skipped+" cold chats)" } else { "feishu idle (0 new events)" }))
+  }
+  let batch = wb_core::insert_events_with_cursor(ctx.store,run.events,Some(cursor))?
+  let _ = fs_clear(ctx.store,cleared,full,ctx.now_rfc3339)
+  let ratio = scanned.length().to_string()+"/"+total.to_string()
+  let tail = if wave.batched { " (scanned "+ratio+" chats"+if wave.skipped > 0 { ", skipped "+skipped+" cold)" } else { ")" } }
+  else if wave.incremental { " (dirty scan "+ratio+", skipped "+skipped+" cold)" } else { "" }
+  let labels = load_entity_chat_name_map(w,ctx.assistant_home)
+  for id in names.keys() {
+    let name = names.get(id).unwrap_or("").trim()
+    if !name.is_empty() && labels.get(id).is_none() { labels.set(id,name) }
+  }
+  let shown : Array[String] = []
+  for id in scanned { shown.push(labels.get(id).unwrap_or(id)) }
+  let label = "已巡检 "+ratio+" 群"+if partial { "（部分失败）" } else { "" }
+  Ok(TaskOutcome::{..task_outcome_ok(CollectFeishu,batch.inserted.to_string()+" feishu events inserted"+tail),
+    status:if partial { "partial" } else if col_dry(ctx,"collect_feishu") { "dry_run" } else { "ok" },
+    fetched_count:run.events.length(),inserted_count:batch.inserted,skipped_count:batch.skipped,redacted_count:batch.redacted_count,
+    error_summary:err,coverage_range:format_coverage_range(label,col_counts(batch),labels,shown)})
+}

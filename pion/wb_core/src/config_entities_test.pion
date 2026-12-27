@@ -1,0 +1,221 @@
+///| Tests for entities.json parsing, validation and locked (entities.lock) saves/merges.
+
+import "fs"
+import "json"
+
+fn te_write_entities(w : World, home : String, text : String) -> Unit {
+  t_write(w, path_join(home, "entities.json"), text)
+}
+
+fn te_parse(text : String) -> EntitiesConfig {
+  match entities_config_from_json(t_json(text)) {
+    Ok(e) => e
+    Err(m) => panic(m)
+  }
+}
+
+test "entities_parse_preserves_unknown_keys_and_is_lenient" {
+  let e = te_parse(t_q("{'company':'Acme','products':[{'model':'A','aliases':['a1','a2'],'x_prod':1}],'contacts':[{'name':'N','x_c':true}],'excluded_work_scopes':[{'scope':'s','owner':'o','note':'n'}],'chat_names':{'c1':'One'},'x_top':[1]}"))
+  assert(e.company == "Acme", "company")
+  assert(e.products.length() == 1 && e.products[0].model == "A" && e.products[0].aliases.length() == 2, "products")
+  assert(e.products[0].extra_fields.length() == 1 && e.products[0].extra_fields[0].key == "x_prod", "product extras")
+  assert(e.contacts.length() == 1, "contacts")
+  assert(e.excluded_work_scopes.length() == 1 && e.excluded_work_scopes[0].work_scope == "s" && e.excluded_work_scopes[0].owner == "o", "scopes")
+  assert(e.extra_fields.length() == 2, "chat_names + x_top preserved as extras")
+  let out = entities_config_to_json(e)
+  assert(t_has(out, ["chat_names", "c1"]) && t_has(out, ["x_top"]), "extras re-emitted")
+  match t_get(out, ["products"]) {
+    Some(json::JArr(items)) => assert(t_has(items[0], ["x_prod"]), "product extras re-emitted")
+    _ => panic("products")
+  }
+  // lenient decode: wrong-typed known keys fall back to defaults
+  let lenient = te_parse(t_q("{'company':5,'products':'nope','contacts':[1,2],'excluded_work_scopes':{}}"))
+  assert(lenient.company == "" && lenient.products.length() == 0 && lenient.contacts.length() == 0 && lenient.excluded_work_scopes.length() == 0, "lenient defaults")
+  // root must be an object
+  match entities_config_from_json(json::JArr([])) {
+    Ok(_) => panic("array root must be rejected")
+    Err(_) => ()
+  }
+  // an extra key named like a known one cannot duplicate known keys on output
+  let dup = te_parse(t_q("{'company':'x'}"))
+  dup.extra_fields.push(json::field("company", json::JStr("sneaky")))
+  let text = cfg_json_pretty(entities_config_to_json(dup))
+  assert(text.index_of("\"company\"") == text.index_of("\"company\": \"x\""), "only one company key")
+}
+
+test "entities_validate_rejects_bad_shapes" {
+  let ok = te_parse(t_q("{'company':'Acme','products':[{'model':'A','aliases':['a']}],'contacts':[{'name':'N'}]}"))
+  assert(entities_config_validate(ok).is_ok(), "valid")
+  let blank_model = te_parse(t_q("{'products':[{'model':'  '}]}"))
+  assert(entities_config_validate(blank_model).is_err(), "blank model")
+  let ctrl_model = te_parse(t_q("{'products':[{'model':'a\\u0007b'}]}"))
+  assert(entities_config_validate(ctrl_model).is_err(), "control in model")
+  let blank_alias = te_parse(t_q("{'products':[{'model':'A','aliases':['']}]}"))
+  assert(entities_config_validate(blank_alias).is_err(), "blank alias")
+  let ctrl_company = te_parse(t_q("{'company':'a\\nb'}"))
+  assert(entities_config_validate(ctrl_company).is_err(), "control in company")
+  let bad_scope = te_parse(t_q("{'excluded_work_scopes':[{'scope':'','owner':'o'}]}"))
+  assert(entities_config_validate(bad_scope).is_err(), "blank scope")
+  let bad_contact = entities_config_default()
+  bad_contact.contacts = [json::JStr("not an object")]
+  assert(entities_config_validate(bad_contact).is_err(), "non-object contact")
+}
+
+test "entities_save_and_load_roundtrip_with_locking" (w : World) {
+  let home = t_tmp_dir(w, "ent1")
+  let none = entities_load_config(w, home)
+  match none {
+    Ok(e) => assert(e.company == "" && e.products.length() == 0, "missing file => empty entities")
+    Err(err) => panic(core_error_message(err))
+  }
+  assert(entities_load_json(w, home).is_none(), "collector read of a missing file is None")
+  let e = te_parse(t_q("{'company':'Acme','products':[{'model':'A','aliases':['a1']}],'contacts':[{'name':'N'}],'x_top':{'k':1}}"))
+  match entities_save_config(w, home, e) {
+    Ok(_) => ()
+    Err(err) => panic(core_error_message(err))
+  }
+  let back = match entities_load_config(w, home) {
+    Ok(b) => b
+    Err(err) => panic(core_error_message(err))
+  }
+  assert(back.company == "Acme" && back.products[0].model == "A" && back.products[0].aliases[0] == "a1", "round trip")
+  assert(back.extra_fields.length() == 1 && back.extra_fields[0].key == "x_top", "unknown key round trips")
+  assert(entities_load_json(w, home).is_some(), "collector read succeeds")
+  match file_mode_bits(path_join(home, "entities.json")) {
+    Ok(m) => assert(m == 384, "entities.json 0600, got " + m.to_string())
+    Err(err) => panic(core_error_message(err))
+  }
+  assert(t_ls(w, path_join(home, "locks")).contains("entities.lock"), "entities.lock used")
+  assert(!t_ls(w, path_join(home, "locks")).contains("monitor_config.lock"), "no monitor_config lock for entities")
+  // validation failure writes nothing
+  let bad = entities_config_default()
+  bad.products = [ProductEntity::{ model: "", aliases: [], extra_fields: [] }]
+  let before = t_read(w, path_join(home, "entities.json"))
+  assert(t_kind(entities_save_config(w, home, bad)) == "ConfigInvalid", "invalid entities rejected")
+  assert(t_read(w, path_join(home, "entities.json")) == before, "untouched after rejection")
+  // corrupt on-disk file blocks the overwrite (TOCTOU guard inside the lock)
+  te_write_entities(w, home, "{ broken")
+  assert(t_kind(entities_save_config(w, home, e)) == "Io", "corrupt existing entities.json blocks overwrite")
+  assert(t_read(w, path_join(home, "entities.json")) == "{ broken", "corrupt file preserved for repair")
+  match entities_load_config(w, home) {
+    Ok(_) => panic("corrupt entities must not load")
+    Err(_) => ()
+  }
+  assert(entities_load_json(w, home).is_none(), "collector read of corrupt file is None")
+  // non-object root blocks overwrite too
+  te_write_entities(w, home, "[1,2]")
+  assert(t_kind(entities_save_config(w, home, e)) == "Io", "array root blocks overwrite")
+  t_rm(w, home)
+}
+
+test "entities_symlink_and_size_hardening" (w : World) {
+  let home = t_tmp_dir(w, "ent2")
+  let target = path_join(home, "real.json")
+  t_write(w, target, "{\"company\":\"x\"}")
+  let _ = fs::symlink_file(w, target, path_join(home, "entities.json"))
+  assert(entities_load_json(w, home).is_none(), "collector read refuses symlinked entities.json")
+  let e = entities_config_default()
+  e.company = "new"
+  assert(t_kind(entities_save_config(w, home, e)) == "Io", "save refuses symlinked entities.json")
+  let names : Map[String, String] = Map::new()
+  names.set("c1", "One")
+  assert(t_kind(entities_merge_chat_names(w, home, names)) == "Io", "merge refuses symlinked entities.json")
+  assert(t_read(w, target) == "{\"company\":\"x\"}", "symlink target untouched")
+  // oversize file is ignored by the collector read
+  let home2 = t_tmp_dir(w, "ent3")
+  let sb = StringBuilder()
+  sb.write_string("{\"company\":\"")
+  let chunk = StringBuilder()
+  for _ in 0..100 {
+    chunk.write_string("0123456789")
+  }
+  let kilo = chunk.to_string()
+  for _ in 0..2100 {
+    sb.write_string(kilo)
+  }
+  sb.write_string("\"}")
+  te_write_entities(w, home2, sb.to_string())
+  assert(entities_load_json(w, home2).is_none(), "collector read ignores > 2 MiB entities.json")
+  t_rm(w, home)
+  t_rm(w, home2)
+}
+
+test "entities_sanitize_chat_name_cases" {
+  assert(entities_sanitize_chat_name("  hello   world  ", 120) == "hello world", "collapse + trim")
+  assert(entities_sanitize_chat_name("a\tb\nc\r\nd", 120) == "a b c d", "tab/newline become single spaces")
+  assert(entities_sanitize_chat_name("ev\u{202e}il\u{200b}name\u{7}", 120) == "evilname", "bidi/zero-width/control stripped")
+  assert(entities_sanitize_chat_name("a\u{feff}b", 120) == "ab", "BOM stripped")
+  assert(entities_sanitize_chat_name("项目\u{3000}群", 120) == "项目 群", "ideographic space collapsed")
+  assert(entities_sanitize_chat_name("", 120) == "", "empty")
+  assert(entities_sanitize_chat_name("\u{200b}\u{7}", 120) == "", "only invisible => empty")
+  assert(entities_sanitize_chat_name("abcdefghij", 5) == "abcde", "cap")
+  assert(entities_sanitize_chat_name("abcd efgh", 5) == "abcd", "cap then trim")
+  assert(entities_sanitize_chat_name("字字字字字字", 4) == "字字字字", "cap counts code points")
+}
+
+test "entities_merge_chat_metadata_preserves_other_keys" (w : World) {
+  let home = t_tmp_dir(w, "ent4")
+  // empty updates are a no-op that never creates the file
+  let none : Map[String, String] = Map::new()
+  match entities_merge_chat_names(w, home, none) {
+    Ok(m) => assert(m.length() == 0, "empty")
+    Err(e) => panic(core_error_message(e))
+  }
+  assert(!fs_exists(w, path_join(home, "entities.json")), "no file for empty merge")
+  // creates a minimal file when missing
+  let n1 : Map[String, String] = Map::new()
+  n1.set(" c1 ", "  First\u{200b} Chat ")
+  n1.set("c2", "Second")
+  n1.set("", "ignored")
+  n1.set("c3", "  \u{7} ")
+  let r1 = match entities_merge_chat_names(w, home, n1) {
+    Ok(m) => m
+    Err(e) => panic(core_error_message(e))
+  }
+  assert(r1.length() == 2 && r1.get("c1") == Some("First Chat") && r1.get("c2") == Some("Second"), "sanitized + filtered names")
+  let v1 = t_json(t_read(w, path_join(home, "entities.json")))
+  assert(t_has(v1, ["chat_names", "c1"]) && !t_has(v1, ["chat_names", "c3"]), "written")
+  // preserves unknown keys / contacts, skips write when unchanged
+  te_write_entities(w, home, t_q("{'company':'Acme','contacts':[{'name':'N'}],'x_top':1,'chat_names':{'old':'Old'}}"))
+  let mut cat_in : Map[String, json::JsonValue] = Map::new()
+  let r2 = match entities_merge_chat_names(w, home, n1) {
+    Ok(m) => m
+    Err(e) => panic(core_error_message(e))
+  }
+  assert(r2.length() == 3 && r2.get("old") == Some("Old"), "existing names kept")
+  let v2 = t_json(t_read(w, path_join(home, "entities.json")))
+  assert(t_has(v2, ["x_top"]) && t_has(v2, ["contacts"]) && t_has(v2, ["company"]), "unknown/other keys preserved")
+  let before = t_read(w, path_join(home, "entities.json"))
+  let _ = entities_merge_chat_names(w, home, n1)
+  assert(t_read(w, path_join(home, "entities.json")) == before, "unchanged merge does not rewrite the file")
+  // chat_catalog merge: strings/bools/other values, entries created on demand
+  cat_in = Map::new()
+  cat_in.set("c1", t_json(t_q("{'kind':'group','muted':true,'members':3,'x':[1]}")))
+  let (names3, cat3) = match entities_merge_chat_metadata(w, home, none, cat_in) {
+    Ok(r) => r
+    Err(e) => panic(core_error_message(e))
+  }
+  assert(names3.length() == 3, "names returned")
+  assert(t_has(cat3, ["c1", "kind"]) && t_has(cat3, ["c1", "members"]), "catalog returned")
+  let v3 = t_json(t_read(w, path_join(home, "entities.json")))
+  match t_get(v3, ["chat_catalog", "c1", "muted"]) {
+    Some(json::JBool(b)) => assert(b, "bool stored")
+    _ => panic("muted")
+  }
+  let before3 = t_read(w, path_join(home, "entities.json"))
+  let cat_same : Map[String, json::JsonValue] = Map::new()
+  cat_same.set("c1", t_json(t_q("{'kind':'group','muted':true}")))
+  let _ = entities_merge_chat_metadata(w, home, none, cat_same)
+  assert(t_read(w, path_join(home, "entities.json")) == before3, "identical string/bool catalog update is a no-op")
+  // non-object chat_names blocks the merge
+  te_write_entities(w, home, t_q("{'chat_names':[1]}"))
+  assert(t_kind(entities_merge_chat_names(w, home, n1)) == "Io", "non-object chat_names blocks")
+  assert(t_read(w, path_join(home, "entities.json")) == t_q("{'chat_names':[1]}"), "file untouched")
+  te_write_entities(w, home, t_q("{'chat_names':{},'chat_catalog':'x'}"))
+  assert(t_kind(entities_merge_chat_metadata(w, home, none, cat_in)) == "Io", "non-object chat_catalog blocks")
+  // corrupt JSON blocks the merge
+  te_write_entities(w, home, "{ nope")
+  assert(t_kind(entities_merge_chat_names(w, home, n1)) == "Io", "corrupt blocks")
+  assert(t_read(w, path_join(home, "entities.json")) == "{ nope", "corrupt untouched")
+  t_rm(w, home)
+}

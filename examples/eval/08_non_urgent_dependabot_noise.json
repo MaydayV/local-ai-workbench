@@ -1,0 +1,8 @@
+{
+  "id": "eval_08_non_urgent_dependabot_noise",
+  "category": "non_urgent",
+  "channel": "github",
+  "sender": "dependabot",
+  "text": "Bump serde from 1.0.200 to 1.0.210 in /Cargo.lock",
+  "expected_priority": "P3"
+}

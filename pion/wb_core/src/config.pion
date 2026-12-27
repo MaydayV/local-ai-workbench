@@ -1,0 +1,613 @@
+///| monitor_config.json: validation, locked load/save/rollback, rolling snapshots and probe targets.
+///| Port of core/src/config.rs `impl Config` + ConfigStore.swift locking/merge semantics.
+///| Lock order is ALWAYS locks/monitor_config.lock BEFORE locks/config_snapshots.lock.
+
+import "crypto"
+import "fs"
+import "ioerr"
+import "json"
+import "url"
+
+let CFG_MAX_SNAPSHOTS : Int = 10
+
+fn cfg_audience_buckets() -> Array[String] {
+  ["internal_team", "management", "supplier", "overseas_client", "domestic_client_sales"]
+}
+
+/// Rust `f32` round-trip: values compared against f32 bounds behave like the original.
+fn cfg_f32(x : Double) -> Double {
+  x.to_float().to_double()
+}
+
+fn cfg_in_f32_range(x : Double, lo : Double, hi : Double) -> Bool {
+  let xf = cfg_f32(x)
+  xf.is_finite() && cfg_f32(lo) <= xf && xf <= cfg_f32(hi)
+}
+
+fn cfg_bad(msg : String) -> Result[Unit, CoreError] {
+  Err(ConfigInvalid(msg))
+}
+
+fn cfg_range_msg(name : String, range : String, got : Int) -> String {
+  name + " must be in " + range + ", got " + got.to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Config::validate
+// ---------------------------------------------------------------------------
+
+pub fn Config::validate(self : Config, w : World) -> Result[Unit, CoreError] {
+  if self.schema_version != 1 {
+    return cfg_bad("unsupported schema_version: " + self.schema_version.to_string() + " (expected 1)")
+  }
+  if !self.global.redact_outbound {
+    return cfg_bad("global.redact_outbound must be true (fail-closed)")
+  }
+  let _ = parse_notify_window(self.global.notify_window)?
+  if self.global.flood_threshold_msgs == 0 {
+    return cfg_bad("global.flood_threshold_msgs must be > 0")
+  }
+  if self.global.flood_threshold_hours == 0 {
+    return cfg_bad("global.flood_threshold_hours must be > 0")
+  }
+  if self.global.max_concurrent_tasks < 1 || self.global.max_concurrent_tasks > 4 {
+    return cfg_bad(cfg_range_msg("global.max_concurrent_tasks", "1..=4", self.global.max_concurrent_tasks))
+  }
+
+  match validate_endpoint_url(self.llm.base_url, self.llm.allow_insecure_local_test) {
+    Ok(_) => ()
+    Err(e) => return cfg_bad(core_error_message(e))
+  }
+  if cfg_trim(self.llm.default_model).length() == 0 {
+    return cfg_bad("llm.default_model must not be empty")
+  }
+  if self.llm.timeout_sec == 0 {
+    return cfg_bad("llm.timeout_sec must be > 0")
+  }
+  if self.llm.monthly_call_cap > 0 && self.llm.daily_call_cap > self.llm.monthly_call_cap {
+    return cfg_bad("llm.daily_call_cap (" + self.llm.daily_call_cap.to_string() + ") must be <= llm.monthly_call_cap (" + self.llm.monthly_call_cap.to_string() + ")")
+  }
+  if self.llm.max_response_bytes != 0 && (self.llm.max_response_bytes < 1024 || self.llm.max_response_bytes > 67108864) {
+    return cfg_bad("llm.max_response_bytes must be 0 or in 1024..=67108864, got " + self.llm.max_response_bytes.to_string())
+  }
+  if self.llm.max_output_tokens != 0 && (self.llm.max_output_tokens < 256 || self.llm.max_output_tokens > 131072) {
+    return cfg_bad("llm.max_output_tokens must be 0 or in 256..=131072, got " + self.llm.max_output_tokens.to_string())
+  }
+  if self.llm.triage_prompt_max_bytes < 2048 || self.llm.triage_prompt_max_bytes > 4000000 {
+    return cfg_bad(cfg_range_msg("llm.triage_prompt_max_bytes", "2048..=4000000", self.llm.triage_prompt_max_bytes))
+  }
+  if self.llm.triage_hist_limit_per_chat < 1 || self.llm.triage_hist_limit_per_chat > 500 {
+    return cfg_bad(cfg_range_msg("llm.triage_hist_limit_per_chat", "1..=500", self.llm.triage_hist_limit_per_chat))
+  }
+  if self.llm.triage_new_events_per_group < 1 || self.llm.triage_new_events_per_group > 500 {
+    return cfg_bad(cfg_range_msg("llm.triage_new_events_per_group", "1..=500", self.llm.triage_new_events_per_group))
+  }
+
+  for task_id in json::sorted_keys(self.tasks) {
+    match self.tasks.get(task_id) {
+      Some(t) => {
+        if t.interval_sec == 0 {
+          return cfg_bad("tasks." + task_id + ".interval_sec must be > 0")
+        }
+        if t.timeout_sec == 0 {
+          return cfg_bad("tasks." + task_id + ".timeout_sec must be > 0")
+        }
+      }
+      None => ()
+    }
+  }
+
+  let mcp_raw = cfg_trim(self.channels.wechat.mcp_url)
+  if mcp_raw.length() > 0 {
+    let mcp_url = match url::Url::parse(mcp_raw) {
+      Ok(u) => u
+      Err(e) => return cfg_bad("invalid channels.wechat.mcp_url '" + mcp_raw + "': " + e.to_string())
+    }
+    let scheme = mcp_url.scheme()
+    if scheme != "http" && scheme != "https" {
+      return cfg_bad("channels.wechat.mcp_url scheme '" + scheme + "' rejected (only http/https allowed)")
+    }
+    let mcp_host = match mcp_url.host_str() {
+      Some(h) => h
+      None => return cfg_bad("channels.wechat.mcp_url missing host")
+    }
+    if !is_loopback_host(mcp_host) {
+      return cfg_bad("channels.wechat.mcp_url host '" + mcp_host + "' must be loopback (127.0.0.1/::1/localhost)")
+    }
+  }
+
+  if cfg_trim(self.channels.invoice.ledger_filename).length() > 0 {
+    let _ = validate_ledger_filename(self.channels.invoice.ledger_filename)?
+  }
+  validate_card_select_options("channels.invoice.expense_type_options", self.channels.invoice.expense_type_options)?
+  validate_card_select_options("channels.invoice.expense_content_options", self.channels.invoice.expense_content_options)?
+  validate_card_select_options("channels.invoice.payment_method_options", self.channels.invoice.payment_method_options)?
+  validate_card_select_options("channels.invoice.offset_folder_options", self.channels.invoice.offset_folder_options)?
+  if self.channels.dev.local_git_max_depth < 1 || self.channels.dev.local_git_max_depth > 8 {
+    return cfg_bad(cfg_range_msg("channels.dev.local_git_max_depth", "1..=8", self.channels.dev.local_git_max_depth))
+  }
+  if self.channels.dev.github_repos.length() > 50 {
+    return cfg_bad("channels.dev.github_repos must contain at most 50 entries, got " + self.channels.dev.github_repos.length().to_string())
+  }
+  for repo in self.channels.dev.github_repos {
+    if !is_valid_github_repo_slug(repo) {
+      return cfg_bad("channels.dev.github_repos entry must be a valid 'owner/repo' ASCII slug without whitespace or traversal: '" + repo + "'")
+    }
+  }
+  let inv_root_raw = cfg_trim(self.channels.invoice.root_dir)
+  if inv_root_raw.length() > 0 {
+    let uses_assistant_home = inv_root_raw.contains("$ASSISTANT_HOME") || inv_root_raw.contains("${ASSISTANT_HOME}")
+    if uses_assistant_home {
+      if cfg_contains_dotdot_segment(inv_root_raw) {
+        return cfg_bad("invoice.root_dir must not contain '..' traversal: '" + inv_root_raw + "'")
+      }
+      let expanded = resolve_path_template(w, inv_root_raw, "/__assistant_home__")
+      let _ = validate_invoice_root_dir(w, expanded)?
+    } else {
+      let expanded = resolve_path_template(w, inv_root_raw, "")
+      let _ = validate_invoice_root_dir(w, expanded)?
+    }
+  }
+
+  if self.persona.evidence_threshold < 1 || self.persona.evidence_threshold > 20 {
+    return cfg_bad(cfg_range_msg("persona.evidence_threshold", "1..=20", self.persona.evidence_threshold))
+  }
+  let buckets = cfg_audience_buckets()
+  for chat_key in json::sorted_keys(self.persona.audience_overrides) {
+    if cfg_trim(chat_key).length() == 0 {
+      return cfg_bad("persona.audience_overrides keys must not be empty")
+    }
+    let bucket = match self.persona.audience_overrides.get(chat_key) {
+      Some(b) => b
+      None => ""
+    }
+    if !buckets.contains(bucket) {
+      return cfg_bad("persona.audience_overrides['" + chat_key + "'] has invalid bucket '" + bucket + "'")
+    }
+  }
+
+  let voice = self.channels.voice
+  if voice.engine != "sense_voice" && voice.engine != "whisper_cpp" {
+    return cfg_bad("channels.voice.engine must be 'sense_voice' or 'whisper_cpp', got '" + voice.engine + "'")
+  }
+  let lang = voice.language
+  if lang != "auto" && lang != "zh" && lang != "en" && lang != "yue" && lang != "ja" && lang != "ko" {
+    return cfg_bad("channels.voice.language must be one of auto|zh|en|yue|ja|ko, got '" + lang + "'")
+  }
+  if !cfg_in_f32_range(voice.voiceprint_match_threshold, 0.3, 0.95) {
+    return cfg_bad("channels.voice.voiceprint_match_threshold must be in 0.3..=0.95, got " + voice.voiceprint_match_threshold.to_string())
+  }
+  if !cfg_in_f32_range(voice.hotword_replace_threshold, 0.6, 0.99) {
+    return cfg_bad("channels.voice.hotword_replace_threshold must be in 0.6..=0.99, got " + voice.hotword_replace_threshold.to_string())
+  }
+  if !cfg_in_f32_range(voice.hotword_hint_threshold, 0.4, 0.95) {
+    return cfg_bad("channels.voice.hotword_hint_threshold must be in 0.4..=0.95, got " + voice.hotword_hint_threshold.to_string())
+  }
+  if cfg_f32(voice.hotword_hint_threshold) > cfg_f32(voice.hotword_replace_threshold) {
+    return cfg_bad("channels.voice.hotword_hint_threshold (" + voice.hotword_hint_threshold.to_string() + ") must be <= hotword_replace_threshold (" + voice.hotword_replace_threshold.to_string() + ")")
+  }
+  if voice.segment_threshold_sec < 60 || voice.segment_threshold_sec > 14400 {
+    return cfg_bad(cfg_range_msg("channels.voice.segment_threshold_sec", "60..=14400", voice.segment_threshold_sec))
+  }
+  if voice.short_threshold_sec < 5 || voice.short_threshold_sec > 3600 {
+    return cfg_bad(cfg_range_msg("channels.voice.short_threshold_sec", "5..=3600", voice.short_threshold_sec))
+  }
+  if voice.short_threshold_chars == 0 {
+    return cfg_bad("channels.voice.short_threshold_chars must be >= 1")
+  }
+  let feishu_mode = cfg_trim(self.channels.feishu.transport_mode)
+  if feishu_mode != FEISHU_MODE_LARK_CLI && feishu_mode != FEISHU_MODE_DIRECT_API {
+    return cfg_bad("channels.feishu.transport_mode must be 'lark_cli' or 'direct_api', got '" + feishu_mode + "'")
+  }
+  if feishu_mode == FEISHU_MODE_DIRECT_API && cfg_trim(self.channels.feishu.bot_app_id).length() == 0 {
+    return cfg_bad("channels.feishu.bot_app_id must be non-empty when transport_mode is 'direct_api'")
+  }
+  validate_integration_path(
+    self.channels.integrations.lark_cli_bin,
+    "channels.integrations.lark_cli_bin",
+    feishu_mode != FEISHU_MODE_DIRECT_API,
+  )?
+  validate_integration_path(self.channels.integrations.sherpa_onnx_bin_dir, "channels.integrations.sherpa_onnx_bin_dir", false)?
+  Ok(())
+}
+
+pub fn Config::parse_notify_window(self : Config) -> Result[(Int, Int), CoreError] {
+  parse_notify_window(self.global.notify_window)
+}
+
+/// Explicit `global.ipc_socket_path` (template-expanded) or `<assistant_home>/run/ipc.sock`.
+pub fn Config::ipc_socket_path(self : Config, w : World, assistant_home : String) -> String {
+  match self.global.ipc_socket_path {
+    Some(raw) => {
+      if cfg_trim(raw).length() > 0 {
+        return resolve_path_template(w, raw, assistant_home)
+      }
+    }
+    None => ()
+  }
+  path_join(assistant_home, "run/ipc.sock")
+}
+
+pub fn Config::resolve_ipc_socket_path(self : Config, w : World, assistant_home : String) -> String {
+  self.ipc_socket_path(w, assistant_home)
+}
+
+pub fn Config::model_for_task(self : Config, task_id : String) -> String {
+  match self.llm.task_models.get(task_id) {
+    Some(m) => {
+      if cfg_trim(m).length() > 0 {
+        return m
+      }
+    }
+    None => ()
+  }
+  self.llm.default_model
+}
+
+// ---------------------------------------------------------------------------
+// Network probe targets (core/src/net.rs `network_probe_targets`)
+// ---------------------------------------------------------------------------
+
+/// Deduplicated external TCP probe targets: the LLM gateway (skipped when localhost/private/loopback)
+/// followed by the fixed fallbacks open.feishu.cn:443 and api.github.com:443.
+pub fn network_probe_targets_for_llm_url(llm_base_url : String) -> Array[(String, Int)] {
+  let targets : Array[(String, Int)] = []
+  match url::Url::parse(cfg_trim(llm_base_url)) {
+    Ok(u) => {
+      let scheme = u.scheme()
+      if scheme == "http" || scheme == "https" {
+        match (u.host_str(), u.port_or_known_default()) {
+          (Some(host), Some(port)) => {
+            if !is_local_or_private_host(host) {
+              targets.push((ascii_lower(strip_brackets(host)), port))
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+    Err(_) => ()
+  }
+  let fallbacks : Array[(String, Int)] = [("open.feishu.cn", 443), ("api.github.com", 443)]
+  for fb in fallbacks {
+    let (host, port) = fb
+    let mut dup = false
+    for t in targets {
+      let (eh, ep) = t
+      if ascii_lower(eh) == ascii_lower(host) && ep == port {
+        dup = true
+      }
+    }
+    if !dup {
+      targets.push((host, port))
+    }
+  }
+  targets
+}
+
+pub fn network_probe_targets(config : Config) -> Array[(String, Int)] {
+  network_probe_targets_for_llm_url(config.llm.base_url)
+}
+
+// ---------------------------------------------------------------------------
+// File helpers
+// ---------------------------------------------------------------------------
+
+fn cfg_sha256_hex(raw : Bytes) -> String {
+  crypto::sha256_hex(raw)
+}
+
+fn cfg_read_bytes(w : World, path : String) -> Result[Bytes, CoreError] {
+  match fs::read_file(w, path) {
+    Ok(b) => Ok(b)
+    Err(e) => {
+      if ioerr::is_not_found(e) {
+        Err(NotFound("missing state file: " + path))
+      } else {
+        Err(Io("read(" + path + "): " + e.message))
+      }
+    }
+  }
+}
+
+fn cfg_with_lock[T](w : World, home : String, lock_name : String, body : () -> Result[T, CoreError]) -> Result[T, CoreError] {
+  let g = flock_acquire(w, resolve_lock_path(w, home, lock_name), false)?
+  let r = body()
+  flock_release(g)
+  r
+}
+
+fn cfg_cfg_path(home : String) -> String {
+  path_join(home, "monitor_config.json")
+}
+
+fn cfg_snap_dir(home : String) -> String {
+  path_join(home, "config_snapshots")
+}
+
+fn cfg_quarantine(w : World, path : String) -> String {
+  let now_ms = clock_now_ms(w)
+  let secs = now_ms / 1000L
+  let mut q = path + ".corrupt." + secs.to_string()
+  if fs_exists(w, q) {
+    q = path + ".corrupt." + secs.to_string() + "." + (now_ms % 1000L).to_string()
+  }
+  let _ = fs::rename(w, path, q)
+  q
+}
+
+fn cfg_parse_config_bytes(raw : Bytes) -> Result[Config, String] {
+  match json::parse(raw.to_string()) {
+    Ok(v) => Config::from_json(v)
+    Err(e) => Err(e)
+  }
+}
+
+/// A file that parses as a Config AND validates (the condition for taking a pre-write snapshot).
+fn cfg_raw_is_valid_config(w : World, raw : Bytes) -> Bool {
+  if raw.length() == 0 {
+    return false
+  }
+  match cfg_parse_config_bytes(raw) {
+    Ok(c) => c.validate(w).is_ok()
+    Err(_) => false
+  }
+}
+
+/// Reads + parses a config file; unparsable content is moved aside to `<path>.corrupt.<secs>` (never overwritten).
+fn cfg_read_config_or_quarantine(w : World, path : String) -> Result[(Config, Bytes), CoreError] {
+  let raw = cfg_read_bytes(w, path)?
+  match cfg_parse_config_bytes(raw) {
+    Ok(c) => Ok((c, raw))
+    Err(msg) => {
+      let q = cfg_quarantine(w, path)
+      Err(CorruptState("quarantined " + path + " to " + q + ": " + msg))
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Rolling snapshots
+// ---------------------------------------------------------------------------
+
+fn cfg_pad13(n : Int64) -> String {
+  let s = n.to_string()
+  if s.length() >= 13 {
+    return s
+  }
+  let sb = StringBuilder()
+  for _ in 0..(13 - s.length()) {
+    sb.write_byte((48).to_byte())
+  }
+  sb.write_string(s)
+  sb.to_string()
+}
+
+fn cfg_is_snapshot_name(name : String) -> Bool {
+  name.length() > 5 && name.ends_with(".json") && !name.contains(".tmp.") && !name.ends_with(".lock")
+}
+
+/// Sorted (oldest first) regular snapshot file names.
+fn cfg_list_snapshot_names(w : World, snap_dir : String) -> Array[String] {
+  let out : Array[String] = []
+  match fs::read_dir_unsorted(w, snap_dir) {
+    Ok(entries) => {
+      for e in entries {
+        let is_file = match e.kind {
+          fs::FileKind::File => true
+          _ => false
+        }
+        if is_file && cfg_is_snapshot_name(e.name) {
+          out.push(e.name)
+        }
+      }
+    }
+    Err(_) => ()
+  }
+  out.sort()
+  out
+}
+
+fn cfg_leading_millis(name : String) -> Option[Int64] {
+  let us = name.index_of("_")
+  if us <= 0 {
+    return None
+  }
+  let prefix = name.slice(0, us)
+  for i in 0..prefix.length() {
+    if prefix[i] < 48 || prefix[i] > 57 {
+      return None
+    }
+  }
+  prefix.to_int64()
+}
+
+/// Caller holds locks/config_snapshots.lock. Name: 13-digit monotonic ms + `_` + first 8 hex of the
+/// SHA-256 of the raw bytes + `.json`; identical-to-latest content is skipped; keeps at most 10.
+fn cfg_record_snapshot_unlocked(w : World, home : String, raw : Bytes) -> Result[Unit, CoreError] {
+  let snap_dir = cfg_snap_dir(home)
+  match fs::create_dir_all(w, snap_dir) {
+    Ok(_) => ()
+    Err(e) => return Err(Io("create_dir_all(" + snap_dir + "): " + e.message))
+  }
+  if validate_managed_dir_for_chmod(w, snap_dir, home) {
+    chmod_path(snap_dir, 448)?
+  }
+  let current_sha = cfg_sha256_hex(raw)
+  let names = cfg_list_snapshot_names(w, snap_dir)
+  if names.length() > 0 {
+    let latest = names[names.length() - 1]
+    match fs::read_file(w, path_join(snap_dir, latest)) {
+      Ok(latest_bytes) => {
+        if cfg_sha256_hex(latest_bytes) == current_sha {
+          return Ok(())
+        }
+      }
+      Err(_) => ()
+    }
+  }
+  let mut ts_ms = clock_now_ms(w)
+  if names.length() > 0 {
+    match cfg_leading_millis(names[names.length() - 1]) {
+      Some(latest_ms) => {
+        if ts_ms <= latest_ms {
+          ts_ms = latest_ms + 1L
+        }
+      }
+      None => ()
+    }
+  }
+  let snap_name = cfg_pad13(ts_ms) + "_" + current_sha.slice(0, 8) + ".json"
+  let _ = atomic_write_private_bytes(w, path_join(snap_dir, snap_name), raw, 384)?
+  names.push(snap_name)
+  names.sort()
+  let excess = names.length() - CFG_MAX_SNAPSHOTS
+  for i in 0..excess {
+    let _ = fs::remove_file(w, path_join(snap_dir, names[i]))
+  }
+  Ok(())
+}
+
+/// Takes `locks/config_snapshots.lock` itself.
+pub fn record_config_snapshot(w : World, home : String, raw : Bytes) -> Result[Unit, CoreError] {
+  cfg_with_lock(w, home, "config_snapshots.lock", fn() -> Result[Unit, CoreError] {
+    cfg_record_snapshot_unlocked(w, home, raw)
+  })
+}
+
+/// Snapshot file names, newest first.
+pub fn list_config_snapshots(w : World, home : String) -> Array[String] {
+  let names = cfg_list_snapshot_names(w, cfg_snap_dir(home))
+  names.reverse()
+  names
+}
+
+// ---------------------------------------------------------------------------
+// Load / save / rollback
+// ---------------------------------------------------------------------------
+
+pub fn Config::load_snapshot(w : World, home : String) -> Result[Config, CoreError] {
+  cfg_with_lock(w, home, "monitor_config.lock", fn() -> Result[Config, CoreError] {
+    let (cfg, raw) = cfg_read_config_or_quarantine(w, cfg_cfg_path(home))?
+    cfg.validate(w)?
+    record_config_snapshot(w, home, raw)?
+    Ok(cfg)
+  })
+}
+
+/// Both monitor_config.lock and config_snapshots.lock must be held. `existing` is the on-disk
+/// raw content read inside the lock. Unknown JSON keys already on disk survive; user-editable
+/// maps replace wholesale; `ipc_socket_path = None` removes the key (explicit clear).
+fn cfg_write_locked(w : World, home : String, cfg : Config, existing : Option[Bytes]) -> Result[Unit, CoreError] {
+  let overlay = cfg.to_json()
+  let mut merged = overlay
+  match existing {
+    Some(raw) => {
+      match json::parse(raw.to_string()) {
+        Ok(base) => {
+          match base {
+            json::JObj(_) => merged = cfg_merge_json(base, overlay, [])
+            _ => ()
+          }
+        }
+        Err(_) => ()
+      }
+    }
+    None => ()
+  }
+  match cfg.global.ipc_socket_path {
+    Some(_) => ()
+    None => {
+      match json::obj_get(merged, "global") {
+        Some(g) => merged = cfg_obj_set(merged, "global", cfg_obj_remove(g, "ipc_socket_path"))
+        None => ()
+      }
+    }
+  }
+  let bytes = (cfg_json_pretty(merged) + "\n").to_bytes()
+  match existing {
+    Some(raw) => {
+      if cfg_raw_is_valid_config(w, raw) {
+        cfg_record_snapshot_unlocked(w, home, raw)?
+      }
+    }
+    None => ()
+  }
+  let _ = atomic_write_private_bytes(w, cfg_cfg_path(home), bytes, 384)?
+  cfg_record_snapshot_unlocked(w, home, bytes)
+}
+
+fn cfg_read_existing_raw(w : World, home : String) -> Option[Bytes] {
+  match fs::read_file(w, cfg_cfg_path(home)) {
+    Ok(b) => Some(b)
+    Err(_) => None
+  }
+}
+
+/// Validate, then under monitor_config.lock -> config_snapshots.lock re-read the file, merge the typed
+/// config over it (preserving unknown keys), snapshot the previous valid content and the new bytes.
+pub fn Config::save_atomic(self : Config, w : World, home : String) -> Result[Unit, CoreError] {
+  self.validate(w)?
+  cfg_with_lock(w, home, "monitor_config.lock", fn() -> Result[Unit, CoreError] {
+    cfg_with_lock(w, home, "config_snapshots.lock", fn() -> Result[Unit, CoreError] {
+      cfg_write_locked(w, home, self, cfg_read_existing_raw(w, home))
+    })
+  })
+}
+
+/// Locked read-modify-write: reads the current file inside monitor_config.lock (or `fallback`
+/// when absent), applies `mutate`, validates and writes with unknown-key preservation.
+pub fn update_config_locked(
+  w : World,
+  home : String,
+  fallback : Config,
+  mutate : (Config) -> Result[Unit, CoreError],
+) -> Result[Config, CoreError] {
+  cfg_with_lock(w, home, "monitor_config.lock", fn() -> Result[Config, CoreError] {
+    let cfg_path = cfg_cfg_path(home)
+    let mut current = fallback
+    let mut existing : Option[Bytes] = None
+    if fs_exists(w, cfg_path) {
+      let (c, raw) = cfg_read_config_or_quarantine(w, cfg_path)?
+      current = c
+      existing = Some(raw)
+    }
+    mutate(current)?
+    current.validate(w)?
+    cfg_with_lock(w, home, "config_snapshots.lock", fn() -> Result[Unit, CoreError] {
+      cfg_write_locked(w, home, current, existing)
+    })?
+    Ok(current)
+  })
+}
+
+fn cfg_snapshot_name_ok(name : String) -> Bool {
+  !(name.length() == 0 || name.contains("/") || name.contains("\\") || name.contains("..") ||
+    name.contains("\u{0}") || name.starts_with(".") || !name.ends_with(".json"))
+}
+
+pub fn Config::rollback_snapshot(w : World, home : String, snapshot_name : String) -> Result[Config, CoreError] {
+  if !cfg_snapshot_name_ok(snapshot_name) {
+    return Err(InvalidInput("invalid snapshot filename"))
+  }
+  cfg_with_lock(w, home, "monitor_config.lock", fn() -> Result[Config, CoreError] {
+    cfg_with_lock(w, home, "config_snapshots.lock", fn() -> Result[Config, CoreError] {
+      let snap_path = path_join(cfg_snap_dir(home), snapshot_name)
+      if !fs_exists(w, snap_path) {
+        return Err(NotFound("snapshot not found: " + snap_path))
+      }
+      let (cfg, raw) = cfg_read_config_or_quarantine(w, snap_path)?
+      cfg.validate(w)?
+      match cfg_read_existing_raw(w, home) {
+        Some(cur) => {
+          if cfg_raw_is_valid_config(w, cur) {
+            cfg_record_snapshot_unlocked(w, home, cur)?
+          }
+        }
+        None => ()
+      }
+      let _ = atomic_write_private_bytes(w, cfg_cfg_path(home), raw, 384)?
+      Ok(cfg)
+    })
+  })
+}
